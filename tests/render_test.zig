@@ -1,143 +1,331 @@
-//! The engine run headless through the offline backend.
+//! The model and engine run headless through the offline backend.
 
 const std = @import("std");
 const daw = @import("daw");
 const testing = std.testing;
 const gpa = testing.allocator;
 
-const Sample = daw.sample.Sample;
+const Engine = daw.Engine;
+const Project = daw.project.Project;
+const Shared = daw.sample.Shared;
+const step_ticks = daw.graph.step_ticks;
+const fade = daw.sampler.ramp_frames;
 
-/// A short stereo ramp: no two frames alike, so a shifted or dropped frame shows.
-const ramp_left = blk: {
-    var data: [1000]f32 = undefined;
-    for (&data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i + 1)) / 1024.0;
-    break :blk data;
+/// A ramp: no two frames alike, so a shifted or dropped frame shows. The right side is inverted.
+fn ramp(rate: u32, frames: usize) !*Shared {
+    const left = try gpa.alloc(f32, frames);
+    const right = try gpa.alloc(f32, frames);
+    for (left, right, 0..) |*l, *r, i| {
+        l.* = @as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(frames + 1));
+        r.* = -l.*;
+    }
+    return .create(gpa, .{ .sample_rate = rate, .channels = 2, .left = left, .right = right });
+}
+
+/// A project and an engine playing it at 48 kHz. Channels have unity gain, so output is exact.
+const Rig = struct {
+    project: Project,
+    engine: *Engine,
+
+    fn init(bpm: f64) !Rig {
+        const engine = try gpa.create(Engine);
+        engine.* = .init(48000);
+        var project: Project = try .init(gpa);
+        project.bpm = bpm;
+        return .{ .project = project, .engine = engine };
+    }
+
+    fn deinit(self: *Rig) void {
+        self.engine.releaseGraphs(gpa);
+        gpa.destroy(self.engine);
+        self.project.deinit();
+    }
+
+    /// A channel playing `sample` (whose reference it takes over) on `steps`.
+    fn channel(self: *Rig, sample: *Shared, steps: []const usize) !usize {
+        defer sample.release(gpa);
+        const index = try self.project.addChannel("test", sample);
+        self.project.channels.items[index].params.gain = 1;
+        for (steps) |s| _ = self.project.setStep(index, s, true);
+        return index;
+    }
+
+    fn send(self: *Rig, command: daw.messages.Command) !void {
+        try testing.expect(self.engine.commands.push(command));
+    }
+
+    fn load(self: *Rig) !void {
+        try self.send(.{ .set_graph = try self.project.compile(gpa) });
+    }
+
+    fn play(self: *Rig) !void {
+        try self.load();
+        try self.send(.play);
+    }
+
+    fn render(self: *Rig, frames: usize, block: usize) !daw.offline.Buffer {
+        return daw.offline.render(gpa, self.engine, frames, block);
+    }
+
+    /// Frees the graphs the engine has handed back; returns how many.
+    fn drain(self: *Rig) usize {
+        var retired: usize = 0;
+        while (self.engine.events.pop()) |event| switch (event) {
+            .graph_retired => |graph| {
+                graph.destroy(gpa);
+                retired += 1;
+            },
+            .status => {},
+        };
+        return retired;
+    }
 };
-const ramp_right = blk: {
-    var data: [1000]f32 = undefined;
-    for (&data, ramp_left) |*x, l| x.* = -l;
-    break :blk data;
-};
 
-fn ramp(rate: u32) Sample {
-    return .{ .sample_rate = rate, .channels = 2, .left = &ramp_left, .right = &ramp_right };
+fn expectAt(out: []const f32, frame: usize, sample: []const f32) !void {
+    try testing.expectEqualSlices(f32, sample, out[frame..][0..sample.len]);
 }
 
-/// An engine with the project loaded and playback requested. Free with `destroy`.
-fn start(project: daw.project.Project, sample_rate: u32) !*daw.Engine {
-    const engine = try gpa.create(daw.Engine);
-    errdefer gpa.destroy(engine);
-    engine.* = .init(sample_rate);
-    try testing.expect(engine.commands.push(.{ .set_graph = try project.compile(gpa) }));
-    try testing.expect(engine.commands.push(.play));
-    return engine;
-}
-
-fn destroy(engine: *daw.Engine) void {
-    engine.releaseGraphs(gpa);
-    gpa.destroy(engine);
-}
-
-fn renderFresh(project: daw.project.Project, sample_rate: u32, frames: usize, block: usize) !daw.offline.Buffer {
-    const engine = try start(project, sample_rate);
-    defer destroy(engine);
-    return daw.offline.render(gpa, engine, frames, block);
-}
-
-test "the sample retriggers on the exact frame of every loop" {
-    const sample = ramp(48000);
-    // One beat at 130 BPM and 48 kHz is 22153.846… frames: boundaries are rounded, not summed.
-    const project: daw.project.Project = .{ .bpm = 130, .loop_beats = 1, .sample = &sample };
-    var out = try renderFresh(project, 48000, 100_000, 256);
+test "steps start on their exact frames, loop after loop" {
+    var rig: Rig = try .init(130); // a step is 5538.46… frames
+    defer rig.deinit();
+    const sample = try ramp(48000, 1000);
+    const data = sample.sample.left;
+    _ = try rig.channel(sample, &.{ 0, 1, 13 });
+    try rig.play();
+    var out = try rig.render(200_000, 256);
     defer out.deinit(gpa);
 
-    const expected_left = try gpa.alloc(f32, out.left.len);
-    defer gpa.free(expected_left);
-    @memset(expected_left, 0);
-    for ([_]usize{ 0, 22154, 44308, 66462, 88615 }) |trigger| {
-        @memcpy(expected_left[trigger..][0..ramp_left.len], &ramp_left);
-    }
-    try testing.expectEqualSlices(f32, expected_left, out.left);
+    // A pattern is 4 beats = 88615.38… frames; boundaries come from the tick, never summed.
+    const starts = [_]usize{ 0, 5538, 72000, 88615, 94153, 160615, 177230, 182769 };
+    const expected = try gpa.alloc(f32, out.left.len);
+    defer gpa.free(expected);
+    @memset(expected, 0);
+    for (starts) |at| @memcpy(expected[at..][0..data.len], data);
+    try testing.expectEqualSlices(f32, expected, out.left);
     for (out.left, out.right) |l, r| try testing.expectEqual(-l, r);
 }
 
-test "renders deterministically whatever the block size, with resampling" {
-    const sample = ramp(44100);
-    const project: daw.project.Project = .{ .bpm = 174.5, .loop_beats = 1, .sample = &sample };
-    var reference = try renderFresh(project, 48000, 60_000, 60_000);
-    defer reference.deinit(gpa);
+/// Four channels with different rates, pitches and overlapping tails, and knobs turned mid-way.
+fn busyRender(block: usize) !daw.offline.Buffer {
+    var rig: Rig = try .init(174.5);
+    defer rig.deinit();
+    _ = try rig.channel(try ramp(44100, 30_000), &.{ 0, 4, 8, 12 });
+    _ = try rig.channel(try ramp(48000, 9000), &.{ 2, 3, 6, 10, 11 });
+    const high = try rig.channel(try ramp(96000, 4000), &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    rig.project.channels.items[high].params = .{ .gain = 0.3, .pan = -0.4, .pitch = 7 };
+    try rig.play();
 
-    for ([_]usize{ 1, 63, 256, 1024, 4096 }) |block| {
-        var out = try renderFresh(project, 48000, 60_000, block);
+    // Commands land on the same frames whatever the block size, so render in sections.
+    var left: std.ArrayList(f32) = .empty;
+    defer left.deinit(gpa);
+    var right: std.ArrayList(f32) = .empty;
+    defer right.deinit(gpa);
+    for (0..5) |section| {
+        switch (section) {
+            1 => try rig.send(.{ .set_params = .{ .slot = 0, .params = .{ .gain = 0.8, .pan = 0.7 } } }),
+            2 => try rig.send(.{ .set_tempo = 93 }),
+            3 => try rig.send(.{ .set_params = .{ .slot = 1, .params = .{ .muted = true } } }),
+            4 => try rig.send(.stop),
+            else => {},
+        }
+        var part = try rig.render(40_000, block);
+        defer part.deinit(gpa);
+        try left.appendSlice(gpa, part.left);
+        try right.appendSlice(gpa, part.right);
+    }
+    const out_left = try left.toOwnedSlice(gpa);
+    errdefer gpa.free(out_left);
+    return .{ .left = out_left, .right = try right.toOwnedSlice(gpa) };
+}
+
+test "renders bit-identically whatever the block size" {
+    var reference = try busyRender(40_000);
+    defer reference.deinit(gpa);
+    for ([_]usize{ 1, 63, 256, 1024 }) |block| {
+        var out = try busyRender(block);
         defer out.deinit(gpa);
         try testing.expectEqualSlices(f32, reference.left, out.left);
         try testing.expectEqualSlices(f32, reference.right, out.right);
     }
-
-    // 1000 frames at 44.1 kHz last 1088.4 frames at 48 kHz, and a ramp resamples to a ramp.
-    for (1..1085) |i| {
-        const source = @as(f64, @floatFromInt(i)) * 44100.0 / 48000.0;
-        try testing.expectApproxEqAbs(@as(f32, @floatCast((source + 1) / 1024.0)), reference.left[i], 1e-5);
-    }
-    try testing.expectEqual(0, reference.left[1090]);
 }
 
-test "stop is silent and rewinds, seek jumps into the loop" {
-    const sample = ramp(48000);
-    const engine = try start(.{ .bpm = 120, .loop_beats = 1, .sample = &sample }, 48000);
-    defer destroy(engine);
+test "resampling and pitch read the sample at the right speed" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const index = try rig.channel(try ramp(44100, 1000), &.{0});
+    rig.project.channels.items[index].params.pitch = 12; // an octave up: twice as fast
+    try rig.play();
+    var out = try rig.render(1000, 256);
+    defer out.deinit(gpa);
+    const ratio = 2.0 * 44100.0 / 48000.0;
+    for (1..540) |i| {
+        const source = @as(f64, @floatFromInt(i)) * ratio;
+        try testing.expectApproxEqAbs(@as(f32, @floatCast((source + 1) / 1001.0)), out.left[i], 1e-5);
+    }
+    try testing.expectEqual(0, out.left[545]);
+}
 
-    var first = try daw.offline.render(gpa, engine, 500, 128);
+test "stop fades the notes out and rewinds; seek starts from a step" {
+    var rig: Rig = try .init(120); // a step is 6000 frames
+    defer rig.deinit();
+    const sample = try ramp(48000, 20_000);
+    const data = sample.sample.left;
+    _ = try rig.channel(sample, &.{ 0, 2 });
+    try rig.play();
+    var first = try rig.render(500, 128);
     defer first.deinit(gpa);
-    try testing.expectEqual(500, engine.position);
 
-    try testing.expect(engine.commands.push(.stop));
-    var silent = try daw.offline.render(gpa, engine, 500, 128);
-    defer silent.deinit(gpa);
-    try testing.expect(std.mem.allEqual(f32, silent.left, 0));
-    try testing.expectEqual(0, engine.position);
+    try rig.send(.stop);
+    var tail = try rig.render(500, 128);
+    defer tail.deinit(gpa);
+    try testing.expectEqual(data[500], tail.left[0]); // no jump
+    try testing.expect(tail.left[fade - 1] > 0 and tail.left[fade - 1] < data[500]);
+    try testing.expect(std.mem.allEqual(f32, tail.left[fade..], 0));
+    try testing.expectEqual(0, rig.engine.playheadTick());
 
-    // Tick 24 is frame 600 at 120 BPM and 48 kHz.
-    try testing.expect(engine.commands.push(.{ .seek = 24 }));
-    try testing.expect(engine.commands.push(.play));
-    var after = try daw.offline.render(gpa, engine, 100, 32);
+    try rig.send(.{ .seek = 2 * step_ticks });
+    try rig.send(.play);
+    var after = try rig.render(100, 32);
     defer after.deinit(gpa);
-    try testing.expectEqualSlices(f32, ramp_left[600..700], after.left);
+    try expectAt(after.left, 0, data[0..100]);
+}
+
+test "a tempo change plays every step exactly once" {
+    var rig: Rig = try .init(100);
+    defer rig.deinit();
+    var all: [16]usize = undefined;
+    for (&all, 0..) |*s, i| s.* = i;
+    // One frame long, so each note is one non-zero frame.
+    _ = try rig.channel(try ramp(48000, 1), &all);
+    try rig.play();
+
+    var notes: usize = 0;
+    var tick: f64 = 0;
+    // Change the tempo every 97 frames for two loop passes.
+    while (tick < 2 * 3840 - 1) {
+        var part = try rig.render(97, 97);
+        defer part.deinit(gpa);
+        for (part.left) |x| notes += @intFromBool(x != 0);
+        const now = rig.engine.tempo.tickAt(rig.engine.position);
+        try testing.expect(now > tick);
+        tick = now;
+        try rig.send(.{ .set_tempo = if (@mod(rig.engine.position / 97, 2) == 0) 60 else 480 });
+        _ = rig.drain();
+    }
+    // As many notes as steps the playhead has gone past: none skipped, none doubled.
+    const passed: usize = @intFromFloat(@ceil(tick / step_ticks));
+    try testing.expect(passed >= 32);
+    try testing.expectEqual(passed, notes);
+}
+
+test "an edit while playing keeps the place and never plays a step late" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const sample = try ramp(48000, 100);
+    const data = sample.sample.left;
+    const index = try rig.channel(sample, &.{0});
+    try rig.play();
+    var first = try rig.render(8000, 256);
+    defer first.deinit(gpa);
+
+    // Frame 8000 is past step 1 (6000) and before step 2 (12000).
+    _ = rig.project.setStep(index, 1, true);
+    _ = rig.project.setStep(index, 2, true);
+    try rig.load();
+    var rest = try rig.render(5000, 256);
+    defer rest.deinit(gpa);
+    try testing.expect(std.mem.allEqual(f32, rest.left[0..4000], 0));
+    try expectAt(rest.left, 4000, data);
+    try testing.expectEqual(1, rig.drain());
+}
+
+test "a removed channel's sample stays until its note has faded" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const index = try rig.channel(try ramp(48000, 20_000), &.{0});
+    try rig.play();
+    var first = try rig.render(1000, 256);
+    defer first.deinit(gpa);
+    _ = rig.drain();
+
+    rig.project.removeChannel(index);
+    try rig.load();
+    var block = try rig.render(fade / 2, 32);
+    defer block.deinit(gpa);
+    try testing.expectEqual(0, rig.drain()); // still sounding: the old graph holds the sample
+    try testing.expect(block.left[0] != 0);
+
+    var rest = try rig.render(fade, 32);
+    defer rest.deinit(gpa);
+    try testing.expectEqual(1, rig.drain()); // freeing it here leaves nothing dangling
+    try testing.expectEqual(0, rig.engine.sampler.activeVoices());
+    try testing.expect(std.mem.allEqual(f32, rest.left[fade / 2 ..], 0));
 }
 
 test "a replaced graph comes back, even when the event queue was full" {
-    const sample = ramp(48000);
-    const engine = try start(.{ .bpm = 120, .loop_beats = 1, .sample = &sample }, 48000);
-    defer destroy(engine);
-    var block: [64]f32 = undefined;
-    var other: [64]f32 = undefined;
-    engine.process(&block, &other);
-    const first = engine.graph.?;
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    _ = try rig.channel(try ramp(48000, 100), &.{0});
+    try rig.load();
+    var block = try rig.render(64, 64);
+    block.deinit(gpa);
 
-    while (engine.events.push(.{ .status = undefined })) {}
-    const next: daw.project.Project = .{ .bpm = 240, .loop_beats = 1, .sample = &sample };
-    const tick = engine.playheadTick();
-    try testing.expect(engine.commands.push(.{ .set_graph = try next.compile(gpa) }));
-    engine.process(&block, &other);
-    try testing.expectEqual(first, engine.retired.?);
-    // The tempo doubled; the musical position carried over and then advanced one block.
-    try testing.expectApproxEqAbs(tick + 64.0 / 12.5, engine.playheadTick(), 0.1);
+    while (rig.engine.events.push(.{ .status = undefined })) {}
+    try rig.load();
+    try rig.load(); // waits until the first retired graph is on its way
+    block = try rig.render(64, 64);
+    block.deinit(gpa);
+    try testing.expect(rig.engine.retired != null);
+    try testing.expect(rig.engine.commands.peek() != null);
 
-    while (engine.events.pop()) |_| {}
-    engine.process(&block, &other);
-    const event = engine.events.pop().?;
-    try testing.expectEqual(first, event.graph_retired);
-    gpa.destroy(event.graph_retired);
+    var retired = rig.drain();
+    for (0..2) |_| {
+        block = try rig.render(64, 64);
+        block.deinit(gpa);
+        retired += rig.drain();
+    }
+    try testing.expectEqual(2, retired);
+}
+
+test "auditioning plays the preview slot once, replacing the last audition" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const sample = try ramp(48000, 4000);
+    defer sample.release(gpa);
+    rig.project.setPreview(sample);
+    try rig.load();
+    try rig.send(.{ .trigger = daw.graph.preview_slot });
+    var out = try rig.render(1000, 100); // the transport is stopped
+    defer out.deinit(gpa);
+    const gain = daw.graph.ChannelParams.default_gain;
+    for (out.left, sample.sample.left[0..1000]) |x, s| try testing.expectEqual(s * gain, x);
+
+    try rig.send(.{ .trigger = daw.graph.preview_slot });
+    var again = try rig.render(fade + 1, 100);
+    defer again.deinit(gpa);
+    try testing.expectEqual(1, rig.engine.sampler.activeVoices());
+}
+
+test "more notes than voices cut off the oldest" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    _ = try rig.channel(try ramp(48000, 100_000), &.{0});
+    try rig.load();
+    for (0..daw.sampler.max_voices + 5) |_| try rig.send(.{ .trigger = 0 });
+    var out = try rig.render(64, 64);
+    defer out.deinit(gpa);
+    try testing.expectEqual(daw.sampler.max_voices, rig.engine.sampler.activeVoices());
 }
 
 test "status reports the playhead and the peak" {
-    const sample = ramp(48000);
-    const engine = try start(.{ .bpm = 120, .loop_beats = 1, .sample = &sample }, 48000);
-    defer destroy(engine);
-    var out = try daw.offline.render(gpa, engine, 1000, 1000);
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    _ = try rig.channel(try ramp(48000, 999), &.{0});
+    try rig.play();
+    var out = try rig.render(1000, 1000);
     defer out.deinit(gpa);
-    const status = engine.events.pop().?.status;
+    const status = rig.engine.events.pop().?.status;
     try testing.expect(status.playing);
     try testing.expectApproxEqAbs(@as(f64, 40), status.tick, 1e-9); // 1000 frames at 25 per tick
-    try testing.expectEqual([2]f32{ 1000.0 / 1024.0, 1000.0 / 1024.0 }, status.peak);
+    try testing.expectEqual([2]f32{ 0.999, 0.999 }, status.peak);
 }

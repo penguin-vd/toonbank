@@ -58,6 +58,27 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    // The same UI in a hidden window with made-up input and no audio device (src/probe.zig).
+    const probe_mod = b.createModule(.{
+        .root_source_file = b.path("src/probe.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    probe_mod.addImport("daw", core);
+    probe_mod.addImport("raylib", raylib_dep.module("raylib"));
+    probe_mod.linkLibrary(raylib_dep.artifact("raylib"));
+    const probe = b.addExecutable(.{
+        .name = "probe",
+        .root_module = probe_mod,
+        .use_llvm = true,
+        .use_lld = use_lld,
+    });
+    const probe_cmd = b.addRunArtifact(probe);
+    probe_cmd.setCwd(b.path("."));
+    probe_cmd.addPassthruArgs();
+    probe_cmd.has_side_effects = true;
+    b.step("probe", "Drive the UI in a hidden window; fails on a broken interaction or a leak").dependOn(&probe_cmd.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

@@ -1,9 +1,9 @@
 //! What crosses between the UI and audio threads. Plain values and pointers only.
 
 const SpscQueue = @import("../util/spsc.zig").SpscQueue;
-const RenderGraph = @import("graph.zig").RenderGraph;
+const graph = @import("graph.zig");
 
-/// UI → audio.
+/// UI → audio, applied in order at the start of a block.
 pub const Command = union(enum) {
     play,
     /// Stops and returns to the start.
@@ -11,15 +11,19 @@ pub const Command = union(enum) {
     /// Tick within the loop.
     seek: u32,
     /// The engine owns the graph until it hands it back as `graph_retired`.
-    set_graph: *const RenderGraph,
+    set_graph: *const graph.RenderGraph,
+    set_tempo: f64,
+    set_params: struct { slot: u8, params: graph.ChannelParams },
+    /// Plays a slot's sample once, now.
+    trigger: u8,
 };
 
 /// Audio → UI.
 pub const Event = union(enum) {
     /// Sent after every block; dropped if the UI isn't keeping up.
     status: Status,
-    /// A replaced graph, for the UI to free. Never dropped.
-    graph_retired: *const RenderGraph,
+    /// A replaced graph nothing plays from any more, for the UI to free. Never dropped.
+    graph_retired: *const graph.RenderGraph,
 };
 
 pub const Status = struct {

@@ -26,6 +26,40 @@ pub const Sample = struct {
     }
 };
 
+/// A sample shared between the model and the graphs compiled from it. Only the UI thread counts
+/// references; the audio thread just reads `sample`, which never changes.
+pub const Shared = struct {
+    sample: Sample,
+    refs: u32 = 1,
+
+    /// Takes over `sample`, freeing it if this fails.
+    pub fn create(gpa: std.mem.Allocator, sample: Sample) !*Shared {
+        errdefer {
+            var owned = sample;
+            owned.deinit(gpa);
+        }
+        const shared = try gpa.create(Shared);
+        shared.* = .{ .sample = sample };
+        return shared;
+    }
+
+    pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Shared {
+        return create(gpa, try loadWav(gpa, io, path));
+    }
+
+    pub fn retain(self: *Shared) *Shared {
+        self.refs += 1;
+        return self;
+    }
+
+    pub fn release(self: *Shared, gpa: std.mem.Allocator) void {
+        self.refs -= 1;
+        if (self.refs > 0) return;
+        self.sample.deinit(gpa);
+        gpa.destroy(self);
+    }
+};
+
 pub const DecodeError = error{ NotAWavFile, UnsupportedWav, EmptySample, SampleTooLong, OutOfMemory };
 
 /// About 23 minutes at 48 kHz; anything longer is a broken header or not a sample.
