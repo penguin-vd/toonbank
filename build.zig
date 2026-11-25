@@ -1,0 +1,93 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // Zig's own linker rejects the .sframe sections in GCC 16's crt1.o, so link with LLD.
+    const use_lld = b.option(bool, "use_lld", "Link with LLD") orelse true;
+
+    // The headless core: model, engine, DSP, decoding and the offline backend. It links neither
+    // JACK nor raylib, so it can be tested anywhere.
+    const dr_wav = b.addTranslateC(.{
+        .root_source_file = b.path("vendor/dr_libs/dr_wav.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    dr_wav.defineCMacro("DR_WAV_NO_STDIO", null);
+
+    const core = b.createModule(.{
+        .root_source_file = b.path("src/daw.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    core.addImport("dr_wav", dr_wav.createModule());
+    core.addCSourceFile(.{ .file = b.path("vendor/dr_libs/dr_wav.c") });
+
+    // JACK (served by pipewire-jack).
+    const jack = b.addTranslateC(.{
+        .root_source_file = b.path("src/backend/jack_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    jack.linkSystemLibrary("jack", .{});
+
+    // Always optimised: a Debug raylib traps on GLFW's own UB, and we never debug it.
+    const raylib_dep = b.dependency("raylib_zig", .{
+        .target = target,
+        .optimize = .fast,
+    });
+    hoistSystemLibs(b, raylib_dep.artifact("raylib"), raylib_dep.module("raylib"));
+
+    const root = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    root.addImport("daw", core);
+    root.addImport("jack", jack.createModule());
+    root.addImport("raylib", raylib_dep.module("raylib"));
+    root.linkLibrary(raylib_dep.artifact("raylib"));
+
+    const exe = b.addExecutable(.{
+        .name = "daw",
+        .root_module = root,
+        .use_llvm = true,
+        .use_lld = use_lld,
+    });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    b.step("run", "Run the DAW").dependOn(&run_cmd.step);
+
+    const test_step = b.step("test", "Run the headless tests");
+    const render_tests = b.createModule(.{
+        .root_source_file = b.path("tests/render_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    render_tests.addImport("daw", core);
+    for ([_]*std.Build.Module{ core, render_tests }) |module| {
+        const tests = b.addTest(.{
+            .root_module = module,
+            .use_llvm = true,
+            .use_lld = use_lld,
+        });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+}
+
+// raylib's build links GL and X11 into its static library, and Zig packs those .so files into the
+// archive; LLD then warns about members that aren't objects, and Zig fails the first link on that
+// warning. The bindings' module, which everything importing raylib links, takes them instead.
+fn hoistSystemLibs(b: *std.Build, lib: *std.Build.Step.Compile, into: *std.Build.Module) void {
+    var kept: std.ArrayList(std.Build.Module.LinkObject) = .empty;
+    for (lib.root_module.link_objects.items) |object| switch (object) {
+        .system_lib => into.link_objects.append(b.allocator, object) catch @panic("OOM"),
+        else => kept.append(b.allocator, object) catch @panic("OOM"),
+    };
+    lib.root_module.link_objects = kept;
+}

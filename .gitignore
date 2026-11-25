@@ -1,0 +1,28 @@
+# Zig
+.zig-cache/
+zig-cache/
+zig-out/
+zig-pkg/
+
+# Image-Line content: FL projects, presets and samples never go into the repo
+Image-Line/
+samples/
+*.flp
+*.fst
+*.fsc
+*.ds
+
+# audio files (allow-list test assets explicitly if we ever need them)
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.aif
+*.aiff
+
+# local configuration (test corpus paths and the like)
+*.local.json
+.env
+
+# Tracy captures
+*.tracy

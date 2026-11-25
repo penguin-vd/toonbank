@@ -1,0 +1,137 @@
+//! Sample loading and decoding. Allocates and does file I/O: never call from the audio thread.
+
+const std = @import("std");
+const wav = @import("dr_wav");
+
+/// A decoded sample: planar f32, immutable once loaded, so the audio thread can borrow it.
+pub const Sample = struct {
+    sample_rate: u32,
+    channels: u16,
+    left: []const f32,
+    /// The same slice as `left` for a mono file.
+    right: []const f32,
+
+    pub fn frames(self: Sample) usize {
+        return self.left.len;
+    }
+
+    pub fn seconds(self: Sample) f64 {
+        return @as(f64, @floatFromInt(self.frames())) / @as(f64, @floatFromInt(self.sample_rate));
+    }
+
+    pub fn deinit(self: *Sample, gpa: std.mem.Allocator) void {
+        if (self.channels > 1) gpa.free(self.right);
+        gpa.free(self.left);
+        self.* = undefined;
+    }
+};
+
+pub const DecodeError = error{ NotAWavFile, UnsupportedWav, EmptySample, SampleTooLong, OutOfMemory };
+
+/// About 23 minutes at 48 kHz; anything longer is a broken header or not a sample.
+const max_frames = 1 << 26;
+const max_channels = 32;
+const max_file_bytes = 1 << 30;
+
+pub fn loadWav(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Sample {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes));
+    defer gpa.free(bytes);
+    return decodeWav(gpa, bytes);
+}
+
+/// Decodes a WAV held in memory. Files with more than two channels keep the first two.
+pub fn decodeWav(gpa: std.mem.Allocator, bytes: []const u8) DecodeError!Sample {
+    var decoder: wav.drwav = undefined;
+    if (wav.drwav_init_memory(&decoder, bytes.ptr, bytes.len, null) == 0) return error.NotAWavFile;
+    defer _ = wav.drwav_uninit(&decoder);
+
+    const channels: usize = decoder.channels;
+    if (channels == 0 or channels > max_channels or decoder.sampleRate == 0) return error.UnsupportedWav;
+    // The header is untrusted: no format dr_wav decodes yields more than 2 frames per byte.
+    const claimed: u64 = @min(decoder.totalPCMFrameCount, @as(u64, bytes.len) * 2);
+    if (claimed == 0) return error.EmptySample;
+    if (claimed > max_frames) return error.SampleTooLong;
+
+    const kept: u16 = @intCast(@min(channels, 2));
+    var left = try gpa.alloc(f32, @intCast(claimed));
+    errdefer gpa.free(left);
+    var right = if (kept == 2) try gpa.alloc(f32, left.len) else left;
+    errdefer if (kept == 2) gpa.free(right);
+
+    var chunk: [4096]f32 = undefined;
+    const chunk_frames = chunk.len / channels;
+    var done: usize = 0;
+    while (done < left.len) {
+        const want = @min(chunk_frames, left.len - done);
+        const got: usize = @intCast(wav.drwav_read_pcm_frames_f32(&decoder, want, &chunk));
+        if (got == 0) break;
+        for (0..got) |i| {
+            left[done + i] = finite(chunk[i * channels]);
+            if (kept == 2) right[done + i] = finite(chunk[i * channels + 1]);
+        }
+        done += got;
+    }
+    // Compressed formats dr_wav can't read (FL ships Ogg-in-WAV samples) decode to nothing.
+    if (done == 0) return error.UnsupportedWav;
+
+    if (done < left.len) {
+        // Truncated file: keep what there was. Both new buffers exist before either old one goes.
+        const new_left = try gpa.dupe(f32, left[0..done]);
+        errdefer gpa.free(new_left);
+        const new_right = if (kept == 2) try gpa.dupe(f32, right[0..done]) else new_left;
+        if (kept == 2) gpa.free(right);
+        gpa.free(left);
+        left = new_left;
+        right = new_right;
+    }
+
+    return .{ .sample_rate = decoder.sampleRate, .channels = kept, .left = left, .right = right };
+}
+
+/// A NaN or infinity in a float file would poison the meters and, later, every filter.
+fn finite(x: f32) f32 {
+    return if (std.math.isFinite(x)) x else 0;
+}
+
+/// A 16-bit PCM WAV in `buffer`, for tests.
+fn testWav(buffer: []u8, channels: u16, rate: u32, pcm: []const i16) []u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    const data_bytes: u32 = @intCast(pcm.len * 2);
+    w.writeAll("RIFF") catch unreachable;
+    w.writeInt(u32, 36 + data_bytes, .little) catch unreachable;
+    w.writeAll("WAVEfmt ") catch unreachable;
+    w.writeInt(u32, 16, .little) catch unreachable;
+    w.writeInt(u16, 1, .little) catch unreachable; // PCM
+    w.writeInt(u16, channels, .little) catch unreachable;
+    w.writeInt(u32, rate, .little) catch unreachable;
+    w.writeInt(u32, rate * channels * 2, .little) catch unreachable;
+    w.writeInt(u16, channels * 2, .little) catch unreachable;
+    w.writeInt(u16, 16, .little) catch unreachable;
+    w.writeAll("data") catch unreachable;
+    w.writeInt(u32, data_bytes, .little) catch unreachable;
+    for (pcm) |s| w.writeInt(i16, s, .little) catch unreachable;
+    return w.buffered();
+}
+
+test "decodes stereo to planar f32" {
+    var buffer: [128]u8 = undefined;
+    const bytes = testWav(&buffer, 2, 44100, &.{ 16384, -16384, 8192, -8192 });
+    var sample = try decodeWav(std.testing.allocator, bytes);
+    defer sample.deinit(std.testing.allocator);
+    try std.testing.expectEqual(44100, sample.sample_rate);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.25 }, sample.left);
+    try std.testing.expectEqualSlices(f32, &.{ -0.5, -0.25 }, sample.right);
+}
+
+test "mono shares one buffer, and a truncated file keeps what it has" {
+    var buffer: [128]u8 = undefined;
+    const bytes = testWav(&buffer, 1, 48000, &.{ 16384, 8192, 4096, 2048 });
+    var sample = try decodeWav(std.testing.allocator, bytes[0 .. bytes.len - 4]);
+    defer sample.deinit(std.testing.allocator);
+    try std.testing.expectEqual(sample.left.ptr, sample.right.ptr);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.25 }, sample.left);
+}
+
+test "rejects what isn't a WAV" {
+    try std.testing.expectError(error.NotAWavFile, decodeWav(std.testing.allocator, "not a wav at all"));
+}
