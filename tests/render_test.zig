@@ -1,15 +1,15 @@
 //! The model and engine run headless through the offline backend.
 
 const std = @import("std");
-const daw = @import("daw");
+const core = @import("core");
 const testing = std.testing;
 const gpa = testing.allocator;
 
-const Engine = daw.Engine;
-const Project = daw.project.Project;
-const Shared = daw.sample.Shared;
-const step_ticks = daw.graph.step_ticks;
-const fade = daw.sampler.ramp_frames;
+const Engine = core.Engine;
+const Project = core.project.Project;
+const Shared = core.sample.Shared;
+const step_ticks = core.graph.step_ticks;
+const fade = core.sampler.ramp_frames;
 
 /// A ramp: no two frames alike, so a shifted or dropped frame shows. The right side is inverted.
 fn ramp(rate: u32, frames: usize) !*Shared {
@@ -50,7 +50,7 @@ const Rig = struct {
         return index;
     }
 
-    fn send(self: *Rig, command: daw.messages.Command) !void {
+    fn send(self: *Rig, command: core.messages.Command) !void {
         try testing.expect(self.engine.commands.push(command));
     }
 
@@ -63,8 +63,8 @@ const Rig = struct {
         try self.send(.play);
     }
 
-    fn render(self: *Rig, frames: usize, block: usize) !daw.offline.Buffer {
-        return daw.offline.render(gpa, self.engine, frames, block);
+    fn render(self: *Rig, frames: usize, block: usize) !core.offline.Buffer {
+        return core.offline.render(gpa, self.engine, frames, block);
     }
 
     /// Frees the graphs the engine has handed back; returns how many.
@@ -106,7 +106,7 @@ test "steps start on their exact frames, loop after loop" {
 }
 
 /// Four channels with different rates, pitches and overlapping tails, and knobs turned mid-way.
-fn busyRender(block: usize) !daw.offline.Buffer {
+fn busyRender(block: usize) !core.offline.Buffer {
     var rig: Rig = try .init(174.5);
     defer rig.deinit();
     _ = try rig.channel(try ramp(44100, 30_000), &.{ 0, 4, 8, 12 });
@@ -294,13 +294,13 @@ test "auditioning plays the preview slot once, replacing the last audition" {
     defer sample.release(gpa);
     rig.project.setPreview(sample);
     try rig.load();
-    try rig.send(.{ .trigger = daw.graph.preview_slot });
+    try rig.send(.{ .trigger = core.graph.preview_slot });
     var out = try rig.render(1000, 100); // the transport is stopped
     defer out.deinit(gpa);
-    const gain = daw.graph.ChannelParams.default_gain;
+    const gain = core.graph.ChannelParams.default_gain;
     for (out.left, sample.sample.left[0..1000]) |x, s| try testing.expectEqual(s * gain, x);
 
-    try rig.send(.{ .trigger = daw.graph.preview_slot });
+    try rig.send(.{ .trigger = core.graph.preview_slot });
     var again = try rig.render(fade + 1, 100);
     defer again.deinit(gpa);
     try testing.expectEqual(1, rig.engine.sampler.activeVoices());
@@ -311,10 +311,10 @@ test "more notes than voices cut off the oldest" {
     defer rig.deinit();
     _ = try rig.channel(try ramp(48000, 100_000), &.{0});
     try rig.load();
-    for (0..daw.sampler.max_voices + 5) |_| try rig.send(.{ .trigger = 0 });
+    for (0..core.sampler.max_voices + 5) |_| try rig.send(.{ .trigger = 0 });
     var out = try rig.render(64, 64);
     defer out.deinit(gpa);
-    try testing.expectEqual(daw.sampler.max_voices, rig.engine.sampler.activeVoices());
+    try testing.expectEqual(core.sampler.max_voices, rig.engine.sampler.activeVoices());
 }
 
 test "status reports the playhead and the peak" {

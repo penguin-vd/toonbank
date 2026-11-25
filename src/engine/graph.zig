@@ -27,6 +27,8 @@ pub const ChannelParams = struct {
     muted: bool = false,
 
     pub const default_gain = 0.5;
+    /// The pitch knob's reach either way, in semitones.
+    pub const pitch_range = 12;
 };
 
 pub const Slot = struct {

@@ -14,10 +14,20 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   patterns, and a tempo you can drag. A file browser auditions samples; double-click one or drag it
   into the rack (onto a channel to replace its sample). Samples decode on a worker thread.
   `zig build probe` drives the window's interactions without showing it.
+- The app is called toonbank, with its design: the "Mono" look in Geist, a logo, widgets you can
+  move, resize, close and reopen, a dock with tempo, position, patterns, transport, DSP load and
+  meters, a search in the browser with a waveform of the last audition, and tooltips.
+- The window draws at the monitor's refresh rate (V-sync) instead of 60 fps; the meters' tooltip
+  shows the frame rate.
 - `CLAUDE.md`, and doka's hooks: `scripts/setup.sh` turns on a pre-commit (format, changelog,
   tests, probe), and Claude Code formats the Zig files it edits.
 
 ### Decided
+
+- The UI draws on a multisampled window, and Geist's advances are rounded to the nearest pixel,
+  because raylib cuts them down and cramps small text.
+- Only the widgets that work are in the dock; playlist, piano roll and mixer arrive with their
+  milestones rather than as empty mock-ups.
 
 - Note times are converted from their tick through one tempo anchor, never summed, so a fractional
   beat length doesn't drift, and a tempo change plays every step exactly once.

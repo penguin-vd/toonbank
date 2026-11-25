@@ -1,7 +1,7 @@
 .{
-    .name = .daw,
+    .name = .toonbank,
     .version = "0.1.0",
-    .fingerprint = 0x21804972a770938, // Changing this has security and trust implications.
+    .fingerprint = 0x164268ca83d3cda7, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .raylib_zig = .{

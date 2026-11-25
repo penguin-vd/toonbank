@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const c = @import("jack");
-const Engine = @import("daw").Engine;
+const Engine = @import("core").Engine;
 
 pub const Jack = struct {
     client: *c.jack_client_t,
@@ -78,6 +78,11 @@ pub const Jack = struct {
             }
         }
         return connected;
+    }
+
+    /// Percent of each block's time the whole graph takes, as the server measures it.
+    pub fn dspLoad(self: *Jack) f32 {
+        return c.jack_cpu_load(self.client);
     }
 
     /// Stops the callbacks and disconnects. The engine is the caller's again afterwards.

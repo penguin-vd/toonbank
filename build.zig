@@ -17,7 +17,7 @@ pub fn build(b: *std.Build) void {
     dr_wav.defineCMacro("DR_WAV_NO_STDIO", null);
 
     const core = b.createModule(.{
-        .root_source_file = b.path("src/daw.zig"),
+        .root_source_file = b.path("src/core.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -45,13 +45,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    root.addImport("daw", core);
+    root.addImport("core", core);
+    addFonts(b, root);
     root.addImport("jack", jack.createModule());
     root.addImport("raylib", raylib_dep.module("raylib"));
     root.linkLibrary(raylib_dep.artifact("raylib"));
 
     const exe = b.addExecutable(.{
-        .name = "daw",
+        .name = "toonbank",
         .root_module = root,
         .use_llvm = true,
         .use_lld = use_lld,
@@ -64,7 +65,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    probe_mod.addImport("daw", core);
+    probe_mod.addImport("core", core);
+    addFonts(b, probe_mod);
     probe_mod.addImport("raylib", raylib_dep.module("raylib"));
     probe_mod.linkLibrary(raylib_dep.artifact("raylib"));
     const probe = b.addExecutable(.{
@@ -82,7 +84,7 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
-    b.step("run", "Run the DAW").dependOn(&run_cmd.step);
+    b.step("run", "Run toonbank").dependOn(&run_cmd.step);
 
     const test_step = b.step("test", "Run the headless tests");
     const render_tests = b.createModule(.{
@@ -90,7 +92,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    render_tests.addImport("daw", core);
+    render_tests.addImport("core", core);
     for ([_]*std.Build.Module{ core, render_tests }) |module| {
         const tests = b.addTest(.{
             .root_module = module,
@@ -98,6 +100,13 @@ pub fn build(b: *std.Build) void {
             .use_lld = use_lld,
         });
         test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+}
+
+// `@embedFile("Geist-Regular.ttf")` in src/ui/text.zig.
+fn addFonts(b: *std.Build, module: *std.Build.Module) void {
+    for ([_][]const u8{ "Geist-Regular.ttf", "Geist-SemiBold.ttf", "Geist-Bold.ttf" }) |name| {
+        module.addAnonymousImport(name, .{ .root_source_file = b.path(b.pathJoin(&.{ "vendor/geist", name })) });
     }
 }
 

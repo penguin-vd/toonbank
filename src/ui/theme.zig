@@ -1,0 +1,274 @@
+//! Every visual choice in one place: colours, corners, spacing, type and sizes. Components take
+//! their values from here; none of them carries a colour or a measure of its own.
+//!
+//! The design is the "Mono" canvas: greys, white for what is on or playing, colour only to tell
+//! channels apart. Slightly rounded corners; only knobs and status dots are round.
+
+const rl = @import("raylib");
+const Color = rl.Color;
+
+pub const Palette = struct {
+    /// Behind the widgets.
+    ground: Color,
+    /// A widget and the dock.
+    widget: Color,
+    /// Buttons, fields and selected rows.
+    raised: Color,
+    /// Under the mouse, and the empty part of tracks and steps.
+    hover: Color,
+    line: Color,
+    text: Color,
+    /// Captions and what is off.
+    soft: Color,
+    /// What is on or playing.
+    accent: Color,
+    /// Text and icons on the accent.
+    on_accent: Color,
+    meter: Color,
+    warn: Color,
+    alert: Color,
+    shadow: Color,
+    channels: [6]Color,
+};
+
+pub const mono: Palette = .{
+    .ground = hex(0x101010),
+    .widget = hex(0x1a1a1a),
+    .raised = hex(0x252525),
+    .hover = hex(0x343434),
+    .line = hex(0x2c2c2c),
+    .text = hex(0xf2f2f2),
+    .soft = hex(0x9d9d9d),
+    .accent = hex(0xf2f2f2),
+    .on_accent = hex(0x111111),
+    .meter = hex(0x5fd68a),
+    .warn = hex(0xe5c15a),
+    .alert = hex(0xf0685c),
+    .shadow = hex(0x000000),
+    .channels = .{
+        hex(0xe0918a), // coral
+        hex(0xd6b273), // amber
+        hex(0x82c2ac), // mint
+        hex(0x86b2d8), // sky
+        hex(0xab9fd4), // violet
+        hex(0xd597b6), // pink
+    },
+};
+
+/// The palette in use.
+pub const color = mono;
+
+/// A channel keeps its colour for life: it follows the slot.
+pub fn channelColor(slot: usize) Color {
+    return color.channels[slot % color.channels.len];
+}
+
+pub const opacity = struct {
+    /// Behind a channel's icon.
+    pub const tint = 0.2;
+    pub const shadow = 0.09;
+};
+
+pub const radius = struct {
+    /// Widgets and the dock.
+    pub const widget = 8;
+    /// Buttons, fields and rows.
+    pub const control = 6;
+    /// Steps, handles and small things.
+    pub const small = 4;
+};
+
+/// Straight pieces per rounded corner.
+pub const corner_segments = 8;
+
+pub const space = struct {
+    pub const xs = 4;
+    pub const s = 8;
+    pub const m = 12;
+    pub const l = 16;
+    pub const xl = 24;
+};
+
+/// Type styles. Sizes are CSS pixels, as on the design canvas.
+pub const TextStyle = enum {
+    caption,
+    label,
+    body,
+    strong,
+    title,
+    display,
+    wordmark,
+
+    pub const Weight = enum { regular, semibold, bold };
+    pub const Spec = struct { weight: Weight, size: f32, tracking: f32 = 0 };
+
+    pub fn spec(self: TextStyle) Spec {
+        return switch (self) {
+            .caption => .{ .weight = .regular, .size = 10 },
+            .label => .{ .weight = .regular, .size = 11 },
+            .body => .{ .weight = .regular, .size = 12 },
+            .strong => .{ .weight = .semibold, .size = 12 },
+            .title => .{ .weight = .semibold, .size = 13 },
+            .display => .{ .weight = .semibold, .size = 26, .tracking = -0.5 },
+            .wordmark => .{ .weight = .bold, .size = 24, .tracking = -0.5 },
+        };
+    }
+};
+
+pub const window = struct {
+    pub const width = 1180;
+    pub const height = 640;
+    pub const min_width = 980;
+    pub const min_height = 480;
+};
+
+/// The area the widgets float in.
+pub const desktop = struct {
+    pub const margin = space.m;
+    pub const gap = space.m;
+};
+
+/// The frame every widget shares.
+pub const widget = struct {
+    pub const title_height = 44;
+    pub const title_pad = space.l;
+    /// The close button.
+    pub const close = 26;
+    pub const close_inset = space.s + 2;
+    pub const resize_grip = 16;
+    /// The grip's two strokes: distance from the corner, how far each reaches, their weight.
+    pub const grip_inset = 4;
+    pub const grip_strokes = [_]f32{ 4, 8 };
+    pub const grip_weight = 1.5;
+    /// Soft shadow: this many rings, each a step further out.
+    pub const shadow_rings = 5;
+    pub const shadow_step = 3;
+    pub const shadow_drop = 6;
+};
+
+pub const dock = struct {
+    pub const height = 72;
+    pub const pad = space.l;
+    pub const logo_width = 172;
+    pub const tempo_width = 88;
+    pub const position_width = 70;
+    pub const pattern_width = 80;
+    pub const chevron = 26;
+    pub const stop = 40;
+    pub const play_width = 54;
+    pub const play_height = 40;
+    pub const toggle = 58;
+    pub const toggle_icon = 20;
+    pub const toggle_dot = 4;
+    pub const toggle_icon_top = 6;
+    pub const toggle_label_gap = 2;
+    pub const toggle_label_height = 16;
+    pub const toggle_dot_bottom = 3;
+    pub const logo_gap = space.s + 2;
+    pub const number_pad = space.xs + 2;
+    pub const unit_gap = space.xs + 1;
+    /// Puts a small unit on a large number's baseline, as a part of their height difference.
+    pub const baseline = 0.78;
+    pub const meter_width = 96;
+    pub const meter_height = 5;
+    /// From the dock's middle up to the first meter.
+    pub const meter_rise = 16;
+    pub const status_height = 14;
+    pub const group_gap = space.m;
+};
+
+pub const browser = struct {
+    pub const width = 250;
+    pub const min_width = 200;
+    pub const min_height = 260;
+    pub const pad = space.s + 2;
+    pub const search_height = 32;
+    pub const caption_height = 22;
+    pub const row_height = 27;
+    pub const indent = space.l;
+    pub const icon = 14;
+    pub const preview_height = 100;
+    pub const waveform_height = 40;
+    pub const scroll_rows = 3;
+};
+
+pub const channels = struct {
+    pub const min_width = 680;
+    pub const min_height = 150;
+    pub const pad = space.m;
+    pub const row_height = 44;
+    pub const icon_button = 30;
+    pub const icon = 14;
+    pub const gap = space.s + 2;
+    pub const row_inset = space.xs + 2;
+    /// The name's share of a row, kept between its bounds.
+    pub const name_share = 0.16;
+    pub const name_min = 80;
+    pub const name_max = 150;
+    pub const knob = 26;
+    pub const slider_width = 70;
+    pub const step_height = 28;
+    pub const step_min = 10;
+    pub const step_max = 48;
+    pub const step_gap = 3;
+    pub const beat_gap = 8;
+    pub const playing_ring = 2;
+};
+
+pub const knob = struct {
+    pub const stroke = 3;
+    pub const needle = 2.5;
+    /// Where the needle starts, as a part of the radius.
+    pub const needle_from = 0.25;
+    /// Degrees clockwise from three o'clock.
+    pub const start = 135;
+    pub const sweep = 270;
+};
+
+pub const slider = struct {
+    pub const height = 14;
+    pub const track = 4;
+    pub const handle_width = 6;
+};
+
+pub const meter = struct {
+    pub const floor_db = -60.0;
+    pub const ceiling_db = 6.0;
+    pub const hot_db = -12.0;
+    pub const fall_db_per_second = 30.0;
+};
+
+pub const field = struct {
+    pub const icon = 12;
+    pub const caret_width = 1;
+    pub const blink_seconds = 0.5;
+};
+
+pub const tooltip = struct {
+    pub const pad = space.s;
+    pub const height = 24;
+    pub const offset = 14;
+};
+
+pub const toast = struct {
+    pub const seconds = 6.0;
+    pub const height = 32;
+    pub const pad = space.m;
+};
+
+/// How things respond to the mouse.
+pub const feel = struct {
+    pub const double_click_seconds = 0.35;
+    pub const drag_threshold = 6;
+    /// Knob travel (0 to 1) per pixel dragged and per wheel notch.
+    pub const knob_per_pixel = 0.006;
+    pub const knob_per_notch = 0.03;
+    pub const tempo_per_pixel = 0.5;
+    pub const pan_per_pixel = 0.01;
+    pub const pan_per_notch = 0.05;
+    pub const pitch_per_pixel = 0.1;
+};
+
+fn hex(value: u24) Color {
+    return .init(@intCast(value >> 16), @intCast((value >> 8) & 0xff), @intCast(value & 0xff), 255);
+}

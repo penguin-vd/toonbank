@@ -1,0 +1,86 @@
+//! The icons, drawn as lines on a 14 by 14 grid and scaled to any square.
+
+const rl = @import("raylib");
+const paint = @import("paint.zig");
+
+pub const Icon = enum { play, stop, previous, next, plus, close, search, folder, sound, browser, channels };
+
+const grid = 14.0;
+/// Line weight on the grid.
+const weight = 1.4;
+
+pub fn draw(icon: Icon, area: rl.Rectangle, color: rl.Color) void {
+    const pen: Pen = .{ .area = area, .scale = area.width / grid, .color = color };
+    switch (icon) {
+        .play => rl.drawTriangle(pen.at(4, 2), pen.at(4, 12), pen.at(12, 7), color),
+        .stop => pen.box(3, 3, 8, 8, 1.5),
+        .previous => pen.path(&.{ .{ 9, 3 }, .{ 5, 7 }, .{ 9, 11 } }),
+        .next => pen.path(&.{ .{ 5, 3 }, .{ 9, 7 }, .{ 5, 11 } }),
+        .plus => {
+            pen.path(&.{ .{ 7, 2.5 }, .{ 7, 11.5 } });
+            pen.path(&.{ .{ 2.5, 7 }, .{ 11.5, 7 } });
+        },
+        .close => {
+            pen.path(&.{ .{ 3.5, 3.5 }, .{ 10.5, 10.5 } });
+            pen.path(&.{ .{ 10.5, 3.5 }, .{ 3.5, 10.5 } });
+        },
+        .search => {
+            paint.arc(pen.at(6, 6), 4 * pen.scale, weight * pen.scale, 0, 360, color);
+            pen.path(&.{ .{ 9.2, 9.2 }, .{ 12.5, 12.5 } });
+        },
+        .folder => {
+            pen.box(1.5, 3, 5, 2.5, 0.8);
+            pen.box(1.5, 4.5, 11, 7, 1);
+        },
+        .sound => {
+            for ([_][3]f32{ .{ 2, 6, 8 }, .{ 4.5, 4.5, 9.5 }, .{ 7, 2.5, 11.5 }, .{ 9.5, 5, 9 }, .{ 12, 6.5, 7.5 } }) |bar| {
+                pen.path(&.{ .{ bar[0], bar[1] }, .{ bar[0], bar[2] } });
+            }
+        },
+        .browser => pen.path(&.{
+            .{ 1.8, 3.5 }, .{ 5.6, 3.5 }, .{ 7, 5 }, .{ 12.2, 5 }, .{ 12.2, 11.2 }, .{ 1.8, 11.2 }, .{ 1.8, 3.5 },
+        }),
+        // Two cables crossing, with their plugs.
+        .channels => {
+            pen.curve(.{ 2, 3.5 }, .{ 8, 3.5 }, .{ 6, 10.5 }, .{ 12, 10.5 });
+            pen.curve(.{ 2, 10.5 }, .{ 8, 10.5 }, .{ 6, 3.5 }, .{ 12, 3.5 });
+            for ([_][2]f32{ .{ 2, 3.5 }, .{ 12, 10.5 }, .{ 2, 10.5 }, .{ 12, 3.5 } }) |end| {
+                const at = pen.at(end[0], end[1]);
+                paint.circle(at.x, at.y, 1.4 * pen.scale, color);
+            }
+        },
+    }
+}
+
+const Pen = struct {
+    area: rl.Rectangle,
+    scale: f32,
+    color: rl.Color,
+
+    fn at(self: Pen, x: f32, y: f32) rl.Vector2 {
+        return .{ .x = self.area.x + x * self.scale, .y = self.area.y + y * self.scale };
+    }
+
+    fn path(self: Pen, points: []const [2]f32) void {
+        for (points[0 .. points.len - 1], points[1..]) |a, b| {
+            paint.line(self.at(a[0], a[1]), self.at(b[0], b[1]), weight * self.scale, self.color);
+        }
+    }
+
+    fn box(self: Pen, x: f32, y: f32, width: f32, height: f32, radius: f32) void {
+        const corner = self.at(x, y);
+        paint.rounded(
+            .{ .x = corner.x, .y = corner.y, .width = width * self.scale, .height = height * self.scale },
+            radius * self.scale,
+            self.color,
+        );
+    }
+
+    fn curve(self: Pen, a: [2]f32, b: [2]f32, c: [2]f32, d: [2]f32) void {
+        const from = self.at(a[0], a[1]);
+        const to = self.at(d[0], d[1]);
+        rl.drawSplineSegmentBezierCubic(from, self.at(b[0], b[1]), self.at(c[0], c[1]), to, weight * self.scale, self.color);
+        paint.circle(from.x, from.y, weight * self.scale / 2, self.color);
+        paint.circle(to.x, to.y, weight * self.scale / 2, self.color);
+    }
+};

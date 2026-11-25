@@ -13,6 +13,7 @@ const step_ticks = graph_zig.step_ticks;
 
 pub const min_bpm = 10.0;
 pub const max_bpm = 522.0; // FL Studio's range
+pub const default_bpm = 120.0;
 pub const max_patterns = 999;
 
 pub const Channel = struct {
@@ -31,7 +32,7 @@ pub const Pattern = struct {
 
 pub const Project = struct {
     gpa: std.mem.Allocator,
-    bpm: f64 = 120,
+    bpm: f64 = default_bpm,
     /// In rack order.
     channels: std.ArrayList(Channel) = .empty,
     /// Never empty.

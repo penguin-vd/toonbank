@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-A personal, FL Studio-style DAW for Linux in Zig: raylib UI, JACK audio through PipeWire, own DSP,
+**toonbank**: a personal, FL Studio-style DAW for Linux in Zig: raylib UI, JACK audio through PipeWire, own DSP,
 later CLAP plugins and `.flp` import. `ARCHITECTURE.md` is the source of truth (stack, threads, data
 model, milestones); read it before changing anything structural. If something in it turns out wrong
 or impractical, say so before deviating.
@@ -12,8 +12,10 @@ or impractical, say so before deviating.
   them only through the SPSC queues in `src/engine/messages.zig`.
 - **Never commit Image-Line content**: no FL projects, presets or samples. `~/Documents/Image-Line`
   is the owner's own work and for local testing only: read it, never write into it.
-- **Permissive dependencies only, no GPL.** The project may go public. Vendored code sits in
-  `vendor/` with its licence beside it.
+- **Permissive dependencies only, no GPL.** The project may go public. Vendored code and fonts sit
+  in `vendor/` with their licence beside them.
+- **No loose visual values in the UI.** Colours, corners, spacing, sizes and type styles live in
+  `src/ui/theme.zig`; anything drawn twice becomes a component in `src/ui/components/`.
 - **Offline render equals real time.** The engine's output must not depend on the block size;
   anything that ramps or ages counts frames, never blocks.
 - **Don't play sound unasked.** Test with `zig build test`, the probe, or `--no-connect`.
@@ -22,11 +24,12 @@ or impractical, say so before deviating.
 ## Run
 
 ```sh
-zig build run -- kick.wav snare.wav --bpm 140   # the DAW; each sample becomes a channel
-zig build run -- --browse DIR                   # empty rack, the browser opened in DIR
+zig build run -- kick.wav snare.wav --bpm 140   # the app; each sample becomes a channel
+zig build run -- --browse DIR                   # no channels, the browser opened in DIR
 zig build test                                  # headless tests: model, engine, DSP, decoding
 zig build probe                                 # the UI in a hidden window, no audio device
 zig build probe -- --shot ui.png                # ... and keep a picture of it
+zig build probe -- --size 980x480               # ... at another window size (this is the smallest)
 zig build -Doptimize=safe                       # the build to actually use: a plain one is debug
 scripts/setup.sh                                # once per clone: git's pre-commit (format, changelog, test, probe)
 ```
@@ -34,10 +37,16 @@ scripts/setup.sh                                # once per clone: git's pre-comm
 Never open a visible window: the owner tests the window on their own screen. Check the UI with the
 probe, and add to it when a view or interaction is added.
 
-Layout (`ARCHITECTURE.md` has the plan): `src/daw.zig` is the headless core's root (`model/`,
+Layout (`ARCHITECTURE.md` has the plan): `src/core.zig` is the headless core's root (`model/`,
 `engine/`, `dsp/`, `io/`, `util/`, `backend/offline.zig`), which links neither JACK nor raylib.
 `src/main.zig` is the executable: `backend/jack.zig` and `ui/`. `src/probe.zig` drives the same UI
-with made-up input. `tests/` runs the engine through the offline backend.
+with made-up input.
+
+UI: `ui/app.zig` runs a frame; `ui/desktop.zig` holds the floating widgets and `ui/dock.zig` the
+bar below them; each widget's content is a file in `ui/views/`. Layout is computed by pure functions
+(`views.*.Row`, `dock.Layout`, `components/window.zig`), which the probe uses to click things.
+`ui/ui.zig` is the immediate-mode context: only the topmost layer under the mouse reacts.
+`tests/` runs the engine through the offline backend.
 
 ## Zig setup
 
@@ -58,8 +67,14 @@ with made-up input. `tests/` runs the engine through the offline backend.
 - Interface: Focusrite Scarlett 2i2 2nd Gen, PipeWire's default sink, 48 kHz. The default quantum is
   1024 frames; `PIPEWIRE_LATENCY=256/48000` in front of the command asks for less.
 - Start-up without a window, up to a running JACK client: `env -u WAYLAND_DISPLAY DISPLAY=:99
-  zig-out/bin/daw --no-connect` (it ends with `error.NoWindow`).
+  zig-out/bin/toonbank --no-connect` (it ends with `error.NoWindow`).
 - The desktop is Hyprland on Wayland; raylib runs through XWayland.
+
+## Design
+
+The look is designed on a Claude Design canvas before it is built (link in the owner's memory
+notes): read it, comments too, before changing the UI's looks. Check results with the probe's
+picture.
 
 ## Working style
 

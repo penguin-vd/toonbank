@@ -1,4 +1,4 @@
-//! The headless core of the DAW. No JACK, no window: those live in the executable.
+//! The headless core of toonbank. No JACK, no window: those live in the executable.
 
 pub const SpscQueue = @import("util/spsc.zig").SpscQueue;
 pub const interpolate = @import("dsp/interpolate.zig");

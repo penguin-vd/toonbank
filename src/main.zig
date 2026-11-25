@@ -1,18 +1,22 @@
 const std = @import("std");
 const rl = @import("raylib");
-const daw = @import("daw");
+const core = @import("core");
 const Jack = @import("backend/jack.zig").Jack;
 const App = @import("ui/app.zig").App;
 const Input = @import("ui/input.zig").Input;
-const layout = @import("ui/layout.zig");
+const Fonts = @import("ui/text.zig").Fonts;
+const theme = @import("ui/theme.zig");
+
+/// Only matters where the driver ignores V-sync: above any monitor here, so it never fights it.
+const frame_cap = 360;
 
 const usage =
-    \\usage: daw [sample.wav ...] [options]
+    \\usage: toonbank [sample.wav ...] [options]
     \\
     \\Each sample becomes a channel in the rack.
     \\
     \\  --bpm <tempo>    tempo, 10 to 522 (default 120)
-    \\  --browse <dir>   where the browser opens (default: $DAW_SAMPLES, else your home folder)
+    \\  --browse <dir>   where the browser opens (default: $TOONBANK_SAMPLES, else your home folder)
     \\  --play           start playing right away
     \\  --no-connect     don't connect to the system playback ports
     \\  --help           print this
@@ -44,7 +48,7 @@ const Options = struct {
                 return error.UnknownArgument;
             } else try options.samples.append(arena, arg);
         }
-        if (!(options.bpm >= daw.project.min_bpm and options.bpm <= daw.project.max_bpm)) return error.TempoOutOfRange;
+        if (!(options.bpm >= core.project.min_bpm and options.bpm <= core.project.max_bpm)) return error.TempoOutOfRange;
         return options;
     }
 };
@@ -56,38 +60,38 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(arena);
     _ = args.skip();
     const options = Options.parse(arena, &args) catch |err| {
-        std.debug.print("daw: {s}\n\n{s}", .{ @errorName(err), usage });
+        std.debug.print("toonbank: {s}\n\n{s}", .{ @errorName(err), usage });
         std.process.exit(2);
     };
     if (options.help) return std.debug.print("{s}", .{usage});
 
     // Teardown runs bottom-up: JACK stops first, then the engine's graphs go, then the project.
-    var project: daw.project.Project = try .init(gpa);
+    var project: core.project.Project = try .init(gpa);
     defer project.deinit();
     project.bpm = options.bpm;
     for (options.samples.items) |path| {
         addChannel(init.io, &project, path) catch |err| {
-            std.debug.print("daw: can't load {s}: {s}\n", .{ path, @errorName(err) });
+            std.debug.print("toonbank: can't load {s}: {s}\n", .{ path, @errorName(err) });
             std.process.exit(1);
         };
     }
 
-    const engine = try gpa.create(daw.Engine);
+    const engine = try gpa.create(core.Engine);
     defer gpa.destroy(engine);
     engine.* = .init(48000);
     defer engine.releaseGraphs(gpa);
 
-    const browse = options.browse orelse init.environ_map.get("DAW_SAMPLES") orelse
+    const browse = options.browse orelse init.environ_map.get("TOONBANK_SAMPLES") orelse
         init.environ_map.get("HOME") orelse ".";
     var app = App.init(gpa, init.io, engine, &project, browse) catch |err| {
-        std.debug.print("daw: can't browse {s}: {s}\n", .{ browse, @errorName(err) });
+        std.debug.print("toonbank: can't browse {s}: {s}\n", .{ browse, @errorName(err) });
         std.process.exit(1);
     };
     defer app.deinit();
 
     var jack: Jack = undefined;
-    jack.open(engine, "daw") catch |err| {
-        std.debug.print("daw: can't open a JACK client ({s}); is PipeWire running?\n", .{@errorName(err)});
+    jack.open(engine, "toonbank") catch |err| {
+        std.debug.print("toonbank: can't open a JACK client ({s}); is PipeWire running?\n", .{@errorName(err)});
         std.process.exit(1);
     };
     defer jack.close();
@@ -99,19 +103,25 @@ pub fn main(init: std.process.Init) !void {
     }
 
     rl.setTraceLogLevel(.warning);
-    rl.setConfigFlags(.{ .window_resizable = true });
-    rl.initWindow(layout.default_width, layout.default_height, "daw");
+    // Multisampling smooths the rounded corners, knobs and lines; V-sync draws at the monitor's
+    // refresh rate.
+    rl.setConfigFlags(.{ .window_resizable = true, .msaa_4x_hint = true, .vsync_hint = true });
+    rl.initWindow(theme.window.width, theme.window.height, "toonbank");
     if (!rl.isWindowReady()) return error.NoWindow;
     defer rl.closeWindow();
-    rl.setWindowMinSize(layout.min_width, layout.min_height);
+    rl.setWindowMinSize(theme.window.min_width, theme.window.min_height);
     rl.setExitKey(.null); // Escape mustn't throw away the project
-    rl.setTargetFPS(60);
+    var fonts: Fonts = try .load();
+    defer fonts.unload();
+    app.ui.fonts = &fonts;
+    rl.setTargetFPS(frame_cap);
 
     while (!rl.windowShouldClose()) {
         app.audio = .{
             .sample_rate = jack.sample_rate.load(.monotonic),
             .buffer_size = jack.buffer_size.load(.monotonic),
             .xruns = jack.xruns.load(.monotonic),
+            .dsp_load = jack.dspLoad(),
             .gone = jack.server_gone.load(.monotonic),
         };
         rl.beginDrawing();
@@ -120,8 +130,8 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn addChannel(io: std.Io, project: *daw.project.Project, path: []const u8) !void {
-    const sample = try daw.sample.Shared.load(project.gpa, io, path);
+fn addChannel(io: std.Io, project: *core.project.Project, path: []const u8) !void {
+    const sample = try core.sample.Shared.load(project.gpa, io, path);
     defer sample.release(project.gpa);
     _ = try project.addChannel(std.fs.path.stem(path), sample);
 }

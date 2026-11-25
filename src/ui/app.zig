@@ -3,40 +3,49 @@
 
 const std = @import("std");
 const rl = @import("raylib");
-const daw = @import("daw");
-const widgets = @import("widgets.zig");
-const input = @import("input.zig");
-const layout_zig = @import("layout.zig");
-const rack = @import("rack.zig");
-const Browser = @import("browser.zig").Browser;
+const core = @import("core");
+const theme = @import("theme.zig");
+const paint = @import("paint.zig");
+const text = @import("text.zig");
+const window = @import("components/window.zig");
+const Ui = @import("ui.zig").Ui;
+const Input = @import("input.zig").Input;
+const desktop_zig = @import("desktop.zig");
+const dock_zig = @import("dock.zig");
+const browser_zig = @import("views/browser.zig");
+const channels_zig = @import("views/channels.zig");
 
-const Layout = layout_zig.Layout;
-const Project = daw.project.Project;
-const Loader = daw.loader.Loader;
-const ChannelParams = daw.graph.ChannelParams;
-const ppq = daw.time.ppq;
+const Rect = rl.Rectangle;
+const Project = core.project.Project;
+const Loader = core.loader.Loader;
+const ChannelParams = core.graph.ChannelParams;
 
-/// What the backend says about itself, for the status bar.
+/// What the backend says about itself, for the dock.
 pub const Audio = struct {
     sample_rate: u32,
     buffer_size: u32,
     xruns: u32,
+    /// Percent of the time available.
+    dsp_load: f32,
     gone: bool,
 };
 
 pub const App = struct {
     gpa: std.mem.Allocator,
-    engine: *daw.Engine,
+    engine: *core.Engine,
     project: *Project,
     loader: Loader,
-    browser: Browser,
-    ui: input.Ui = .{},
+
+    ui: Ui = .{},
+    desktop: desktop_zig.Desktop = .{},
+    dock: dock_zig.Dock = .{},
+    browser: browser_zig.Browser,
+    channels: channels_zig.Channels = .{},
     audio: ?Audio = null,
 
     // The engine's last report.
     playing: bool = false,
     tick: f64 = 0,
-    meters: [2]widgets.Meter = .{ .{}, .{} },
 
     /// The project changed in a way that needs a new graph.
     dirty: bool = true,
@@ -44,15 +53,14 @@ pub const App = struct {
     pending_trigger: ?u8 = null,
 
     selected: ?usize = null,
-    rack_scroll: f32 = 0,
 
     /// Something that went wrong, shown for a while.
     message_buffer: [256]u8 = undefined,
     message_len: usize = 0,
     message_seconds: f32 = 0,
 
-    /// `browse` is the folder the browser opens in.
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, engine: *daw.Engine, project: *Project, browse: []const u8) !App {
+    /// `browse` is the folder the browser opens in. Set `ui.fonts` before the first frame.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, engine: *core.Engine, project: *Project, browse: []const u8) !App {
         return .{
             .gpa = gpa,
             .engine = engine,
@@ -69,30 +77,64 @@ pub const App = struct {
         self.* = undefined;
     }
 
+    /// The area the widgets float in: the window above the dock.
+    pub fn desktopArea(width: f32, height: f32) Rect {
+        return .{ .x = 0, .y = 0, .width = width, .height = dock_zig.Layout.init(width, height).area.y };
+    }
+
     /// One frame: takes in what happened, handles the input, draws, and sends what changed.
     /// Call between raylib's begin and end of drawing.
-    pub fn frame(self: *App, in: input.Input, width: f32, height: f32) void {
-        const layout: Layout = .{ .width = width, .height = height };
-        self.ui.begin(in);
+    pub fn frame(self: *App, input: Input, width: f32, height: f32) void {
+        const ui = &self.ui;
+        ui.begin(input);
         self.takeEvents();
         self.takeLoads();
         self.keys();
 
-        rl.clearBackground(widgets.background);
-        rack.frame(self, layout);
-        const action = self.browser.frame(&self.ui, layout);
-        self.browserAction(action, layout);
-        self.toolbar(layout);
-        self.statusBar(layout);
-        if (self.browser.draggedName()) |name| {
-            const mouse = self.ui.input.mouse;
-            const label_width: f32 = @floatFromInt(rl.measureText(name, 10) + 16);
-            rl.drawRectangleRounded(.{ .x = mouse.x + 10, .y = mouse.y + 6, .width = label_width, .height = 22 }, 0.3, 4, widgets.hover);
-            widgets.text(name, mouse.x + 18, mouse.y + 12, 10, widgets.bright);
+        const dock = dock_zig.Layout.init(width, height);
+        const area = desktopArea(width, height);
+        // Only the topmost thing under the mouse reacts. A held widget keeps it.
+        const under: ?desktop_zig.WindowId = if (self.desktop.grab) |grab|
+            grab.id
+        else if (rl.checkCollisionPointRec(input.mouse, dock.area))
+            null
+        else
+            self.desktop.topAt(input.mouse, area);
+        ui.pointer = if (under) |id|
+            .{ .window = id }
+        else if (rl.checkCollisionPointRec(input.mouse, dock.area))
+            .dock
+        else
+            .none;
+        self.desktop.update(ui, area, under);
+
+        rl.clearBackground(theme.color.ground);
+        var action: browser_zig.Action = .none;
+        for (self.desktop.order) |id| {
+            if (!self.desktop.isOpen(id)) continue;
+            const rect = self.desktop.rect(id, area);
+            ui.layer = .{ .window = id };
+            if (window.frame(ui, rect, id.title())) self.desktop.close(id);
+            const content = window.content(rect);
+            ui.pushClip(content);
+            switch (id) {
+                .browser => action = self.browser.frame(ui, content),
+                .channels => self.channels.frame(self, content),
+            }
+            ui.popClip();
+            window.grip(ui, rect, if (self.desktop.grab) |grab| grab.id == id else false);
         }
+        ui.layer = .dock;
+        self.dock.frame(self, dock);
+        ui.layer = .none;
+
+        self.browserAction(action, area);
+        self.drawDrag();
+        self.drawMessage(width, dock.area.y);
+        ui.drawTooltip(width, height);
 
         self.flush();
-        self.ui.end();
+        ui.end();
     }
 
     /// Changes a channel's knobs without a new graph.
@@ -102,9 +144,48 @@ pub const App = struct {
         self.sendOrRebuild(.{ .set_params = .{ .slot = channel.slot, .params = params } });
     }
 
+    pub fn setTempo(self: *App, bpm: f64) void {
+        self.project.bpm = bpm;
+        self.sendOrRebuild(.{ .set_tempo = bpm });
+    }
+
+    /// Past the last pattern is the last one.
+    pub fn selectPattern(self: *App, index: usize) void {
+        const clamped = @min(index, self.project.patterns.items.len - 1);
+        if (clamped == self.project.current) return;
+        self.project.current = clamped;
+        self.dirty = true;
+    }
+
+    pub fn addPattern(self: *App) void {
+        self.project.addPattern() catch |err| return self.fail("Can't add a pattern: {s}", .{@errorName(err)});
+        self.dirty = true;
+    }
+
     pub fn selectAndAudition(self: *App, index: usize) void {
         self.selected = index;
         self.pending_trigger = self.project.channels.items[index].slot;
+    }
+
+    pub fn togglePlay(self: *App) void {
+        self.send(if (self.playing) .stop else .play);
+    }
+
+    pub fn send(self: *App, command: core.messages.Command) void {
+        // Only full if the audio thread has stopped taking commands.
+        if (!self.engine.commands.push(command)) self.fail("The audio engine isn't responding", .{});
+    }
+
+    pub fn fail(self: *App, comptime fmt: []const u8, args: anytype) void {
+        const message = text.format(&self.message_buffer, fmt, args);
+        self.message_len = message.len;
+        self.message_seconds = theme.toast.seconds;
+        std.log.warn("{s}", .{message});
+    }
+
+    /// For a change the next graph carries too.
+    fn sendOrRebuild(self: *App, command: core.messages.Command) void {
+        if (!self.engine.commands.push(command)) self.dirty = true;
     }
 
     fn takeEvents(self: *App) void {
@@ -117,7 +198,7 @@ pub const App = struct {
             },
             .graph_retired => |graph| graph.destroy(self.gpa),
         };
-        for (&self.meters, peak) |*meter, p| meter.update(p, self.ui.input.dt);
+        for (&self.dock.meters, peak) |*meter, p| meter.update(p, self.ui.input.dt);
     }
 
     fn takeLoads(self: *App) void {
@@ -126,21 +207,22 @@ pub const App = struct {
             defer self.gpa.free(result.path);
             const file = std.fs.path.basename(result.path);
             const sample = result.sample catch |err| {
-                self.fail("can't load {s}: {s}", .{ file, @errorName(err) });
+                self.fail("Can't load {s}: {s}", .{ file, @errorName(err) });
                 continue;
             };
             defer sample.release(self.gpa);
             self.use(std.fs.path.stem(file), sample, result.purpose) catch |err| {
-                self.fail("can't use {s}: {s}", .{ file, @errorName(err) });
+                self.fail("Can't use {s}: {s}", .{ file, @errorName(err) });
             };
         }
     }
 
-    fn use(self: *App, name: []const u8, sample: *daw.sample.Shared, purpose: daw.loader.Purpose) !void {
+    fn use(self: *App, name: []const u8, sample: *core.sample.Shared, purpose: core.loader.Purpose) !void {
         switch (purpose) {
             .preview => {
                 self.project.setPreview(sample);
-                self.pending_trigger = daw.graph.preview_slot;
+                self.browser.setPreview(name, sample.sample);
+                self.pending_trigger = core.graph.preview_slot;
             },
             .add => self.selected = try self.project.addChannel(name, sample),
             .replace => |slot| {
@@ -156,6 +238,8 @@ pub const App = struct {
     }
 
     fn keys(self: *App) void {
+        // A text field is taking them.
+        if (self.ui.focus.kind != .none) return;
         const in = self.ui.input;
         if (in.space) self.togglePlay();
         if (in.home) self.send(.{ .seek = 0 });
@@ -166,131 +250,63 @@ pub const App = struct {
         };
     }
 
-    fn browserAction(self: *App, action: @import("browser.zig").Action, layout: Layout) void {
-        const path, const purpose: daw.loader.Purpose = switch (action) {
+    fn browserAction(self: *App, action: browser_zig.Action, area: Rect) void {
+        const path, const purpose: core.loader.Purpose = switch (action) {
             .none => return,
             .preview => |path| .{ path, .preview },
             .add => |path| .{ path, .add },
+            // Dropped on a channel: replace its sample. Elsewhere in the widget: a new channel.
             .drop => |path| blk: {
-                if (!self.ui.over(layout.rows())) return;
+                const mouse = self.ui.input.mouse;
+                if (self.desktop.topAt(mouse, area) != .channels) return;
+                const content = window.content(self.desktop.rect(.channels, area));
+                if (!rl.checkCollisionPointRec(mouse, channels_zig.list(content))) return;
                 for (self.project.channels.items, 0..) |channel, i| {
-                    if (self.ui.over(layout.row(i, self.rack_scroll))) break :blk .{ path, .{ .replace = channel.slot } };
+                    const row: channels_zig.Row = .init(content, i, self.channels.scroll);
+                    if (rl.checkCollisionPointRec(mouse, row.area)) break :blk .{ path, .{ .replace = channel.slot } };
                 }
                 break :blk .{ path, .add };
             },
         };
-        self.loader.request(path, purpose) catch |err| self.fail("can't load: {s}", .{@errorName(err)});
+        self.loader.request(path, purpose) catch |err| self.fail("Can't load: {s}", .{@errorName(err)});
     }
 
-    fn toolbar(self: *App, layout: Layout) void {
-        const ui = &self.ui;
-        rl.drawRectangleRec(layout.toolbar(), widgets.background);
-
-        const play = layout.play();
-        if (ui.clicked(play)) self.togglePlay();
-        widgets.button(play, if (self.playing) "Stop" else "Play", 20, self.playing, ui.over(play));
-        if (ui.over(play)) ui.hint("Space: play or stop", .{});
-
-        const tempo = layout.tempo();
-        if (ui.drag(.{ .kind = .bpm }, tempo, self.project.bpm, .{
-            .min = daw.project.min_bpm,
-            .max = daw.project.max_bpm,
-            .default = 120,
-            .per_pixel = 0.5,
-            .per_notch = 1,
-            .step = 1,
-        })) |bpm| {
-            self.project.bpm = bpm;
-            self.sendOrRebuild(.{ .set_tempo = bpm });
-        }
-        if (ui.over(tempo) or ui.active.kind == .bpm) {
-            rl.drawRectangleRounded(tempo, 0.2, 4, widgets.panel);
-            ui.hint("Tempo: drag or scroll, double click for 120", .{});
-        }
-        var buffer: [64]u8 = undefined;
-        widgets.readout(tempo.x + 8, 14, "BPM", widgets.format(&buffer, "{d:.2}", .{self.project.bpm}));
-
-        const total: u32 = @intFromFloat(@max(0, self.tick));
-        const beat = total / ppq;
-        widgets.readout(Layout.position_x, 14, "BAR : BEAT : TICK", widgets.format(&buffer, "{d}:{d}:{d:0>3}", .{
-            beat / 4 + 1, beat % 4 + 1, total % ppq,
-        }));
-
-        self.patterns(layout);
-
-        for (&self.meters, 0..) |*meter, i| {
-            meter.draw(layout.meter(i));
-            // Clicking either meter clears both clip lights.
-            if (ui.clicked(layout.meter(i))) for (&self.meters) |*m| {
-                m.clipped = false;
-            };
-            if (ui.over(layout.meter(i))) ui.hint("Output level: click to clear the clip lights", .{});
-        }
+    /// The name of a file being dragged, beside the mouse.
+    fn drawDrag(self: *App) void {
+        const name = self.browser.draggedName() orelse return;
+        const mouse = self.ui.input.mouse;
+        const area: Rect = .{
+            .x = mouse.x + theme.tooltip.offset,
+            .y = mouse.y,
+            .width = self.ui.fonts.width(.label, name) + 2 * theme.tooltip.pad,
+            .height = theme.tooltip.height,
+        };
+        paint.shadow(area, theme.radius.control);
+        paint.rounded(area, theme.radius.control, theme.color.hover);
+        self.ui.fonts.drawIn(.label, name, area, theme.color.text, .centre);
+        self.ui.tooltip_len = 0;
     }
 
-    fn patterns(self: *App, layout: Layout) void {
-        const ui = &self.ui;
-        const project = self.project;
-        const previous = layout.patternPrevious();
-        const next = layout.patternNext();
-        const add = layout.patternAdd();
-        const before = project.current;
-        if (ui.clicked(previous) and project.current > 0) project.current -= 1;
-        if (ui.clicked(next) and project.current + 1 < project.patterns.items.len) project.current += 1;
-        if (ui.over(layout.patternName()) and ui.input.wheel != 0) {
-            if (ui.input.wheel > 0 and project.current > 0) project.current -= 1;
-            if (ui.input.wheel < 0 and project.current + 1 < project.patterns.items.len) project.current += 1;
-        }
-        if (ui.clicked(add)) project.addPattern() catch |err| self.fail("can't add a pattern: {s}", .{@errorName(err)});
-        if (project.current != before) self.dirty = true;
-
-        widgets.text("PATTERN", previous.x, 10, 10, widgets.dim);
-        widgets.button(previous, "<", 20, false, ui.over(previous));
-        widgets.button(next, ">", 20, false, ui.over(next));
-        widgets.button(add, "+", 20, false, ui.over(add));
-        var buffer: [48]u8 = undefined;
-        widgets.button(layout.patternName(), widgets.format(&buffer, "{d} of {d}", .{
-            project.current + 1, project.patterns.items.len,
-        }), 20, false, false);
-        if (ui.over(add)) ui.hint("New empty pattern", .{});
-    }
-
-    fn statusBar(self: *App, layout: Layout) void {
-        const bar = layout.status();
-        rl.drawRectangleRec(bar, widgets.panel_dark);
-        var buffer: [256]u8 = undefined;
-
-        var right = bar.width - 10;
-        if (self.audio) |audio| {
-            const state = if (audio.gone)
-                "Audio server shut down: restart the DAW"
-            else
-                widgets.format(&buffer, "JACK  {d} Hz  {d} frames  {d} xruns", .{
-                    audio.sample_rate, audio.buffer_size, audio.xruns,
-                });
-            right -= @floatFromInt(rl.measureText(state, 10));
-            widgets.text(state, right, bar.y + 8, 10, if (audio.gone) widgets.alert else widgets.dim);
-        }
-
-        widgets.beginClip(.{ .x = 0, .y = bar.y, .width = right - 20, .height = bar.height });
-        defer widgets.endClip();
-        if (self.message_seconds > 0) {
-            const message = widgets.format(&buffer, "{s}", .{self.message_buffer[0..self.message_len]});
-            widgets.text(message, 10, bar.y + 8, 10, widgets.alert);
-        } else if (self.ui.hint_len > 0) {
-            const hint = widgets.format(&buffer, "{s}", .{self.ui.hint_buffer[0..self.ui.hint_len]});
-            widgets.text(hint, 10, bar.y + 8, 10, widgets.bright);
-        } else if (self.loader.busy()) {
-            widgets.text("Loading...", 10, bar.y + 8, 10, widgets.dim);
-        }
+    fn drawMessage(self: *App, width: f32, bottom: f32) void {
+        if (self.message_seconds <= 0) return;
+        const message = self.message_buffer[0..self.message_len :0];
+        const w = @min(width - 2 * theme.desktop.margin, self.ui.fonts.width(.body, message) + 2 * theme.toast.pad);
+        const area: Rect = .{
+            .x = @round((width - w) / 2),
+            .y = bottom - theme.toast.height - theme.desktop.margin,
+            .width = w,
+            .height = theme.toast.height,
+        };
+        paint.shadow(area, theme.radius.control);
+        paint.rounded(area, theme.radius.control, theme.color.raised);
+        self.ui.fonts.drawIn(.body, message, paint.inset(area, theme.space.xs), theme.color.alert, .centre);
     }
 
     /// Sends the graph if the project needs one, then any audition waiting for it.
     fn flush(self: *App) void {
         if (self.dirty) {
             const graph = self.project.compile(self.gpa) catch |err| {
-                self.fail("can't update the audio: {s}", .{@errorName(err)});
-                return;
+                return self.fail("Can't update the audio: {s}", .{@errorName(err)});
             };
             // A full queue means the audio thread is behind: try again next frame.
             if (!self.engine.commands.push(.{ .set_graph = graph })) return graph.destroy(self.gpa);
@@ -299,26 +315,5 @@ pub const App = struct {
         if (self.pending_trigger) |slot| {
             if (self.engine.commands.push(.{ .trigger = slot })) self.pending_trigger = null;
         }
-    }
-
-    fn togglePlay(self: *App) void {
-        self.send(if (self.playing) .stop else .play);
-    }
-
-    fn send(self: *App, command: daw.messages.Command) void {
-        // Only full if the audio thread has stopped taking commands.
-        if (!self.engine.commands.push(command)) self.fail("the audio engine isn't responding", .{});
-    }
-
-    /// For a change the next graph carries too.
-    fn sendOrRebuild(self: *App, command: daw.messages.Command) void {
-        if (!self.engine.commands.push(command)) self.dirty = true;
-    }
-
-    pub fn fail(self: *App, comptime fmt: []const u8, args: anytype) void {
-        const message = widgets.format(&self.message_buffer, fmt, args);
-        self.message_len = message.len;
-        self.message_seconds = 6;
-        std.log.warn("{s}", .{message});
     }
 };
