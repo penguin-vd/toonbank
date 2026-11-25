@@ -1,6 +1,6 @@
-//! The browser widget: folders and the samples in them, a filter, and the last one auditioned.
-//! Click to hear a file, double-click or drag it into the channels to use it. Listing a folder
-//! happens here on the UI thread; decoding doesn't.
+//! The browser widget: the library's folders and the samples in them, a filter, and the last one
+//! auditioned. Click to hear a file, double-click or drag it into the channels to use it. Listing
+//! a folder happens here on the UI thread; decoding doesn't.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -16,9 +16,21 @@ const Rect = rl.Rectangle;
 const Fonts = text.Fonts;
 const metrics = theme.browser;
 
+/// Where the library's folders come from.
+pub const Source = union(enum) {
+    /// The config file, read each time the library is shown, so an edit needs no restart.
+    config: struct { path: []const u8, home: []const u8 },
+    /// Given on the command line, or by the probe.
+    folders: []const []const u8,
+};
+
 pub const Entry = struct {
     name: [:0]const u8,
     folder: bool,
+    /// A library folder's full path.
+    target: ?[:0]const u8 = null,
+    /// A library folder that isn't there.
+    missing: bool = false,
 
     fn lessThan(_: void, a: Entry, b: Entry) bool {
         if (a.folder != b.folder) return a.folder;
@@ -92,9 +104,12 @@ const Preview = struct {
 pub const Browser = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    /// The folder shown, absolute. Owned.
-    path: [:0]u8,
-    /// ".." first unless at the root.
+    source: Source,
+    /// The folder shown, absolute and owned; null shows the library's folders.
+    location: ?[:0]u8 = null,
+    /// The length of the library folder `location` is in: going up from there shows the library.
+    root_len: usize = 0,
+    /// ".." first, except in the library.
     entries: []const Entry = &.{},
     /// Holds `entries` and `shown`.
     arena: std.heap.ArenaAllocator,
@@ -112,17 +127,21 @@ pub const Browser = struct {
     dragging: bool = false,
     path_buffer: [std.fs.max_path_bytes]u8 = undefined,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Browser {
-        const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, path, gpa);
-        var browser: Browser = .{ .gpa = gpa, .io = io, .path = absolute, .arena = .init(gpa) };
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, source: Source) Browser {
+        var browser: Browser = .{ .gpa = gpa, .io = io, .source = source, .arena = .init(gpa) };
         browser.read();
         return browser;
     }
 
     pub fn deinit(self: *Browser) void {
-        self.gpa.free(self.path);
+        if (self.location) |path| self.gpa.free(path);
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    /// Reads the folder shown again.
+    pub fn refresh(self: *Browser) void {
+        self.read();
     }
 
     /// The file being dragged, for the label that follows the mouse.
@@ -157,18 +176,27 @@ pub const Browser = struct {
     }
 
     fn open(self: *Browser, entry: Entry) void {
-        const new = if (std.mem.eql(u8, entry.name, ".."))
-            self.gpa.dupeSentinel(u8, std.fs.path.dirname(self.path) orelse return, 0)
-        else
-            std.fs.path.joinZ(self.gpa, &.{ self.path, entry.name });
-        const path = new catch |err| {
+        const next: ?[:0]u8 = self.follow(entry) catch |err| {
             self.failure = err;
             return;
         };
-        self.gpa.free(self.path);
-        self.path = path;
+        if (self.location) |path| self.gpa.free(path);
+        self.location = next;
         self.filter.clear();
         self.read();
+    }
+
+    /// Where clicking the folder `entry` leads.
+    fn follow(self: *Browser, entry: Entry) !?[:0]u8 {
+        if (entry.target) |target| {
+            const path = try self.gpa.dupeSentinel(u8, target, 0);
+            self.root_len = path.len;
+            return path;
+        }
+        const here = self.location.?;
+        if (!std.mem.eql(u8, entry.name, "..")) return try std.fs.path.joinZ(self.gpa, &.{ here, entry.name });
+        if (here.len <= self.root_len) return null;
+        return try self.gpa.dupeSentinel(u8, std.fs.path.dirname(here) orelse return null, 0);
     }
 
     fn read(self: *Browser) void {
@@ -181,7 +209,8 @@ pub const Browser = struct {
         self.held = null;
         self.dragging = false;
         self.failure = null;
-        self.readEntries() catch |err| {
+        const listed = if (self.location) |path| self.readFolder(path) else self.readLibrary();
+        listed catch |err| {
             self.failure = err;
         };
         self.shown = self.arena.allocator().alloc(usize, self.entries.len) catch |err| {
@@ -191,15 +220,44 @@ pub const Browser = struct {
         self.refilter();
     }
 
-    fn readEntries(self: *Browser) !void {
+    /// The library's folders, in the order given.
+    fn readLibrary(self: *Browser) !void {
+        var config: ?core.config.Config = null;
+        defer if (config) |*c| c.deinit();
+        const folders = switch (self.source) {
+            .folders => |folders| folders,
+            .config => |from| blk: {
+                config = try core.config.Config.load(self.gpa, self.io, from.path, from.home);
+                break :blk config.?.library;
+            },
+        };
+        const arena = self.arena.allocator();
+        const entries = try arena.alloc(Entry, folders.len);
+        for (entries, folders) |*entry, folder| {
+            var missing = false;
+            const target = std.Io.Dir.cwd().realPathFileAlloc(self.io, folder, arena) catch blk: {
+                missing = true;
+                break :blk try arena.dupeSentinel(u8, folder, 0);
+            };
+            const base = std.fs.path.basename(target);
+            entry.* = .{
+                .name = try arena.dupeSentinel(u8, if (base.len > 0) base else target, 0),
+                .folder = true,
+                .target = target,
+                .missing = missing,
+            };
+        }
+        self.entries = entries;
+    }
+
+    fn readFolder(self: *Browser, path: []const u8) !void {
         const arena = self.arena.allocator();
         var entries: std.ArrayList(Entry) = .empty;
-        const has_parent = std.fs.path.dirname(self.path) != null;
-        if (has_parent) try entries.append(arena, .{ .name = "..", .folder = true });
+        try entries.append(arena, .{ .name = "..", .folder = true });
         // The way out stays, whatever happens to the rest.
         self.entries = entries.items;
 
-        var dir = try std.Io.Dir.cwd().openDir(self.io, self.path, .{ .iterate = true });
+        var dir = try std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true });
         defer dir.close(self.io);
         var it = dir.iterate();
         while (try it.next(self.io)) |found| {
@@ -212,8 +270,7 @@ pub const Browser = struct {
             if (!folder and !(kind == .file and std.ascii.endsWithIgnoreCase(found.name, ".wav"))) continue;
             try entries.append(arena, .{ .name = try arena.dupeSentinel(u8, found.name, 0), .folder = folder });
         }
-        const rest = entries.items[@intFromBool(has_parent)..];
-        std.mem.sort(Entry, rest, {}, Entry.lessThan);
+        std.mem.sort(Entry, entries.items[1..], {}, Entry.lessThan);
         self.entries = entries.items;
     }
 
@@ -230,8 +287,9 @@ pub const Browser = struct {
     }
 
     fn fullPath(self: *Browser, i: usize) ?[]const u8 {
+        const here = self.location orelse return self.entries[i].target;
         return std.fmt.bufPrint(&self.path_buffer, "{s}/{s}", .{
-            std.mem.trimEnd(u8, self.path, "/"), self.entries[i].name,
+            std.mem.trimEnd(u8, here, "/"), self.entries[i].name,
         }) catch null;
     }
 
@@ -239,9 +297,17 @@ pub const Browser = struct {
         if (self.filter.frame(ui, .{ .kind = .search }, search(content), "Search this folder")) self.refilter();
 
         const above = caption(content);
-        const folder = std.fs.path.basename(self.path);
-        ui.fonts.drawIn(.label, if (folder.len > 0) folder else "/", above, theme.color.soft, .left);
-        if (ui.over(above)) ui.tooltip("{s}", .{self.path});
+        if (self.location) |path| {
+            const folder = std.fs.path.basename(path);
+            ui.fonts.drawIn(.label, if (folder.len > 0) folder else "/", above, theme.color.soft, .left);
+            if (ui.over(above)) ui.tooltip("{s}", .{path});
+        } else {
+            ui.fonts.drawIn(.label, "Library", above, theme.color.soft, .left);
+            if (ui.over(above)) switch (self.source) {
+                .config => |from| ui.tooltip("Folders come from {s}", .{from.path}),
+                .folders => ui.tooltip("Folders given on the command line", .{}),
+            };
+        }
 
         const action = self.interact(ui, content);
         self.drawList(ui, content);
@@ -298,7 +364,8 @@ pub const Browser = struct {
         defer ui.popClip();
         if (self.failure) |err| {
             var buffer: [128]u8 = undefined;
-            const message = text.format(&buffer, "Can't read this folder: {s}", .{@errorName(err)});
+            const what = if (self.location != null) "this folder" else "the config file";
+            const message = text.format(&buffer, "Can't read {s}: {s}", .{ what, @errorName(err) });
             ui.fonts.drawIn(.label, message, line(content, self.shown_len, self.scroll, self.preview != null), theme.color.alert, .left);
         }
         for (self.visible(), 0..) |i, n| {
@@ -313,14 +380,17 @@ pub const Browser = struct {
             }
             const size = metrics.icon;
             const icon_area: Rect = .{ .x = row.x + theme.space.s, .y = row.y + (row.height - size) / 2, .width = size, .height = size };
-            const color = if (entry.folder or picked) theme.color.accent else theme.color.soft;
+            const color = if (entry.missing) theme.color.alert else if (entry.folder or picked) theme.color.accent else theme.color.soft;
+            if (ui.over(row)) if (entry.target) |target| {
+                ui.tooltip("{s}{s}", .{ target, if (entry.missing) " (not found)" else "" });
+            };
             icons.draw(if (entry.folder) .folder else .sound, icon_area, color);
             ui.fonts.drawIn(.body, entry.name, .{
                 .x = icon_area.x + size + theme.space.s,
                 .y = row.y,
                 .width = row.width - size - 3 * theme.space.s,
                 .height = row.height,
-            }, theme.color.text, .left);
+            }, if (entry.missing) theme.color.soft else theme.color.text, .left);
         }
     }
 

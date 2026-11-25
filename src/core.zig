@@ -4,6 +4,7 @@ pub const SpscQueue = @import("util/spsc.zig").SpscQueue;
 pub const interpolate = @import("dsp/interpolate.zig");
 pub const sample = @import("io/sample.zig");
 pub const loader = @import("io/loader.zig");
+pub const config = @import("io/config.zig");
 pub const time = @import("engine/time.zig");
 pub const messages = @import("engine/messages.zig");
 pub const graph = @import("engine/graph.zig");
@@ -17,6 +18,7 @@ test {
     _ = interpolate;
     _ = sample;
     _ = loader;
+    _ = config;
     _ = time;
     _ = Engine;
     _ = project;

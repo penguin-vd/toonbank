@@ -6,6 +6,7 @@
 const std = @import("std");
 const graph_zig = @import("graph.zig");
 const hermite4 = @import("../dsp/interpolate.zig").hermite4;
+const TempoMap = @import("time.zig").TempoMap;
 const Shared = @import("../io/sample.zig").Shared;
 
 const ChannelParams = graph_zig.ChannelParams;
@@ -25,8 +26,24 @@ const Voice = struct {
     /// Source frames per output frame.
     ratio: f64 = 1,
     velocity: f32 = 1,
+    /// The note's own balance.
+    pan: [2]f32 = .{ 1, 1 },
+    /// The transport tick at which the note ends, if it has a length.
+    end: ?u64 = null,
+    /// Played by hand, not by the pattern.
+    audition: bool = false,
     /// Frames left of the fade out, once cut off.
     fade: ?u32 = null,
+};
+
+/// How a note starts.
+pub const Note = struct {
+    key: u8 = graph_zig.root_key,
+    velocity: f32 = 1,
+    pan: f32 = 0,
+    fine_pitch: f32 = 0,
+    end: ?u64 = null,
+    audition: bool = false,
 };
 
 /// A channel's left and right gain, moving in a straight line to wherever the knobs last put it.
@@ -55,8 +72,8 @@ pub const Sampler = struct {
     pub fn setParams(self: *Sampler, slot: usize, params: ChannelParams, snap: bool) void {
         self.params[slot] = params;
         const level: f32 = if (params.muted) 0 else params.gain;
-        // Balance: the centre leaves a stereo sample as it is.
-        const target: [2]f32 = .{ level * @min(1, 1 - params.pan), level * @min(1, 1 + params.pan) };
+        const sides = balance(params.pan);
+        const target: [2]f32 = .{ level * sides[0], level * sides[1] };
         const gain = &self.gains[slot];
         if (snap) {
             gain.* = .{ .from = target, .to = target };
@@ -66,7 +83,7 @@ pub const Sampler = struct {
     }
 
     /// Starts a note. With every voice busy, the oldest is cut off for it.
-    pub fn start(self: *Sampler, slot: u8, sample: *const Shared, velocity: f32, output_rate: u32) void {
+    pub fn start(self: *Sampler, slot: u8, sample: *const Shared, note: Note, output_rate: u32) void {
         var chosen = &self.voices[0];
         for (&self.voices) |*voice| {
             if (voice.sample == null) {
@@ -75,14 +92,52 @@ pub const Sampler = struct {
             }
             if (voice.age > chosen.age) chosen = voice;
         }
-        const pitch = std.math.pow(f64, 2, @as(f64, self.params[slot].pitch) / 12.0);
+        const semitones = @as(f64, @floatFromInt(note.key)) - graph_zig.root_key +
+            self.params[slot].pitch + note.fine_pitch / 100.0;
+        const pitch = std.math.pow(f64, 2, semitones / 12.0);
         chosen.* = .{
             .sample = sample,
             .slot = slot,
             .ratio = @as(f64, @floatFromInt(sample.sample.sample_rate)) /
                 @as(f64, @floatFromInt(output_rate)) * pitch,
-            .velocity = velocity,
+            .velocity = note.velocity,
+            .pan = balance(note.pan),
+            .end = note.end,
+            .audition = note.audition,
         };
+    }
+
+    /// Lets go of the notes whose end has come by `frame`.
+    pub fn releaseDue(self: *Sampler, tempo: TempoMap, frame: u64) void {
+        for (&self.voices) |*voice| {
+            if (voice.sample == null or voice.fade != null) continue;
+            const end = voice.end orelse continue;
+            if (tempo.frameOf(end) <= frame) voice.fade = ramp_frames;
+        }
+    }
+
+    /// The frame at which the next sounding note ends.
+    pub fn nextRelease(self: *const Sampler, tempo: TempoMap) ?u64 {
+        var next: ?u64 = null;
+        for (self.voices) |voice| {
+            if (voice.sample == null or voice.fade != null) continue;
+            const frame = tempo.frameOf(voice.end orelse continue);
+            if (next == null or frame < next.?) next = frame;
+        }
+        return next;
+    }
+
+    pub fn releaseAuditions(self: *Sampler, slot: u8) void {
+        for (&self.voices) |*voice| {
+            if (voice.sample != null and voice.audition and voice.slot == slot and voice.fade == null) {
+                voice.fade = ramp_frames;
+            }
+        }
+    }
+
+    /// The centre leaves a stereo sample as it is.
+    fn balance(pan: f32) [2]f32 {
+        return .{ @min(1, 1 - pan), @min(1, 1 + pan) };
     }
 
     /// Fades out every voice, or only those of `slot`.
@@ -152,8 +207,8 @@ pub const Sampler = struct {
             const index: usize = @intFromFloat(source);
             const t: f32 = @floatCast(source - @as(f64, @floatFromInt(index)));
             const g = gain.at(gain.elapsed + i + 1);
-            l.* += read(data.left, index, t) * level * g[0];
-            r.* += read(data.right, index, t) * level * g[1];
+            l.* += read(data.left, index, t) * level * g[0] * voice.pan[0];
+            r.* += read(data.right, index, t) * level * g[1] * voice.pan[1];
             voice.age += 1;
         }
     }

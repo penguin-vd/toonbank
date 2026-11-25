@@ -3,6 +3,7 @@ const rl = @import("raylib");
 const core = @import("core");
 const Jack = @import("backend/jack.zig").Jack;
 const App = @import("ui/app.zig").App;
+const Source = @import("ui/views/browser.zig").Source;
 const Input = @import("ui/input.zig").Input;
 const Fonts = @import("ui/text.zig").Fonts;
 const theme = @import("ui/theme.zig");
@@ -13,10 +14,11 @@ const frame_cap = 360;
 const usage =
     \\usage: toonbank [sample.wav ...] [options]
     \\
-    \\Each sample becomes a channel in the rack.
+    \\Each sample becomes a channel in the rack. The browser's folders are set in
+    \\~/.config/toonbank/config.json.
     \\
     \\  --bpm <tempo>    tempo, 10 to 522 (default 120)
-    \\  --browse <dir>   where the browser opens (default: $TOONBANK_SAMPLES, else your home folder)
+    \\  --library <dir>  a folder for the browser, instead of the config file's; repeatable
     \\  --play           start playing right away
     \\  --no-connect     don't connect to the system playback ports
     \\  --help           print this
@@ -26,7 +28,7 @@ const usage =
 const Options = struct {
     samples: std.ArrayList([]const u8) = .empty,
     bpm: f64 = 120,
-    browse: ?[]const u8 = null,
+    library: std.ArrayList([]const u8) = .empty,
     play: bool = false,
     connect: bool = true,
     help: bool = false,
@@ -36,8 +38,8 @@ const Options = struct {
         while (args.next()) |arg| {
             if (std.mem.eql(u8, arg, "--bpm")) {
                 options.bpm = try std.fmt.parseFloat(f64, args.next() orelse return error.MissingValue);
-            } else if (std.mem.eql(u8, arg, "--browse")) {
-                options.browse = args.next() orelse return error.MissingValue;
+            } else if (std.mem.eql(u8, arg, "--library")) {
+                try options.library.append(arena, args.next() orelse return error.MissingValue);
             } else if (std.mem.eql(u8, arg, "--play")) {
                 options.play = true;
             } else if (std.mem.eql(u8, arg, "--no-connect")) {
@@ -81,12 +83,15 @@ pub fn main(init: std.process.Init) !void {
     engine.* = .init(48000);
     defer engine.releaseGraphs(gpa);
 
-    const browse = options.browse orelse init.environ_map.get("TOONBANK_SAMPLES") orelse
-        init.environ_map.get("HOME") orelse ".";
-    var app = App.init(gpa, init.io, engine, &project, browse) catch |err| {
-        std.debug.print("toonbank: can't browse {s}: {s}\n", .{ browse, @errorName(err) });
-        std.process.exit(1);
-    };
+    const home = init.environ_map.get("HOME") orelse ".";
+    const library: Source = if (options.library.items.len > 0)
+        .{ .folders = options.library.items }
+    else
+        .{ .config = .{
+            .path = try core.config.filePath(arena, init.environ_map.get("XDG_CONFIG_HOME"), home),
+            .home = home,
+        } };
+    var app: App = .init(gpa, init.io, engine, &project, library);
     defer app.deinit();
 
     var jack: Jack = undefined;

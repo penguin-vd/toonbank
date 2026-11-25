@@ -17,12 +17,24 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - The app is called toonbank, with its design: the "Mono" look in Geist, a logo, widgets you can
   move, resize, close and reopen, a dock with tempo, position, patterns, transport, DSP load and
   meters, a search in the browser with a waveform of the last audition, and tooltips.
+- Milestone 3, the piano roll and the playlist: draw, move, stretch and erase notes, with a
+  velocity lane; place patterns as clips on 32 tracks, and play the arrangement in song mode.
+  Notes have a pitch and an end; the playlist's ruler seeks; tracks mute.
+- The browser shows the library: the folders listed in `~/.config/toonbank/config.json`
+  (`--library` overrides it). It is a fixed panel on the left, open at the start with the channels;
+  the other widgets open on top, in the middle of the room beside it, at their default size.
 - The window draws at the monitor's refresh rate (V-sync) instead of 60 fps; the meters' tooltip
   shows the frame rate.
 - `CLAUDE.md`, and doka's hooks: `scripts/setup.sh` turns on a pre-commit (format, changelog,
   tests, probe), and Claude Code formats the Zig files it edits.
 
 ### Decided
+
+- A pattern's steps are one bar that repeats over its length; its notes set the length, in whole
+  bars. A step plays its whole sample, a drawn note ends where it ends.
+- Keys are named as in FL Studio: 60, where a sample plays at its own pitch, is C5.
+- When a pattern or song changes length during playback, ticks keep counting and the loop gets a
+  new origin, so sounding notes keep their ends and the playhead its place.
 
 - The UI draws on a multisampled window, and Geist's advances are rounded to the nearest pixel,
   because raylib cuts them down and cramps small text.

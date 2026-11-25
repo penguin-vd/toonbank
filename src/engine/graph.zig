@@ -12,9 +12,17 @@ pub const max_channels = 64;
 pub const preview_slot = max_channels;
 pub const slot_count = max_channels + 1;
 
-pub const steps_per_pattern = 16;
+/// A bar of steps.
+pub const steps_per_bar = 16;
 /// A step is a sixteenth note.
 pub const step_ticks = time.ppq / 4;
+
+/// The key at which a sample plays at its own pitch: MIDI 60, which FL Studio calls C5.
+pub const root_key = 60;
+pub const max_key = 127;
+
+/// What the transport loops over.
+pub const Mode = enum { pattern, song };
 
 /// What a knob changes: sent as a command of its own, without a new graph.
 pub const ChannelParams = struct {
@@ -41,10 +49,18 @@ pub const NoteEvent = struct {
     /// Within the loop.
     tick: u32,
     slot: u8,
+    /// In ticks; 0 plays the whole sample, as a step does.
+    length: u32 = 0,
+    key: u8 = root_key,
     velocity: f32 = 1,
+    /// -1 left, 1 right, on top of the channel's.
+    pan: f32 = 0,
+    /// In cents.
+    fine_pitch: f32 = 0,
 };
 
 pub const RenderGraph = struct {
+    mode: Mode = .pattern,
     bpm: f64,
     loop_ticks: u32,
     slots: [slot_count]Slot = @splat(.{}),

@@ -14,6 +14,8 @@ const desktop_zig = @import("desktop.zig");
 const dock_zig = @import("dock.zig");
 const browser_zig = @import("views/browser.zig");
 const channels_zig = @import("views/channels.zig");
+const Playlist = @import("views/playlist.zig").Playlist;
+const Piano = @import("views/piano.zig").Piano;
 
 const Rect = rl.Rectangle;
 const Project = core.project.Project;
@@ -41,6 +43,8 @@ pub const App = struct {
     dock: dock_zig.Dock = .{},
     browser: browser_zig.Browser,
     channels: channels_zig.Channels = .{},
+    playlist: Playlist = .{},
+    piano: Piano = .{},
     audio: ?Audio = null,
 
     // The engine's last report.
@@ -50,7 +54,9 @@ pub const App = struct {
     /// The project changed in a way that needs a new graph.
     dirty: bool = true,
     /// A slot to audition once the engine has the graph that holds its sample.
-    pending_trigger: ?u8 = null,
+    pending_audition: ?u8 = null,
+    /// A seek to make once the engine has the graph it is meant for.
+    pending_seek: ?u32 = null,
 
     selected: ?usize = null,
 
@@ -59,14 +65,14 @@ pub const App = struct {
     message_len: usize = 0,
     message_seconds: f32 = 0,
 
-    /// `browse` is the folder the browser opens in. Set `ui.fonts` before the first frame.
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, engine: *core.Engine, project: *Project, browse: []const u8) !App {
+    /// Set `ui.fonts` before the first frame.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, engine: *core.Engine, project: *Project, library: browser_zig.Source) App {
         return .{
             .gpa = gpa,
             .engine = engine,
             .project = project,
             .loader = .{ .gpa = gpa, .io = io },
-            .browser = try .init(gpa, io, browse),
+            .browser = .init(gpa, io, library),
         };
     }
 
@@ -116,13 +122,17 @@ pub const App = struct {
             ui.layer = .{ .window = id };
             if (window.frame(ui, rect, id.title())) self.desktop.close(id);
             const content = window.content(rect);
-            ui.pushClip(content);
             switch (id) {
-                .browser => action = self.browser.frame(ui, content),
-                .channels => self.channels.frame(self, content),
+                .browser, .channels => {
+                    ui.pushClip(content);
+                    defer ui.popClip();
+                    if (id == .browser) action = self.browser.frame(ui, content) else self.channels.frame(self, content);
+                },
+                // These put controls in their title bar too, and clip their own parts.
+                .playlist => self.playlist.frame(self, rect),
+                .piano => self.piano.frame(self, rect),
             }
-            ui.popClip();
-            window.grip(ui, rect, if (self.desktop.grab) |grab| grab.id == id else false);
+            if (!id.fixed()) window.grip(ui, rect, if (self.desktop.grab) |grab| grab.id == id else false);
         }
         ui.layer = .dock;
         self.dock.frame(self, dock);
@@ -162,9 +172,38 @@ pub const App = struct {
         self.dirty = true;
     }
 
+    pub fn setMode(self: *App, mode: core.project.Mode) void {
+        if (self.project.mode == mode) return;
+        self.project.mode = mode;
+        self.dirty = true;
+    }
+
+    /// Moves the playhead, after any change of graph on its way.
+    pub fn seek(self: *App, tick: u32) void {
+        self.pending_seek = tick;
+    }
+
+    pub fn toggleWidget(self: *App, id: desktop_zig.WindowId) void {
+        self.desktop.toggle(id);
+        // What is on disk, and in the config file, may have changed since it was last open.
+        if (id == .browser and self.desktop.isOpen(id)) self.browser.refresh();
+    }
+
+    /// Brings the piano roll forward, on channel `index` if given.
+    pub fn openPiano(self: *App, index: ?usize) void {
+        if (index) |i| self.selected = i;
+        if (self.desktop.isOpen(.piano)) self.desktop.raise(.piano) else self.desktop.toggle(.piano);
+    }
+
+    /// The channel the piano roll shows: the selected one, else the first.
+    pub fn pianoChannel(self: *const App) ?usize {
+        if (self.project.channels.items.len == 0) return null;
+        return @min(self.selected orelse 0, self.project.channels.items.len - 1);
+    }
+
     pub fn selectAndAudition(self: *App, index: usize) void {
         self.selected = index;
-        self.pending_trigger = self.project.channels.items[index].slot;
+        self.pending_audition = self.project.channels.items[index].slot;
     }
 
     pub fn togglePlay(self: *App) void {
@@ -222,7 +261,7 @@ pub const App = struct {
             .preview => {
                 self.project.setPreview(sample);
                 self.browser.setPreview(name, sample.sample);
-                self.pending_trigger = core.graph.preview_slot;
+                self.pending_audition = core.graph.preview_slot;
             },
             .add => self.selected = try self.project.addChannel(name, sample),
             .replace => |slot| {
@@ -242,8 +281,9 @@ pub const App = struct {
         if (self.ui.focus.kind != .none) return;
         const in = self.ui.input;
         if (in.space) self.togglePlay();
-        if (in.home) self.send(.{ .seek = 0 });
-        if (in.delete) if (self.selected) |index| {
+        if (in.home) self.seek(0);
+        // Delete belongs to the channels only while they are in front.
+        if (in.delete and self.desktop.front() == .channels) if (self.selected) |index| {
             self.project.removeChannel(index);
             self.selected = null;
             self.dirty = true;
@@ -302,7 +342,7 @@ pub const App = struct {
         self.ui.fonts.drawIn(.body, message, paint.inset(area, theme.space.xs), theme.color.alert, .centre);
     }
 
-    /// Sends the graph if the project needs one, then any audition waiting for it.
+    /// Sends the graph if the project needs one, then what waits for it.
     fn flush(self: *App) void {
         if (self.dirty) {
             const graph = self.project.compile(self.gpa) catch |err| {
@@ -312,8 +352,11 @@ pub const App = struct {
             if (!self.engine.commands.push(.{ .set_graph = graph })) return graph.destroy(self.gpa);
             self.dirty = false;
         }
-        if (self.pending_trigger) |slot| {
-            if (self.engine.commands.push(.{ .trigger = slot })) self.pending_trigger = null;
+        if (self.pending_seek) |tick| {
+            if (self.engine.commands.push(.{ .seek = tick })) self.pending_seek = null;
+        }
+        if (self.pending_audition) |slot| {
+            if (self.engine.commands.push(.{ .audition = .{ .slot = slot } })) self.pending_audition = null;
         }
     }
 };

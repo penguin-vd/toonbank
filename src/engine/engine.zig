@@ -28,6 +28,9 @@ pub const Engine = struct {
     tempo: time.TempoMap,
     /// Every note before this tick (counted over all loop passes) has been played.
     next_tick: u64 = 0,
+    /// The transport tick at which a loop pass began; moves when the loop's length does, so
+    /// ticks keep counting up and sounding notes keep their ends.
+    origin: u64 = 0,
 
     peak: [2]f32 = .{ 0, 0 },
 
@@ -64,7 +67,8 @@ pub const Engine = struct {
     /// The playhead within the loop.
     pub fn playheadTick(self: *const Engine) f64 {
         const graph = self.graph orelse return 0;
-        return @mod(self.tempo.tickAt(self.position), @as(f64, @floatFromInt(graph.loop_ticks)));
+        const since = self.tempo.tickAt(self.position) - @as(f64, @floatFromInt(self.origin));
+        return @mod(since, @as(f64, @floatFromInt(graph.loop_ticks)));
     }
 
     /// Frees every graph the engine still holds, wherever it is. Only call once the backend has
@@ -106,7 +110,8 @@ pub const Engine = struct {
                 .set_graph => |graph| self.swapGraph(graph),
                 .set_tempo => |bpm| self.retime(bpm),
                 .set_params => |c| self.sampler.setParams(c.slot, c.params, false),
-                .trigger => |slot| self.trigger(slot),
+                .audition => |c| self.audition(c.slot, c.key),
+                .audition_end => |slot| self.sampler.releaseAuditions(slot),
             }
         }
     }
@@ -116,6 +121,7 @@ pub const Engine = struct {
         self.tempo.anchor_frame = self.position;
         self.tempo.anchor_tick = tick;
         self.next_tick = @intFromFloat(@ceil(tick));
+        self.origin = 0;
     }
 
     /// Changes the tempo (or follows the sample rate) without moving the playhead.
@@ -129,12 +135,12 @@ pub const Engine = struct {
         self.bpm = bpm;
     }
 
-    fn trigger(self: *Engine, slot: u8) void {
+    fn audition(self: *Engine, slot: u8, key: u8) void {
         const graph = self.graph orelse return;
         const sample = graph.slots[slot].sample orelse return;
         // Auditions don't pile up.
-        if (slot == graph_zig.preview_slot) self.sampler.release(slot);
-        self.sampler.start(slot, sample, 1, self.sample_rate);
+        self.sampler.releaseAuditions(slot);
+        self.sampler.start(slot, sample, .{ .key = key, .audition = true }, self.sample_rate);
     }
 
     fn swapGraph(self: *Engine, new: *const RenderGraph) void {
@@ -149,9 +155,15 @@ pub const Engine = struct {
         }
         if (new.bpm != self.bpm) self.retime(new.bpm);
         const previous = old orelse return;
-        // A different length changes where the loop passes fall: keep the place within the loop.
-        if (new.loop_ticks != previous.loop_ticks) {
-            self.seek(@mod(playhead, @as(f64, @floatFromInt(new.loop_ticks))));
+        if (new.mode != previous.mode) {
+            // Between the pattern and the song there is no place to keep: start over.
+            self.sampler.release(null);
+            self.seek(0);
+        } else if (new.loop_ticks != previous.loop_ticks) {
+            // Keep the place within the loop, counted from a new origin.
+            const within = @mod(playhead, @as(f64, @floatFromInt(new.loop_ticks)));
+            self.origin = @intFromFloat(@max(0, @round(self.tempo.tickAt(self.position) - within)));
+            self.next_tick = @max(self.next_tick, self.origin);
         }
         self.sampler.releaseStrays(new);
         self.retired = previous;
@@ -165,13 +177,18 @@ pub const Engine = struct {
         if (self.events.push(.{ .graph_retired = retired })) self.retired = null;
     }
 
-    /// Splits the block at note times so every note starts on its exact frame.
+    /// Splits the block at note times so every note starts and ends on its exact frame.
     fn render(self: *Engine, left: []f32, right: []f32) void {
         var done: usize = 0;
         while (done < left.len) {
             var n = left.len - done;
             const running = self.playing and self.graph != null;
-            if (running) n = @intCast(@min(n, self.playDue(self.graph.?)));
+            if (running) {
+                n = @intCast(@min(n, self.playDue(self.graph.?)));
+                self.sampler.releaseDue(self.tempo, self.position);
+                // Every end left is later than this frame, so the block always moves on.
+                if (self.sampler.nextRelease(self.tempo)) |frame| n = @intCast(@min(n, frame - self.position));
+            }
             self.sampler.render(left[done..][0..n], right[done..][0..n]);
             if (running) {
                 self.position += n;
@@ -186,20 +203,27 @@ pub const Engine = struct {
     fn playDue(self: *Engine, graph: *const RenderGraph) u64 {
         if (graph.events.len == 0) return std.math.maxInt(u64);
         while (true) {
-            var pass = self.next_tick / graph.loop_ticks;
-            var index = graph.firstEventFrom(self.next_tick % graph.loop_ticks);
+            const since = self.next_tick - self.origin;
+            var pass = since / graph.loop_ticks;
+            var index = graph.firstEventFrom(since % graph.loop_ticks);
             if (index == graph.events.len) {
                 pass += 1;
                 index = 0;
             }
             const tick = graph.events[index].tick;
-            const absolute = pass * graph.loop_ticks + tick;
+            const absolute = self.origin + pass * graph.loop_ticks + tick;
             const frame = self.tempo.frameOf(absolute);
             if (frame > self.position) return frame - self.position;
             for (graph.events[index..]) |event| {
                 if (event.tick != tick) break;
                 const sample = graph.slots[event.slot].sample orelse continue;
-                self.sampler.start(event.slot, sample, event.velocity, self.sample_rate);
+                self.sampler.start(event.slot, sample, .{
+                    .key = event.key,
+                    .velocity = event.velocity,
+                    .pan = event.pan,
+                    .fine_pitch = event.fine_pitch,
+                    .end = if (event.length > 0) absolute + event.length else null,
+                }, self.sample_rate);
             }
             self.next_tick = absolute + 1;
         }

@@ -9,13 +9,14 @@ const text = @import("../text.zig");
 const icons = @import("../icons.zig");
 const knob = @import("../components/knob.zig");
 const slider = @import("../components/slider.zig").slider;
+const button = @import("../components/button.zig");
 const ui_zig = @import("../ui.zig");
 const App = @import("../app.zig").App;
 
 const Rect = rl.Rectangle;
 const Fonts = text.Fonts;
 const ChannelParams = core.graph.ChannelParams;
-const steps = core.graph.steps_per_pattern;
+const steps = core.graph.steps_per_bar;
 const metrics = theme.channels;
 
 /// The rows' area within the widget's content.
@@ -36,6 +37,7 @@ pub const Row = struct {
     pan: Rect,
     volume: Rect,
     pitch: Rect,
+    piano: Rect,
     steps_x: f32,
     step_width: f32,
 
@@ -61,6 +63,7 @@ pub const Row = struct {
         const pan = place(&x, area, metrics.knob, metrics.knob);
         const volume = place(&x, area, metrics.slider_width, theme.slider.height);
         const pitch = place(&x, area, metrics.knob, metrics.knob);
+        const piano = place(&x, area, metrics.piano_button, metrics.piano_button);
         x += theme.space.xs;
         const room = area.x + area.width - theme.space.xs - x;
         const gaps = (steps - 4) * metrics.step_gap + 3 * metrics.beat_gap;
@@ -71,6 +74,7 @@ pub const Row = struct {
             .pan = pan,
             .volume = volume,
             .pitch = pitch,
+            .piano = piano,
             .steps_x = x,
             .step_width = std.math.clamp(@floor((room - gaps) / steps), metrics.step_min, metrics.step_max),
         };
@@ -110,17 +114,17 @@ pub const Channels = struct {
         ui.pushClip(rows);
         defer ui.popClip();
         if (count == 0) {
-            ui.fonts.drawIn(.body, "Double-click a sample in the browser, or drag it here.", rows, theme.color.soft, .centre);
+            ui.fonts.drawIn(.body, "Double-click a sample in the Browser, or drag it here.", rows, theme.color.soft, .centre);
             return;
         }
         for (0..count) |i| {
             const row: Row = .init(content, i, self.scroll);
             if (row.area.y + row.area.height < rows.y or row.area.y > rows.y + rows.height) continue;
-            channel(app, i, row, rows);
+            channel(app, i, row);
         }
     }
 
-    fn channel(app: *App, i: usize, row: Row, visible: Rect) void {
+    fn channel(app: *App, i: usize, row: Row) void {
         const ui = &app.ui;
         const item = &app.project.channels.items[i];
         var params = item.params;
@@ -189,12 +193,22 @@ pub const Channels = struct {
         }
 
         if (!std.meta.eql(params, item.params)) app.setParams(i, params);
-        stepsOf(app, i, row, visible, shown);
+
+        const drawn = app.project.notes(i).len;
+        if (button.frame(ui, row.piano, .ghost)) app.openPiano(i);
+        const lit_color = if (drawn > 0) color else if (ui.over(row.piano)) theme.color.text else theme.color.soft;
+        icons.draw(.piano, paint.centred(row.piano, metrics.icon, metrics.icon), lit_color);
+        if (ui.over(row.piano)) ui.tooltip("Piano roll ({d} note{s})", .{ drawn, if (drawn == 1) "" else "s" });
+        stepsOf(app, i, row, shown);
     }
 
-    fn stepsOf(app: *App, i: usize, row: Row, visible: Rect, color: rl.Color) void {
+    fn stepsOf(app: *App, i: usize, row: Row, color: rl.Color) void {
         const ui = &app.ui;
-        const current: ?usize = if (app.playing) @intFromFloat(app.tick / core.graph.step_ticks) else null;
+        // The steps repeat every bar; in song mode the playhead isn't in this pattern.
+        const current: ?usize = if (app.playing and app.project.mode == .pattern)
+            @as(usize, @intFromFloat(app.tick / core.graph.step_ticks)) % steps
+        else
+            null;
         for (0..steps) |s| {
             const area = row.step(s);
             // Left paints steps on, right paints them off, along the whole stroke.
@@ -204,12 +218,8 @@ pub const Channels = struct {
             }
             const on_stroke = ui.active.kind == .paint_on and ui.input.left_down;
             const off_stroke = ui.active.kind == .paint_off and ui.input.right_down;
-            if ((on_stroke or off_stroke) and ui.layer.eql(ui.pointer)) {
-                const just_pressed = ui.input.left_pressed or ui.input.right_pressed;
-                const from = if (just_pressed) ui.input.mouse else ui.last_mouse;
-                if (crossed(from, ui.input.mouse, paint.intersect(area, visible))) {
-                    if (app.project.setStep(i, s, on_stroke)) app.dirty = true;
-                }
+            if ((on_stroke or off_stroke) and ui.stroked(area)) {
+                if (app.project.setStep(i, s, on_stroke)) app.dirty = true;
             }
 
             const lit = app.project.step(i, s);
@@ -217,19 +227,5 @@ pub const Channels = struct {
             if (current == s) paint.outline(area, theme.radius.small, metrics.playing_ring, theme.color.accent);
             if (ui.over(area)) ui.tooltip("Step {d}: left click on, right click off", .{s + 1});
         }
-    }
-
-    /// Whether the mouse passed over `area` on its way from `from` to `to`.
-    fn crossed(from: rl.Vector2, to: rl.Vector2, area: Rect) bool {
-        if (area.width <= 0 or area.height <= 0) return false;
-        const distance = @max(@abs(to.x - from.x), @abs(to.y - from.y));
-        // Samples closer together than the narrowest step.
-        const samples: usize = @intFromFloat(std.math.clamp(@ceil(distance / 4), 1, 512));
-        for (0..samples + 1) |n| {
-            const t = @as(f32, @floatFromInt(n)) / @as(f32, @floatFromInt(samples));
-            const point: rl.Vector2 = .{ .x = from.x + (to.x - from.x) * t, .y = from.y + (to.y - from.y) * t };
-            if (rl.checkCollisionPointRec(point, area)) return true;
-        }
-        return false;
     }
 };

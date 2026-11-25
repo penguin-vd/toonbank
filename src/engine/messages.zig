@@ -14,8 +14,10 @@ pub const Command = union(enum) {
     set_graph: *const graph.RenderGraph,
     set_tempo: f64,
     set_params: struct { slot: u8, params: graph.ChannelParams },
-    /// Plays a slot's sample once, now.
-    trigger: u8,
+    /// Plays a slot's sample now at a key, in place of that slot's last audition.
+    audition: struct { slot: u8, key: u8 = graph.root_key },
+    /// Lets go of a slot's audition.
+    audition_end: u8,
 };
 
 /// Audio → UI.

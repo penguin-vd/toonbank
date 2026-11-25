@@ -3,7 +3,7 @@
 const rl = @import("raylib");
 const paint = @import("paint.zig");
 
-pub const Icon = enum { play, stop, previous, next, plus, close, search, folder, sound, browser, channels };
+pub const Icon = enum { play, stop, previous, next, plus, close, search, folder, sound, browser, channels, playlist, piano };
 
 const grid = 14.0;
 /// Line weight on the grid.
@@ -40,6 +40,18 @@ pub fn draw(icon: Icon, area: rl.Rectangle, color: rl.Color) void {
         .browser => pen.path(&.{
             .{ 1.8, 3.5 }, .{ 5.6, 3.5 }, .{ 7, 5 }, .{ 12.2, 5 }, .{ 12.2, 11.2 }, .{ 1.8, 11.2 }, .{ 1.8, 3.5 },
         }),
+        // Clips staggered over three tracks.
+        .playlist => {
+            pen.box(1.5, 2.5, 7, 2, 1);
+            pen.box(5, 6, 7.5, 2, 1);
+            pen.box(2.5, 9.5, 5, 2, 1);
+        },
+        // Keys in a frame.
+        .piano => {
+            pen.path(&.{ .{ 1.8, 2.5 }, .{ 12.2, 2.5 }, .{ 12.2, 11.5 }, .{ 1.8, 11.5 }, .{ 1.8, 2.5 } });
+            pen.path(&.{ .{ 5.3, 2.5 }, .{ 5.3, 7.5 } });
+            pen.path(&.{ .{ 8.7, 2.5 }, .{ 8.7, 7.5 } });
+        },
         // Two cables crossing, with their plugs.
         .channels => {
             pen.curve(.{ 2, 3.5 }, .{ 8, 3.5 }, .{ 6, 10.5 }, .{ 12, 10.5 });

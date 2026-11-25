@@ -22,7 +22,7 @@ pub const Layer = union(enum) {
 
 /// Names a widget across frames.
 pub const Id = struct {
-    kind: enum { none, tempo, pan, volume, pitch, paint_on, paint_off, file, search, window },
+    kind: enum { none, tempo, pan, volume, pitch, paint_on, paint_off, file, search, note, erase, velocity, keys, clip, ruler, track },
     index: u32 = 0,
 
     pub const none: Id = .{ .kind = .none };
@@ -118,6 +118,26 @@ pub const Ui = struct {
             @intFromFloat(@max(0, area.width)),
             @intFromFloat(@max(0, area.height)),
         );
+    }
+
+    /// Whether a held button's stroke passed over `area` this frame, even jumping across it.
+    /// Only in the layer under the mouse, and only the part of `area` inside the clip.
+    pub fn stroked(self: *const Ui, area: rl.Rectangle) bool {
+        if (!self.layer.eql(self.pointer)) return false;
+        const visible = if (self.clip_depth > 0) paint.intersect(self.clips[self.clip_depth - 1], area) else area;
+        if (visible.width <= 0 or visible.height <= 0) return false;
+        const to = self.input.mouse;
+        const just_pressed = self.input.left_pressed or self.input.right_pressed;
+        const from = if (just_pressed) to else self.last_mouse;
+        const distance = @max(@abs(to.x - from.x), @abs(to.y - from.y));
+        // Samples closer together than the smallest thing painted.
+        const samples: usize = @intFromFloat(std.math.clamp(@ceil(distance / 4), 1, 512));
+        for (0..samples + 1) |n| {
+            const t = @as(f32, @floatFromInt(n)) / @as(f32, @floatFromInt(samples));
+            const point: rl.Vector2 = .{ .x = from.x + (to.x - from.x) * t, .y = from.y + (to.y - from.y) * t };
+            if (rl.checkCollisionPointRec(point, visible)) return true;
+        }
+        return false;
     }
 
     /// Call once per click on `id`: whether it completes a double click.

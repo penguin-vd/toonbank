@@ -1,4 +1,6 @@
-//! The floating widgets: which are open, where, and in what order; moving and resizing them.
+//! The widgets: which are open, where, and in what order. The browser is a fixed panel down the
+//! left. The others float: each opens on top, in the middle of the room beside the browser, at its
+//! default size. Where it is moved or resized to lasts until it is closed.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -8,31 +10,60 @@ const Ui = @import("ui.zig").Ui;
 
 const Rect = rl.Rectangle;
 
+/// In the order the dock shows them.
 pub const WindowId = enum {
     browser,
     channels,
+    playlist,
+    piano,
 
     pub fn title(self: WindowId) [:0]const u8 {
         return switch (self) {
             .browser => "Browser",
             .channels => "Channels",
+            .playlist => "Playlist",
+            .piano => "Piano roll",
+        };
+    }
+
+    /// A fixed one stays in its place, under the floating ones.
+    pub fn fixed(self: WindowId) bool {
+        return self == .browser;
+    }
+
+    fn defaultSize(self: WindowId) rl.Vector2 {
+        return switch (self) {
+            .browser => unreachable, // fixed
+            .channels => .{ .x = theme.channels.default_width, .y = theme.channels.default_height },
+            .playlist => .{ .x = theme.playlist.default_width, .y = theme.playlist.default_height },
+            .piano => .{ .x = theme.piano.default_width, .y = theme.piano.default_height },
         };
     }
 
     fn minSize(self: WindowId) rl.Vector2 {
         return switch (self) {
-            .browser => .{ .x = theme.browser.min_width, .y = theme.browser.min_height },
+            .browser => unreachable, // fixed
             .channels => .{ .x = theme.channels.min_width, .y = theme.channels.min_height },
+            .playlist => .{ .x = theme.playlist.min_width, .y = theme.playlist.min_height },
+            .piano => .{ .x = theme.piano.min_width, .y = theme.piano.min_height },
         };
+    }
+
+    /// Whether its title bar holds controls of its own.
+    fn hasControls(self: WindowId) bool {
+        return self == .playlist or self == .piano;
     }
 };
 
 const count = std.enums.values(WindowId).len;
 
 pub const Window = struct {
-    open: bool = true,
-    /// Where the user put it. Null follows the default layout, which follows the main window.
+    open: bool = false,
+    /// Where the user put it. Null is the middle, at the default size.
     placed: ?Rect = null,
+    /// Whether the browser was open when this opened: its middle is the room beside it. Kept, so
+    /// opening or closing the browser moves nothing.
+    beside_browser: bool = true,
 };
 
 const Grab = struct {
@@ -44,14 +75,22 @@ const Grab = struct {
 };
 
 pub const Desktop = struct {
-    windows: std.EnumArray(WindowId, Window) = .initFill(.{}),
+    /// At the start the browser and the channels are open.
+    windows: std.EnumArray(WindowId, Window) = .init(.{
+        .browser = .{ .open = true },
+        .channels = .{ .open = true },
+        .playlist = .{},
+        .piano = .{},
+    }),
     /// Back to front.
-    order: [count]WindowId = .{ .browser, .channels },
+    order: [count]WindowId = .{ .browser, .playlist, .piano, .channels },
     grab: ?Grab = null,
 
     /// Where `id` is, kept inside `area`.
     pub fn rect(self: *const Desktop, id: WindowId, area: Rect) Rect {
-        const wanted = self.windows.get(id).placed orelse default(id, area);
+        if (id.fixed()) return panel(area);
+        const w = self.windows.get(id);
+        const wanted = w.placed orelse centred(id, if (w.beside_browser) besidePanel(area) else area);
         const min = id.minSize();
         const width = std.math.clamp(wanted.width, min.x, @max(min.x, area.width));
         const height = std.math.clamp(wanted.height, min.y, @max(min.y, area.height));
@@ -63,18 +102,32 @@ pub const Desktop = struct {
         };
     }
 
-    /// The browser down the left, the channels beside it.
-    fn default(id: WindowId, area: Rect) Rect {
+    /// The browser's place: down the left.
+    fn panel(area: Rect) Rect {
         const margin = theme.desktop.margin;
-        const left = area.x + margin;
-        const top = area.y + margin;
-        const height = area.height - 2 * margin;
-        return switch (id) {
-            .browser => .{ .x = left, .y = top, .width = theme.browser.width, .height = height },
-            .channels => blk: {
-                const x = left + theme.browser.width + theme.desktop.gap;
-                break :blk .{ .x = x, .y = top, .width = area.x + area.width - margin - x, .height = height };
-            },
+        return .{
+            .x = area.x + margin,
+            .y = area.y + margin,
+            .width = theme.browser.width,
+            .height = area.height - 2 * margin,
+        };
+    }
+
+    fn besidePanel(area: Rect) Rect {
+        const taken = theme.desktop.margin + theme.browser.width;
+        return .{ .x = area.x + taken, .y = area.y, .width = area.width - taken, .height = area.height };
+    }
+
+    /// The default size, or as much of it as fits, in the middle of `room`.
+    fn centred(id: WindowId, room: Rect) Rect {
+        const size = id.defaultSize();
+        const width = @min(size.x, room.width - 2 * theme.desktop.margin);
+        const height = @min(size.y, room.height - 2 * theme.desktop.margin);
+        return .{
+            .x = @round(room.x + (room.width - width) / 2),
+            .y = @round(room.y + (room.height - height) / 2),
+            .width = width,
+            .height = height,
         };
     }
 
@@ -88,15 +141,27 @@ pub const Desktop = struct {
 
     /// Opens a closed widget on top, or closes an open one.
     pub fn toggle(self: *Desktop, id: WindowId) void {
-        const w = self.windows.getPtr(id);
-        w.open = !w.open;
-        if (w.open) self.raise(id);
+        if (self.isOpen(id)) return self.close(id);
+        self.windows.set(id, .{ .open = true, .beside_browser = self.isOpen(.browser) });
+        self.raise(id);
     }
 
+    /// Brings a floating widget to the front.
     pub fn raise(self: *Desktop, id: WindowId) void {
+        if (id.fixed()) return;
         const at = std.mem.findScalar(WindowId, &self.order, id).?;
         std.mem.copyForwards(WindowId, self.order[at .. count - 1], self.order[at + 1 ..]);
         self.order[count - 1] = id;
+    }
+
+    /// The widget in front, if any is open.
+    pub fn front(self: *const Desktop) ?WindowId {
+        var i: usize = count;
+        while (i > 0) {
+            i -= 1;
+            if (self.isOpen(self.order[i])) return self.order[i];
+        }
+        return null;
     }
 
     /// The frontmost open widget at `point`.
@@ -143,6 +208,7 @@ pub const Desktop = struct {
         }
 
         const id = under orelse return;
+        if (id.fixed()) return;
         if (!ui.input.left_pressed and !ui.input.right_pressed) return;
         self.raise(id);
         if (!ui.input.left_pressed) return;
@@ -154,7 +220,8 @@ pub const Desktop = struct {
         }.f;
         const kind: @FieldType(Grab, "kind") = if (on(mouse, window.resizeGrip(at)))
             .resize
-        else if (on(mouse, window.titleBar(at)) and !on(mouse, window.closeButton(at)))
+        else if (on(mouse, window.titleBar(at)) and !on(mouse, window.closeButton(at)) and
+            !(id.hasControls() and on(mouse, window.controls(at))))
             .move
         else
             return;
@@ -164,10 +231,10 @@ pub const Desktop = struct {
     }
 };
 
-test "raising keeps the others in order" {
+test "raising keeps the others in order, and the fixed panel underneath" {
     var desktop: Desktop = .{};
+    desktop.raise(.playlist);
+    try std.testing.expectEqual([_]WindowId{ .browser, .piano, .channels, .playlist }, desktop.order);
     desktop.raise(.browser);
-    try std.testing.expectEqual([_]WindowId{ .channels, .browser }, desktop.order);
-    desktop.raise(.browser);
-    try std.testing.expectEqual([_]WindowId{ .channels, .browser }, desktop.order);
+    try std.testing.expectEqual([_]WindowId{ .browser, .piano, .channels, .playlist }, desktop.order);
 }

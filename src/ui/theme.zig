@@ -63,10 +63,25 @@ pub fn channelColor(slot: usize) Color {
     return color.channels[slot % color.channels.len];
 }
 
+/// Patterns on the playlist: the first one white, the rest in the channels' colours.
+pub fn patternColor(index: usize) Color {
+    if (index % (color.channels.len + 1) == 0) return color.accent;
+    const order = [_]usize{ 1, 4, 5, 2, 3, 0 };
+    return color.channels[order[(index - 1) % (color.channels.len + 1) % order.len]];
+}
+
 pub const opacity = struct {
-    /// Behind a channel's icon.
+    /// Behind a channel's icon and inside a clip.
     pub const tint = 0.2;
     pub const shadow = 0.09;
+    /// The lanes of white keys in the piano roll.
+    pub const lane = 0.025;
+    /// Grid lines finer than a bar.
+    pub const faint = 0.45;
+    /// Over what lies past a pattern's end.
+    pub const beyond = 0.4;
+    /// A muted track's clips.
+    pub const muted = 0.35;
 };
 
 pub const radius = struct {
@@ -132,6 +147,10 @@ pub const desktop = struct {
 pub const widget = struct {
     pub const title_height = 44;
     pub const title_pad = space.l;
+    /// Where a widget puts its own controls in the title bar, left of the close button.
+    pub const controls_width = 120;
+    /// The title's own room before anything a widget adds beside it.
+    pub const title_width = 96;
     /// The close button.
     pub const close = 26;
     pub const close_inset = space.s + 2;
@@ -157,7 +176,10 @@ pub const dock = struct {
     pub const stop = 40;
     pub const play_width = 54;
     pub const play_height = 40;
-    pub const toggle = 58;
+    pub const toggle = 52;
+    /// The Pattern / Song switch.
+    pub const mode_width = 60;
+    pub const mode_line = 18;
     pub const toggle_icon = 20;
     pub const toggle_dot = 4;
     pub const toggle_icon_top = 6;
@@ -179,8 +201,6 @@ pub const dock = struct {
 
 pub const browser = struct {
     pub const width = 250;
-    pub const min_width = 200;
-    pub const min_height = 260;
     pub const pad = space.s + 2;
     pub const search_height = 32;
     pub const caption_height = 22;
@@ -193,6 +213,8 @@ pub const browser = struct {
 };
 
 pub const channels = struct {
+    pub const default_width = 820;
+    pub const default_height = 280;
     pub const min_width = 680;
     pub const min_height = 150;
     pub const pad = space.m;
@@ -213,6 +235,60 @@ pub const channels = struct {
     pub const step_gap = 3;
     pub const beat_gap = 8;
     pub const playing_ring = 2;
+    /// The button that opens the piano roll.
+    pub const piano_button = 26;
+};
+
+pub const playlist = struct {
+    pub const default_width = 900;
+    pub const default_height = 420;
+    pub const min_width = 520;
+    pub const min_height = 180;
+    pub const pad = space.s + 2;
+    pub const patterns_width = 116;
+    pub const pattern_height = 30;
+    pub const dot = 8;
+    pub const ruler_height = 22;
+    pub const header_width = 70;
+    pub const track_height = 44;
+    pub const clip_inset = 2;
+    pub const clip_title = 14;
+    pub const note_weight = 2;
+    /// Zoom, in pixels per bar.
+    pub const bar_width = 64;
+    pub const bar_min = 16;
+    pub const bar_max = 256;
+    /// Below this, only every fourth bar is numbered.
+    pub const numbered_min = 28;
+    pub const resize_edge = 8;
+    pub const playhead = 2;
+    pub const playhead_dot = 5;
+};
+
+pub const piano = struct {
+    pub const default_width = 900;
+    pub const default_height = 460;
+    pub const min_width = 520;
+    pub const min_height = 260;
+    pub const pad = space.s + 2;
+    pub const keys_width = 58;
+    pub const key_height = 18;
+    pub const white_key = 28;
+    pub const black_key = 18;
+    pub const velocity_height = 70;
+    pub const velocity_stem = 2;
+    pub const velocity_dot = 4;
+    /// How near a stem the mouse must pass to set it.
+    pub const velocity_reach = 5;
+    /// Zoom, in pixels per beat.
+    pub const beat_width = 64;
+    pub const beat_min = 16;
+    pub const beat_max = 320;
+    pub const resize_edge = 6;
+    /// Wider notes show their name.
+    pub const named_width = 26;
+    pub const scroll_keys = 3;
+    pub const playhead = 2;
 };
 
 pub const knob = struct {
@@ -267,6 +343,8 @@ pub const feel = struct {
     pub const pan_per_pixel = 0.01;
     pub const pan_per_notch = 0.05;
     pub const pitch_per_pixel = 0.1;
+    /// Zoom per wheel notch with Ctrl.
+    pub const zoom_per_notch = 1.15;
 };
 
 fn hex(value: u24) Color {

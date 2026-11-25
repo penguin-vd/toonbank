@@ -25,7 +25,7 @@ or impractical, say so before deviating.
 
 ```sh
 zig build run -- kick.wav snare.wav --bpm 140   # the app; each sample becomes a channel
-zig build run -- --browse DIR                   # no channels, the browser opened in DIR
+zig build run -- --library DIR                  # the browser's folders for this run (repeatable)
 zig build test                                  # headless tests: model, engine, DSP, decoding
 zig build probe                                 # the UI in a hidden window, no audio device
 zig build probe -- --shot ui.png                # ... and keep a picture of it
@@ -44,7 +44,8 @@ with made-up input.
 
 UI: `ui/app.zig` runs a frame; `ui/desktop.zig` holds the floating widgets and `ui/dock.zig` the
 bar below them; each widget's content is a file in `ui/views/`. Layout is computed by pure functions
-(`views.*.Row`, `dock.Layout`, `components/window.zig`), which the probe uses to click things.
+(`views.*.Row` and `Layout`, `dock.Layout`, `components/window.zig`), which the probe uses to click
+things.
 `ui/ui.zig` is the immediate-mode context: only the topmost layer under the mouse reacts.
 `tests/` runs the engine through the offline backend.
 
@@ -66,8 +67,11 @@ bar below them; each widget's content is a file in `ui/views/`. Layout is comput
 
 - Interface: Focusrite Scarlett 2i2 2nd Gen, PipeWire's default sink, 48 kHz. The default quantum is
   1024 frames; `PIPEWIRE_LATENCY=256/48000` in front of the command asks for less.
+- Settings are in `~/.config/toonbank/config.json` (`src/io/config.zig`), written on the first run.
+  It is the owner's: point `XDG_CONFIG_HOME` at a temporary folder when running the app.
 - Start-up without a window, up to a running JACK client: `env -u WAYLAND_DISPLAY DISPLAY=:99
-  zig-out/bin/toonbank --no-connect` (it ends with `error.NoWindow`).
+  XDG_CONFIG_HOME=$(mktemp -d) zig-out/bin/toonbank --no-connect` (it ends with
+  `error.NoWindow`).
 - The desktop is Hyprland on Wayland; raylib runs through XWayland.
 
 ## Design

@@ -15,9 +15,13 @@ const desktop = @import("ui/desktop.zig");
 const dock = @import("ui/dock.zig");
 const browser = @import("ui/views/browser.zig");
 const channels = @import("ui/views/channels.zig");
+const playlist = @import("ui/views/playlist.zig");
+const piano = @import("ui/views/piano.zig");
 
 const Rect = rl.Rectangle;
 const WindowId = desktop.WindowId;
+const ppq = core.time.ppq;
+const bar_ticks = core.time.bar_ticks;
 const sample_rate = 48000;
 const block = sample_rate / 60;
 const folder = ".zig-cache/probe";
@@ -179,8 +183,47 @@ const Probe = struct {
         return .init(self.content(.channels), i, self.app.channels.scroll);
     }
 
+    /// Browser, playlist and channels side by side, for checks that need them all in view.
+    fn layOut(self: *Probe) void {
+        const margin = theme.desktop.margin;
+        const area = App.desktopArea(width, height);
+        const tall = area.height - 2 * margin;
+        const x = margin + theme.browser.width + margin;
+        const across = area.width - margin - x;
+        const upper = @min(@round(tall * 0.5), tall - margin - theme.channels.min_height);
+        var windows: desktop.Desktop = .{ .order = .{ .browser, .playlist, .piano, .channels } };
+        windows.windows.set(.browser, .{ .open = true });
+        windows.windows.set(.playlist, .{ .open = true, .placed = .{ .x = x, .y = margin, .width = across, .height = upper } });
+        windows.windows.set(.channels, .{ .open = true, .placed = .{ .x = x, .y = margin + upper + margin, .width = across, .height = tall - upper - margin } });
+        self.app.desktop = windows;
+    }
+
     fn step(self: *Probe, channel: usize, s: usize) Rect {
         return self.row(channel).step(s);
+    }
+
+    fn lanes(self: *Probe) playlist.Layout {
+        return .init(self.content(.playlist));
+    }
+
+    /// A point on the playlist, `bar` bars in (fractions allowed) on `track`.
+    fn onTrack(self: *Probe, bar: f64, track: usize) rl.Vector2 {
+        const area = self.lanes().lanes;
+        const line = self.app.playlist.trackRect(area, track);
+        return .{ .x = self.app.playlist.xOf(area, bar * bar_ticks), .y = line.y + line.height / 2 };
+    }
+
+    fn roll(self: *Probe) piano.Layout {
+        return .init(self.content(.piano));
+    }
+
+    /// A point on the piano roll, just into `tick` on `key`'s row.
+    fn onKey(self: *Probe, tick: u32, key: u8) rl.Vector2 {
+        const grid = self.roll().grid;
+        return .{
+            .x = self.app.piano.xOf(grid, tick) + 2,
+            .y = self.app.piano.yOf(grid, key) + theme.piano.key_height / 2,
+        };
     }
 };
 
@@ -198,7 +241,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     engine.* = .init(sample_rate);
     defer engine.releaseGraphs(gpa);
 
-    var probe: Probe = .{ .io = io, .app = try .init(gpa, io, engine, &project, folder) };
+    var probe: Probe = .{ .io = io, .app = .init(gpa, io, engine, &project, .{ .folders = &.{folder} }) };
     defer probe.app.deinit();
     probe.app.ui.fonts = fonts;
     probe.app.audio = .{ .sample_rate = sample_rate, .buffer_size = 256, .xruns = 0, .dsp_load = 4, .gone = false };
@@ -206,13 +249,20 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     const list = &project.channels;
     const bar: dock.Layout = .init(width, height);
     p.frames(2);
+    try openings(p, bar);
+    p.layOut();
+
+    // The browser starts at the library's folders.
+    try expect(p.app.browser.location == null and p.app.browser.visible().len == 1, "the browser starts at the library");
+    p.click(try p.file("probe"));
+    try expect(p.app.browser.location != null, "and opens a folder of it");
 
     // Adding channels from the browser: double click, and a drag into the channels.
     p.doubleClick(try p.file("kick.wav"));
     try p.load();
     try expect(list.items.len == 1, "double click adds a channel");
     p.pause();
-    p.drag(paint.middleOf(try p.file("snare.wav")), paint.middleOf(p.row(4).area), .left);
+    p.drag(paint.middleOf(try p.file("snare.wav")), paint.middleOf(channels.list(p.content(.channels))), .left);
     try p.load();
     try expect(list.items.len == 2, "dragging a file into the channels adds one");
     p.pause();
@@ -294,30 +344,45 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try expect(project.step(1, 4), "and keeps its steps");
     p.pause();
 
+    p.click(bar.stop);
+    p.frames(2);
+    try arrange(p, &project, bar);
+
     // Widgets: move one over the other; only the top one hears the mouse.
-    const home = p.rect(.channels);
+    p.layOut();
+    p.pause();
+    const home = p.rect(.playlist);
     const grab: rl.Vector2 = .{ .x = home.x + 150, .y = home.y + 20 };
     p.drag(grab, .{ .x = grab.x - 200, .y = grab.y }, .left);
-    try expect(p.rect(.channels).x == home.x - 200, "a widget moves by its title");
-    const before = p.app.browser.path.len;
+    try expect(p.rect(.playlist).x == home.x - 200, "a widget moves by its title");
+    const deep = p.app.browser.location.?.len; // in the folder "more"
     p.pause();
-    p.click(try p.file("..")); // now under the channels
+    p.click(try p.file("..")); // now under the playlist
     p.frames(1);
-    try expect(p.app.browser.path.len == before, "a covered widget doesn't react");
-    // The part of its title still showing brings the browser forward again.
+    try expect(p.app.browser.location.?.len == deep, "a covered widget doesn't react");
+    // Clicking the browser leaves it underneath; moving the playlist away uncovers it.
     p.clickAt(.{ .x = p.rect(.browser).x + 20, .y = p.rect(.browser).y + 20 });
+    try expect(p.app.desktop.front() == .playlist, "the browser doesn't come over the others");
+    p.pause();
+    const back: rl.Vector2 = .{ .x = p.rect(.playlist).x + 150, .y = p.rect(.playlist).y + 20 };
+    p.drag(back, .{ .x = back.x + 200, .y = back.y }, .left);
     p.pause();
     p.click(try p.file(".."));
     p.frames(1);
-    try expect(p.app.browser.path.len < before, "and does once it is in front");
+    try expect(p.app.browser.location.?.len < deep, "and does once it is in front");
+    p.pause();
+    p.click(try p.file(".."));
+    try expect(p.app.browser.location == null, "up from a library folder is the library");
+    p.click(try p.file("probe"));
 
     // Resizing, closing and reopening.
     p.clickAt(.{ .x = p.rect(.channels).x + p.rect(.channels).width - 100, .y = p.rect(.channels).y + 20 });
     const sized = p.rect(.channels);
     const corner = paint.middleOf(window.resizeGrip(sized));
     const narrower = @min(120, sized.width - theme.channels.min_width);
-    p.drag(corner, .{ .x = corner.x - narrower, .y = corner.y - 150 }, .left);
-    try expect(p.rect(.channels).width == sized.width - narrower and p.rect(.channels).height == sized.height - 150, "a widget resizes by its corner");
+    const lower = @min(60, sized.height - theme.channels.min_height);
+    p.drag(corner, .{ .x = corner.x - narrower, .y = corner.y - lower }, .left);
+    try expect(p.rect(.channels).width == sized.width - narrower and p.rect(.channels).height == sized.height - lower, "a widget resizes by its corner");
     p.click(window.closeButton(p.rect(.channels)));
     p.frames(1);
     try expect(!p.app.desktop.isOpen(.channels), "the close button closes");
@@ -325,26 +390,17 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     p.frames(1);
     try expect(p.app.desktop.isOpen(.channels), "and the dock opens it again");
 
-    if (shot) |path| {
-        // Back to where everything starts, a sample auditioned, a knob under the mouse.
-        p.app.desktop = .{};
-        p.pause();
-        p.click(try p.file("snare.wav"));
-        try p.load();
-        p.click(p.row(1).name);
-        p.pause();
-        p.mouse = paint.middleOf(p.row(0).volume);
-        p.frames(14);
-        p.picture = path;
-        p.frame(.{});
-    }
+    if (shot) |path| try pictures(p, &project, bar, path);
 
     // Removing, and stopping.
-    p.app.desktop = .{};
+    p.layOut();
     p.pause();
     p.click(p.row(0).name);
     p.frame(.{ .delete = true });
     try expect(list.items.len == 2, "Delete removes the selected channel");
+    p.frame(.{ .space = true });
+    p.frames(10);
+    try expect(p.app.playing, "space plays");
     p.frame(.{ .space = true });
     p.frames(30);
     try expect(!p.app.playing and p.app.tick == 0, "space stops and rewinds");
@@ -355,13 +411,230 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     // More channels than fit scroll.
     for (0..20) |_| _ = try project.addChannel("filler", list.items[0].sample);
     p.app.dirty = true;
-    p.mouse = paint.middleOf(p.step(3, 8));
+    p.mouse = paint.middleOf(channels.list(p.content(.channels)));
     p.frame(.{ .wheel = -100 });
     try expect(p.app.channels.scroll > 0, "the channels scroll");
     const last = p.row(list.items.len - 1).area;
     try expect(last.y + last.height <= p.rect(.channels).y + p.rect(.channels).height, "to the last row");
 
     try expect(p.app.message_len == 0, "nothing was reported as failing");
+}
+
+/// Widgets at the start, and opening them.
+fn openings(p: *Probe, bar: dock.Layout) !void {
+    const area = App.desktopArea(width, height);
+    const margin = theme.desktop.margin;
+    const taken = margin + theme.browser.width;
+    const beside: Rect = .{ .x = taken, .y = area.y, .width = area.width - taken, .height = area.height };
+    for (std.enums.values(WindowId)) |id| {
+        try expect(p.app.desktop.isOpen(id) == (id == .browser or id == .channels), "the browser and the channels are open at the start");
+    }
+    const panel = p.rect(.browser);
+    try expect(panel.x == margin and panel.height == area.height - 2 * margin, "the browser runs down the left");
+    const channels_at_start = p.rect(.channels);
+    try expect(centredIn(channels_at_start, beside) and channels_at_start.x >= panel.x + panel.width, "the channels sit beside it");
+
+    // The browser stays put.
+    const title: rl.Vector2 = .{ .x = panel.x + 40, .y = panel.y + 20 };
+    p.drag(title, .{ .x = title.x + 100, .y = title.y + 50 }, .left);
+    p.pause();
+    const corner = paint.middleOf(window.resizeGrip(panel));
+    p.drag(corner, .{ .x = corner.x + 60, .y = corner.y - 60 }, .left);
+    try expect(std.meta.eql(p.rect(.browser), panel), "the browser can't be moved or resized");
+    p.click(window.closeButton(panel));
+    p.frames(1);
+    try expect(!p.app.desktop.isOpen(.browser) and std.meta.eql(p.rect(.channels), channels_at_start), "closing it moves nothing");
+    p.click(bar.switches[@backingInt(WindowId.browser)]);
+    p.frames(1);
+    try expect(p.app.desktop.isOpen(.browser) and std.meta.eql(p.rect(.channels), channels_at_start), "nor does opening it");
+
+    const toggle = bar.switches[@backingInt(WindowId.playlist)];
+    p.click(toggle);
+    const first = p.rect(.playlist);
+    try expect(p.app.desktop.front() == .playlist and centredIn(first, beside), "a widget opens on top, in the middle");
+    p.pause();
+    const grab: rl.Vector2 = .{ .x = first.x + 40, .y = first.y + 20 };
+    p.drag(grab, .{ .x = grab.x - 100, .y = grab.y }, .left);
+    try expect(p.rect(.playlist).x == first.x - 100, "and moves, over the browser too");
+    p.click(window.closeButton(p.rect(.playlist)));
+    p.frames(1);
+    try expect(std.meta.eql(p.rect(.channels), channels_at_start), "closing one leaves the others alone");
+    p.click(toggle);
+    try expect(std.meta.eql(p.rect(.playlist), first), "and opening it again starts from the middle");
+
+    // Without the browser, the middle is the whole window's.
+    p.click(window.closeButton(panel));
+    p.click(bar.switches[@backingInt(WindowId.piano)]);
+    p.frames(1);
+    try expect(centredIn(p.rect(.piano), area), "the whole window's middle while the browser is closed");
+}
+
+fn centredIn(r: Rect, area: Rect) bool {
+    return @abs((r.x - area.x) - (area.x + area.width - r.x - r.width)) <= 1 and
+        @abs((r.y - area.y) - (area.y + area.height - r.y - r.height)) <= 1;
+}
+
+/// The playlist, the piano roll and song mode.
+fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
+    p.layOut();
+    p.pause();
+    const clips = &project.clips;
+
+    // Placing, moving, stretching and erasing clips.
+    p.clickAt(p.onTrack(0.4, 0));
+    try expect(clips.items.len == 1 and clips.items[0].start == 0 and clips.items[0].length == bar_ticks, "a click places the current pattern");
+    p.pause();
+    p.clickAt(p.onTrack(2.3, 1));
+    try expect(clips.items.len == 2 and clips.items[1].start == 2 * bar_ticks, "on the bar before the click");
+    p.pause();
+    p.drag(p.onTrack(2.5, 1), p.onTrack(4.5, 0), .left);
+    try expect(clips.items[1].start == 4 * bar_ticks and clips.items[1].track == 0, "a clip moves to another bar and track");
+    p.pause();
+    const end = p.onTrack(1, 0);
+    p.drag(.{ .x = end.x - 4, .y = end.y }, p.onTrack(2, 0), .left);
+    try expect(clips.items[0].length == 2 * bar_ticks, "a clip stretches by its right end");
+    p.pause();
+    p.clickAt(p.onTrack(3.4, 1));
+    p.pause();
+    const unwanted = p.onTrack(3.5, 1);
+    p.drag(unwanted, unwanted, .right);
+    try expect(clips.items.len == 2, "right click erases a clip");
+    const layout = p.lanes();
+    const header: Rect = .{ .x = layout.headers.x, .y = layout.headers.y, .width = layout.headers.width, .height = theme.playlist.track_height };
+    p.click(header);
+    try expect(project.muted_tracks[0], "a click on a track mutes it");
+    p.click(header);
+    p.click(layout.pattern(1, 0));
+    try expect(project.current == 1, "the pattern list selects");
+    p.click(layout.pattern(0, 0));
+
+    // A double click opens the clip's pattern in the piano roll.
+    p.pause();
+    p.clickAt(p.onTrack(0.5, 0));
+    p.clickAt(p.onTrack(0.5, 0));
+    try expect(p.app.desktop.isOpen(.piano) and clips.items.len == 2, "double click opens the piano roll");
+    p.click(window.closeButton(p.rect(.piano)));
+    p.pause();
+    p.click(p.row(0).piano);
+    p.frames(2);
+    try expect(p.app.desktop.front() == .piano and p.app.selected == 0, "a channel's button opens it on that channel");
+
+    // Drawing, moving, stretching, velocity and erasing.
+    p.pause();
+    p.peak = 0;
+    p.mouse = p.onKey(ppq, 62);
+    p.frame(.{ .left_pressed = true, .left_down = true });
+    p.frames(3);
+    try expect(project.notes(0).len == 1, "a click draws a note");
+    try expect(project.notes(0)[0].tick == ppq and project.notes(0)[0].key == 62 and project.notes(0)[0].length == ppq / 4, "on the grid, a step long");
+    try expect(p.peak > 0, "and sounds it");
+    p.frame(.{ .left_released = true });
+    p.pause();
+    p.drag(p.onKey(ppq, 62), p.onKey(3 * ppq, 65), .left);
+    try expect(project.notes(0)[0].tick == 3 * ppq and project.notes(0)[0].key == 65, "a note moves in time and pitch");
+    p.pause();
+    const note_end = p.onKey(3 * ppq + ppq / 4, 65);
+    p.drag(.{ .x = note_end.x - 5, .y = note_end.y }, .{ .x = p.onKey(4 * ppq, 65).x - 2, .y = note_end.y }, .left);
+    try expect(project.notes(0)[0].length == ppq, "a note stretches by its right end");
+    const lane = p.roll().velocity;
+    p.pause();
+    p.clickAt(.{ .x = p.onKey(3 * ppq, 65).x + 2, .y = lane.y + lane.height * 0.75 });
+    try expect(@abs(project.notes(0)[0].velocity - 0.25) < 0.02, "the lane below sets velocity");
+    p.clickAt(p.onKey(bar_ticks, 60));
+    try expect(project.currentPattern().length() == 2 * bar_ticks, "a note past the bar lengthens the pattern");
+    p.pause();
+    p.drag(p.onKey(bar_ticks, 60), p.onKey(bar_ticks, 60), .right);
+    try expect(project.notes(0).len == 1 and project.currentPattern().length() == bar_ticks, "right click erases a note");
+    p.frame(.{ .delete = true });
+    try expect(project.channels.items.len == 3, "Delete leaves channels alone while the piano roll is in front");
+    const scrolled = p.app.piano.scroll_y;
+    p.wheel(p.roll().grid, 2);
+    try expect(p.app.piano.scroll_y < scrolled, "the wheel scrolls the keys");
+    p.click(window.closeButton(p.rect(.piano)));
+
+    // Song mode plays the playlist, and the ruler seeks in it.
+    p.click(bar.mode);
+    p.frames(2);
+    try expect(project.mode == .song and p.app.engine.graph.?.mode == .song, "the switch selects song mode");
+    p.peak = 0;
+    p.click(bar.play);
+    p.frames(20);
+    try expect(p.app.playing and p.peak > 0.05, "the song plays");
+    p.pause();
+    p.clickAt(.{ .x = p.onTrack(4.2, 0).x, .y = p.lanes().ruler.y + 8 });
+    p.frames(3);
+    try expect(p.app.tick >= 4 * bar_ticks and p.app.tick < 4.5 * bar_ticks, "a click on the ruler moves the playhead");
+    p.click(bar.stop);
+    p.click(bar.mode);
+    p.frames(2);
+    try expect(project.mode == .pattern, "and back to the pattern");
+}
+
+/// Pictures of a small arrangement playing: the window as it starts, and with the piano roll.
+fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [:0]const u8) !void {
+    project.clips.clearRetainingCapacity();
+    project.current = 1;
+    for (project.channels.items, 0..) |_, i| _ = project.setStep(i, i * 2, true);
+    const melody = [_][3]u32{ .{ 0, 3, 53 }, .{ 3, 3, 53 }, .{ 6, 4, 56 }, .{ 10, 2, 58 }, .{ 12, 4, 53 }, .{ 16, 3, 51 }, .{ 19, 3, 51 }, .{ 22, 6, 54 }, .{ 28, 4, 56 } };
+    for (melody, 0..) |note, i| {
+        _ = try project.addNote(0, .{
+            .tick = note[0] * (ppq / 4),
+            .length = note[1] * (ppq / 4),
+            .key = @intCast(note[2] + 7),
+            .velocity = 0.5 + 0.06 * @as(f32, @floatFromInt(i % 8)),
+        });
+    }
+    for ([_]core.project.Clip{
+        .{ .pattern = 0, .track = 0, .start = 0, .length = 4 * bar_ticks },
+        .{ .pattern = 0, .track = 0, .start = 4 * bar_ticks, .length = 2 * bar_ticks },
+        .{ .pattern = 1, .track = 1, .start = bar_ticks, .length = 4 * bar_ticks },
+        .{ .pattern = 1, .track = 2, .start = 4 * bar_ticks, .length = 2 * bar_ticks },
+    }) |clip| _ = try project.addClip(clip);
+    p.app.dirty = true;
+    // As the app starts.
+    p.app.desktop = .{};
+    p.pause();
+    p.click(p.row(0).name);
+    p.click(bar.play);
+    p.frames(30);
+    var start_buffer: [512]u8 = undefined;
+    p.picture = try std.fmt.bufPrintSentinel(&start_buffer, "{s}-start.png", .{path[0 .. path.len - std.fs.path.extension(path).len]}, 0);
+    p.frame(.{});
+    p.click(bar.stop);
+
+    p.layOut();
+    p.pause();
+    if (p.app.browser.location == null) p.click(try p.file("probe"));
+    p.pause();
+    p.click(try p.file("snare.wav"));
+    try p.load();
+    p.click(p.row(0).name);
+    p.click(bar.mode);
+    p.frames(2);
+    p.click(bar.play);
+    p.frames(90);
+    p.mouse = paint.middleOf(p.row(0).volume);
+    p.frames(2);
+    p.picture = path;
+    p.frame(.{});
+
+    p.click(bar.stop);
+    p.click(bar.mode);
+    p.click(p.row(0).piano);
+    p.frames(2);
+    p.app.piano.centred = false;
+    p.click(bar.play);
+    p.frames(40);
+    p.mouse = p.onKey(ppq, 70);
+    p.frames(2);
+    var name_buffer: [512]u8 = undefined;
+    const stem = path[0 .. path.len - std.fs.path.extension(path).len];
+    p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-piano.png", .{stem}, 0);
+    p.frame(.{});
+    p.click(bar.stop);
+    p.click(window.closeButton(p.rect(.piano)));
+    project.current = 0;
+    p.app.dirty = true;
 }
 
 /// Synthetic drum hits, so the probe needs nobody's files.

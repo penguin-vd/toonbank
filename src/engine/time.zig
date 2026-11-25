@@ -3,6 +3,8 @@
 const std = @import("std");
 
 pub const ppq = 960;
+/// Four beats to the bar; v1 has no other time signature.
+pub const bar_ticks = 4 * ppq;
 
 pub fn framesPerTick(bpm: f64, sample_rate: u32) f64 {
     return @as(f64, @floatFromInt(sample_rate)) * 60.0 / (bpm * ppq);

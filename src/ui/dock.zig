@@ -23,6 +23,8 @@ const switches = std.enums.values(desktop.WindowId);
 /// Where everything in the dock is, from the window's size alone, so the probe can click it.
 pub const Layout = struct {
     area: Rect,
+    /// Whether there is room for the name beside the logo's icon.
+    named: bool,
     logo: Rect,
     tempo: Rect,
     position: Rect,
@@ -30,6 +32,7 @@ pub const Layout = struct {
     pattern: Rect,
     next: Rect,
     add: Rect,
+    mode: Rect,
     stop: Rect,
     play: Rect,
     switches: [switches.len]Rect,
@@ -53,8 +56,8 @@ pub const Layout = struct {
 
         const icon_size = metrics.stop;
         const logo_area = row(area.x + metrics.pad, middle, icon_size, icon_size);
-        const tempo = row(logo_area.x + metrics.logo_width + metrics.group_gap, middle, metrics.tempo_width, metrics.play_height);
-        const position = row(tempo.x + tempo.width + metrics.group_gap, middle, metrics.position_width, metrics.play_height);
+        var tempo = row(logo_area.x + metrics.logo_width + metrics.group_gap, middle, metrics.tempo_width, metrics.play_height);
+        var position = row(tempo.x + tempo.width + metrics.group_gap, middle, metrics.position_width, metrics.play_height);
 
         const right_width = switches.len * metrics.toggle + metrics.group_gap + metrics.meter_width;
         const right = area.x + area.width - metrics.pad - right_width;
@@ -62,9 +65,15 @@ pub const Layout = struct {
         // The middle group sits in the centre of the window, unless a neighbour is in the way.
         const gap = theme.space.s;
         const middle_width = 3 * metrics.chevron + metrics.pattern_width + metrics.group_gap +
-            metrics.stop + gap + metrics.play_width;
+            metrics.stop + gap + metrics.play_width + gap + metrics.mode_width;
         const centred = (width - middle_width) / 2;
-        const lowest = position.x + position.width + metrics.group_gap;
+        // In a narrow window the logo is its icon alone.
+        const full = position.x + position.width + metrics.group_gap;
+        const named = full + middle_width + metrics.group_gap <= right;
+        const shift: f32 = if (named) 0 else metrics.logo_width - metrics.stop;
+        tempo.x -= shift;
+        position.x -= shift;
+        const lowest = full - shift;
         var x = @max(lowest, @min(centred, right - metrics.group_gap - middle_width));
         const previous = row(x, middle, metrics.chevron, metrics.chevron);
         x += metrics.chevron;
@@ -77,6 +86,8 @@ pub const Layout = struct {
         const stop = row(x, middle, metrics.stop, metrics.stop);
         x += metrics.stop + gap;
         const play = row(x, middle, metrics.play_width, metrics.play_height);
+        x += metrics.play_width + gap;
+        const mode = row(x, middle, metrics.mode_width, metrics.play_height);
 
         var toggles: [switches.len]Rect = undefined;
         for (&toggles, 0..) |*toggle, i| {
@@ -91,6 +102,7 @@ pub const Layout = struct {
 
         return .{
             .area = area,
+            .named = named,
             .logo = logo_area,
             .tempo = tempo,
             .position = position,
@@ -98,6 +110,7 @@ pub const Layout = struct {
             .pattern = pattern,
             .next = next,
             .add = add,
+            .mode = mode,
             .stop = stop,
             .play = play,
             .switches = toggles,
@@ -117,7 +130,7 @@ pub const Dock = struct {
         const ui = &app.ui;
         logo.icon(at.logo);
         const word_y = at.logo.y + (at.logo.height - Fonts.height(.wordmark)) / 2 - 1;
-        logo.wordmark(ui, at.logo.x + at.logo.width + metrics.logo_gap, word_y);
+        if (at.named) logo.wordmark(ui, at.logo.x + at.logo.width + metrics.logo_gap, word_y);
 
         tempo(app, at.tempo);
         var buffer: [32]u8 = undefined;
@@ -131,6 +144,7 @@ pub const Dock = struct {
         if (button.icon(ui, at.stop, .raised, .stop, metrics.toggle_icon)) app.send(.stop);
         if (button.icon(ui, at.play, if (app.playing) .accent else .raised, .play, metrics.toggle_icon)) app.togglePlay();
         if (ui.over(at.play) or ui.over(at.stop)) ui.tooltip("Space: play or stop", .{});
+        modeSwitch(app, at.mode);
 
         for (switches, at.switches) |id, area| widgetSwitch(app, id, area);
         self.output(app, at);
@@ -188,16 +202,30 @@ pub const Dock = struct {
         ui.fonts.drawIn(.strong, name, at.pattern, theme.color.text, .centre);
     }
 
+    /// Pattern or Song: what play plays.
+    fn modeSwitch(app: *App, area: Rect) void {
+        const ui = &app.ui;
+        const song = app.project.mode == .song;
+        if (button.frame(ui, area, .ghost)) app.setMode(if (song) .pattern else .song);
+        var top: Rect = .{ .x = area.x + theme.space.s, .y = area.y + (area.height - 2 * metrics.mode_line) / 2, .width = area.width - theme.space.s, .height = metrics.mode_line };
+        ui.fonts.drawIn(.strong, "Pattern", top, if (song) theme.color.soft else theme.color.accent, .left);
+        top.y += metrics.mode_line;
+        ui.fonts.drawIn(.strong, "Song", top, if (song) theme.color.accent else theme.color.soft, .left);
+        if (ui.over(area)) ui.tooltip("Play the current pattern, or the whole playlist", .{});
+    }
+
     /// Opens or closes a widget: its icon, its name, and a dot while it is open.
     fn widgetSwitch(app: *App, id: desktop.WindowId, area: Rect) void {
         const ui = &app.ui;
-        if (button.frame(ui, area, .ghost)) app.desktop.toggle(id);
+        if (button.frame(ui, area, .ghost)) app.toggleWidget(id);
         const open = app.desktop.isOpen(id);
         const color = if (open) theme.color.accent else theme.color.soft;
         const size = metrics.toggle_icon;
         const symbol: icons.Icon = switch (id) {
             .browser => .browser,
             .channels => .channels,
+            .playlist => .playlist,
+            .piano => .piano,
         };
         const top = area.y + metrics.toggle_icon_top;
         icons.draw(symbol, .{ .x = area.x + (area.width - size) / 2, .y = top, .width = size, .height = size }, color);

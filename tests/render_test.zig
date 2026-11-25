@@ -110,7 +110,10 @@ fn busyRender(block: usize) !core.offline.Buffer {
     var rig: Rig = try .init(174.5);
     defer rig.deinit();
     _ = try rig.channel(try ramp(44100, 30_000), &.{ 0, 4, 8, 12 });
-    _ = try rig.channel(try ramp(48000, 9000), &.{ 2, 3, 6, 10, 11 });
+    const low = try rig.channel(try ramp(48000, 9000), &.{ 2, 3, 6, 10, 11 });
+    // Drawn notes with ends, pitches and pans, running into a second bar.
+    _ = try rig.project.addNote(low, .{ .tick = 100, .length = 700, .key = 67, .velocity = 0.7, .pan = -0.3 });
+    _ = try rig.project.addNote(low, .{ .tick = 3000, .length = 1500, .key = 52, .fine_pitch = 30 });
     const high = try rig.channel(try ramp(96000, 4000), &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
     rig.project.channels.items[high].params = .{ .gain = 0.3, .pan = -0.4, .pitch = 7 };
     try rig.play();
@@ -294,13 +297,13 @@ test "auditioning plays the preview slot once, replacing the last audition" {
     defer sample.release(gpa);
     rig.project.setPreview(sample);
     try rig.load();
-    try rig.send(.{ .trigger = core.graph.preview_slot });
+    try rig.send(.{ .audition = .{ .slot = core.graph.preview_slot } });
     var out = try rig.render(1000, 100); // the transport is stopped
     defer out.deinit(gpa);
     const gain = core.graph.ChannelParams.default_gain;
     for (out.left, sample.sample.left[0..1000]) |x, s| try testing.expectEqual(s * gain, x);
 
-    try rig.send(.{ .trigger = core.graph.preview_slot });
+    try rig.send(.{ .audition = .{ .slot = core.graph.preview_slot } });
     var again = try rig.render(fade + 1, 100);
     defer again.deinit(gpa);
     try testing.expectEqual(1, rig.engine.sampler.activeVoices());
@@ -311,10 +314,89 @@ test "more notes than voices cut off the oldest" {
     defer rig.deinit();
     _ = try rig.channel(try ramp(48000, 100_000), &.{0});
     try rig.load();
-    for (0..core.sampler.max_voices + 5) |_| try rig.send(.{ .trigger = 0 });
+    for (0..core.sampler.max_voices + 5) |_| try rig.send(.{ .audition = .{ .slot = 0 } });
     var out = try rig.render(64, 64);
     defer out.deinit(gpa);
     try testing.expectEqual(core.sampler.max_voices, rig.engine.sampler.activeVoices());
+}
+
+test "a note ends on its exact frame and fades out" {
+    var rig: Rig = try .init(120); // 25 frames per tick
+    defer rig.deinit();
+    const sample = try ramp(48000, 100_000);
+    const data = sample.sample.left;
+    const index = try rig.channel(sample, &.{});
+    _ = try rig.project.addNote(index, .{ .tick = 40, .length = 400, .key = 60 });
+    try rig.play();
+    var out = try rig.render(20_000, 512);
+    defer out.deinit(gpa);
+    try testing.expect(std.mem.allEqual(f32, out.left[0..1000], 0));
+    try expectAt(out.left, 1000, data[0..10_000]); // untouched until the end at frame 11000
+    try testing.expect(out.left[11_000 + fade / 2] < data[10_000 + fade / 2]);
+    try testing.expect(std.mem.allEqual(f32, out.left[11_000 + fade ..], 0));
+}
+
+test "a note's key sets its speed" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const index = try rig.channel(try ramp(48000, 1000), &.{});
+    _ = try rig.project.addNote(index, .{ .tick = 0, .length = 960, .key = 72 }); // an octave up
+    try rig.play();
+    var out = try rig.render(600, 100);
+    defer out.deinit(gpa);
+    for (1..490) |i| {
+        try testing.expectApproxEqAbs(@as(f32, @floatFromInt(2 * i + 1)) / 1001.0, out.left[i], 1e-5);
+    }
+    try testing.expectEqual(0, out.left[501]);
+}
+
+test "a pattern that grows while playing keeps its place and its sounding notes" {
+    var rig: Rig = try .init(120); // a bar is 96000 frames
+    defer rig.deinit();
+    const long = try ramp(48000, 300_000);
+    const data = long.sample.left;
+    const index = try rig.channel(long, &.{});
+    _ = try rig.project.addNote(index, .{ .tick = 0, .length = 3840, .key = 60 });
+    try rig.play();
+    var first = try rig.render(120_000, 480); // a quarter into the second pass
+    defer first.deinit(gpa);
+
+    // A note in a second bar: the loop doubles under the playhead, which stays in bar 1.
+    const short = try rig.channel(try ramp(48000, 50), &.{});
+    _ = try rig.project.addNote(short, .{ .tick = 3840 + 960, .length = 100, .key = 60 });
+    try rig.load();
+    var rest = try rig.render(192_000, 480);
+    defer rest.deinit(gpa);
+    _ = rig.drain();
+    // The note that began at frame 96000 carries on, and ends where it always would have.
+    try expectAt(rest.left, 0, data[24_000 .. 72_000 - fade]);
+    // Bar 2's note: one bar and a beat after the loop's origin at frame 96000.
+    const at = 96_000 + 96_000 + 24_000 - 120_000;
+    try testing.expectEqual(@as(f32, 1.0 / 51.0), rest.left[at]);
+    try testing.expectEqual(0, rest.left[at - 1]);
+}
+
+test "song mode plays the playlist from the start" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const sample = try ramp(48000, 100);
+    const data = sample.sample.left;
+    _ = try rig.channel(sample, &.{0});
+    _ = try rig.project.addClip(.{ .pattern = 0, .track = 0, .start = 3840, .length = 3840 });
+    try rig.play();
+    var first = try rig.render(1000, 100);
+    defer first.deinit(gpa);
+    try expectAt(first.left, 0, data);
+
+    // Switching starts over: bar 1 of the song is empty, bar 2 holds the clip.
+    rig.project.mode = .song;
+    try rig.load();
+    var song = try rig.render(200_000, 512);
+    defer song.deinit(gpa);
+    _ = rig.drain();
+    try testing.expect(std.mem.allEqual(f32, song.left[200..96_000], 0));
+    try expectAt(song.left, 96_000, data);
+    try testing.expect(std.mem.allEqual(f32, song.left[96_100..192_000], 0));
 }
 
 test "status reports the playhead and the peak" {

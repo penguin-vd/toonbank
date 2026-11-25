@@ -23,6 +23,17 @@ pub fn titleBar(area: Rect) Rect {
     return .{ .x = area.x, .y = area.y, .width = area.width, .height = metrics.title_height };
 }
 
+/// Room in the title bar for a widget's own controls; pressing there doesn't move the widget.
+pub fn controls(area: Rect) Rect {
+    const close = closeButton(area);
+    return .{
+        .x = close.x - metrics.controls_width - theme.space.xs,
+        .y = close.y,
+        .width = metrics.controls_width,
+        .height = close.height,
+    };
+}
+
 pub fn closeButton(area: Rect) Rect {
     return .{
         .x = area.x + area.width - metrics.close - metrics.close_inset,
