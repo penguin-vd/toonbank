@@ -145,9 +145,14 @@ pub const Channels = struct {
         const top = row.name.y + (row.name.height - title_height - detail_height) / 2;
         ui.fonts.drawIn(.strong, item.name, .{ .x = row.name.x, .y = top, .width = row.name.width, .height = title_height }, theme.color.text, .left);
         var buffer: [48]u8 = undefined;
-        const detail = text.format(&buffer, "Sampler \u{b7} {d:.2} s", .{item.sample.sample.seconds()});
-        ui.fonts.drawIn(.caption, detail, .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, theme.color.soft, .left);
-        if (ui.over(row.name)) ui.tooltip("Click to hear, Delete to remove", .{});
+        const missing = item.sample == null and !app.loader.busy();
+        const detail = if (item.sample) |sample|
+            text.format(&buffer, "Sampler \u{b7} {d:.2} s", .{sample.sample.seconds()})
+        else if (missing) "Sample not found" else "Loading\u{2026}";
+        ui.fonts.drawIn(.caption, detail, .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, if (missing) theme.color.alert else theme.color.soft, .left);
+        if (ui.over(row.name)) {
+            if (missing) ui.tooltip("Not found: {s}. Drag a file here to replace it", .{item.path}) else ui.tooltip("Click to hear, Delete to remove", .{});
+        }
 
         const pan_id: ui_zig.Id = .{ .kind = .pan, .index = slot };
         if (knob.knob(ui, pan_id, row.pan, params.pan, .{

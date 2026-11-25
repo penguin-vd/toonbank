@@ -39,6 +39,17 @@ pub const Layout = struct {
     meters: [2]Rect,
     status: Rect,
 
+    /// What opens the project menu: the logo, and the name beside it when there is room.
+    pub fn project(self: Layout) Rect {
+        const width = if (self.named) metrics.logo_width else self.logo.width;
+        return .{
+            .x = self.logo.x - metrics.logo_pad,
+            .y = self.logo.y - metrics.logo_pad,
+            .width = width + metrics.logo_pad,
+            .height = self.logo.height + 2 * metrics.logo_pad,
+        };
+    }
+
     pub fn init(width: f32, height: f32) Layout {
         const margin = theme.desktop.margin;
         const area: Rect = .{
@@ -128,9 +139,7 @@ pub const Dock = struct {
         paint.rounded(at.area, theme.radius.widget, theme.color.widget);
 
         const ui = &app.ui;
-        logo.icon(at.logo);
-        const word_y = at.logo.y + (at.logo.height - Fonts.height(.wordmark)) / 2 - 1;
-        if (at.named) logo.wordmark(ui, at.logo.x + at.logo.width + metrics.logo_gap, word_y);
+        projectButton(app, at);
 
         tempo(app, at.tempo);
         var buffer: [32]u8 = undefined;
@@ -148,6 +157,32 @@ pub const Dock = struct {
 
         for (switches, at.switches) |id, area| widgetSwitch(app, id, area);
         self.output(app, at);
+    }
+
+    /// The logo, the project's name under it and a dot while it has unsaved changes. Clicking
+    /// opens the project menu.
+    fn projectButton(app: *App, at: Layout) void {
+        const ui = &app.ui;
+        const area = at.project();
+        if (button.frame(ui, area, .ghost)) app.openMenu();
+        logo.icon(at.logo);
+        var buffer: [160]u8 = undefined;
+        const unsaved = app.unsaved();
+        const name = text.format(&buffer, "{s}{s}", .{ app.projectName(), if (unsaved) "  \u{2022}" else "" });
+        if (ui.over(area)) ui.tooltip("{s}{s}: project menu", .{ app.projectName(), if (unsaved) " (unsaved)" else "" });
+        if (!at.named) {
+            // No room for the name: the dot alone still says there are changes.
+            if (unsaved) paint.circle(at.logo.x + at.logo.width, at.logo.y, metrics.toggle_dot, theme.color.accent);
+            return;
+        }
+        const x = at.logo.x + at.logo.width + metrics.logo_gap;
+        logo.wordmark(ui, x, at.logo.y + metrics.word_top);
+        ui.fonts.drawIn(.caption, name, .{
+            .x = x,
+            .y = at.logo.y + metrics.project_top,
+            .width = area.x + area.width - x,
+            .height = metrics.project_height,
+        }, if (unsaved) theme.color.text else theme.color.soft, .left);
     }
 
     fn tempo(app: *App, area: Rect) void {

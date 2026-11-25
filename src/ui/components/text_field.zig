@@ -1,4 +1,5 @@
-//! A one-line text field with a search icon. Click to type, Escape to clear.
+//! A one-line text field, with a search icon unless told otherwise. Click to type, Escape to
+//! clear.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -11,6 +12,16 @@ const Ui = ui_zig.Ui;
 pub const TextField = struct {
     buffer: [64]u8 = undefined,
     len: usize = 0,
+    /// A magnifying glass before the text.
+    icon: bool = true,
+
+    /// Replaces the text, as much of it as fits, never half a character.
+    pub fn set(self: *TextField, string: []const u8) void {
+        var n = @min(string.len, self.buffer.len);
+        while (n > 0 and n < string.len and string[n] & 0xc0 == 0x80) n -= 1;
+        @memcpy(self.buffer[0..n], string[0..n]);
+        self.len = n;
+    }
 
     pub fn text(self: *const TextField) []const u8 {
         return self.buffer[0..self.len];
@@ -40,14 +51,18 @@ pub const TextField = struct {
         paint.rounded(area, theme.radius.control, if (ui.over(area) or focused) theme.color.hover else theme.color.raised);
         const pad = theme.space.m;
         const size = theme.field.icon;
-        icons.draw(.search, .{ .x = area.x + pad, .y = area.y + (area.height - size) / 2, .width = size, .height = size }, theme.color.soft);
+        var taken: f32 = 0;
+        if (self.icon) {
+            icons.draw(.search, .{ .x = area.x + pad, .y = area.y + (area.height - size) / 2, .width = size, .height = size }, theme.color.soft);
+            taken = size + theme.space.s;
+        }
         const inner: rl.Rectangle = .{
-            .x = area.x + pad + size + theme.space.s,
+            .x = area.x + pad + taken,
             .y = area.y,
-            .width = area.width - 2 * pad - size - theme.space.s,
+            .width = area.width - 2 * pad - taken,
             .height = area.height,
         };
-        if (self.len == 0 and !focused) {
+        if (self.len == 0) {
             ui.fonts.drawIn(.body, placeholder, inner, theme.color.soft, .left);
         } else {
             ui.fonts.drawIn(.body, self.text(), inner, theme.color.text, .left);

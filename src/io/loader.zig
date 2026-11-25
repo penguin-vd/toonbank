@@ -13,6 +13,8 @@ pub const Purpose = union(enum) {
     add,
     /// Put it on the channel in this slot.
     replace: u8,
+    /// Fill in the channels of an opened project that wait for this file.
+    restore,
 };
 
 pub const Result = struct {
@@ -29,8 +31,10 @@ pub const Loader = struct {
     queue: std.ArrayList(Request) = .empty,
     /// The one being decoded.
     job: ?*Job = null,
+    /// Raised by `forget`: results of earlier requests are dropped.
+    epoch: u32 = 0,
 
-    const Request = struct { path: []const u8, purpose: Purpose };
+    const Request = struct { path: []const u8, purpose: Purpose, epoch: u32 };
 
     const Job = struct {
         thread: std.Thread,
@@ -73,7 +77,14 @@ pub const Loader = struct {
         }
         const owned = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(owned);
-        try self.queue.append(self.gpa, .{ .path = owned, .purpose = purpose });
+        try self.queue.append(self.gpa, .{ .path = owned, .purpose = purpose, .epoch = self.epoch });
+    }
+
+    /// Drops every request made so far, including the one being decoded.
+    pub fn forget(self: *Loader) void {
+        self.epoch += 1;
+        for (self.queue.items) |queued| self.gpa.free(queued.path);
+        self.queue.clearRetainingCapacity();
     }
 
     pub fn busy(self: *const Loader) bool {
@@ -86,11 +97,19 @@ pub const Loader = struct {
         if (self.job) |job| {
             if (!job.done.load(.acquire)) return null;
             job.thread.join();
-            result = .{
-                .path = job.request.path,
-                .purpose = job.request.purpose,
-                .sample = if (job.result) |loaded| Shared.create(self.gpa, loaded) else |err| err,
-            };
+            if (job.request.epoch == self.epoch) {
+                result = .{
+                    .path = job.request.path,
+                    .purpose = job.request.purpose,
+                    .sample = if (job.result) |loaded| Shared.create(self.gpa, loaded) else |err| err,
+                };
+            } else {
+                if (job.result) |loaded| {
+                    var unwanted = loaded;
+                    unwanted.deinit(self.gpa);
+                } else |_| {}
+                self.gpa.free(job.request.path);
+            }
             self.gpa.destroy(job);
             self.job = null;
         }
@@ -129,4 +148,20 @@ test "decodes in the background and reports failures" {
     try std.testing.expectEqualStrings("/nonexistent/new.wav", result.path);
     try std.testing.expectError(error.FileNotFound, result.sample);
     try std.testing.expect(!loader.busy());
+}
+
+test "forgetting drops what was asked for, even mid-decode" {
+    const gpa = std.testing.allocator;
+    var loader: Loader = .{ .gpa = gpa, .io = std.testing.io };
+    defer loader.deinit();
+    try loader.request("/nonexistent/a.wav", .restore);
+    try loader.request("/nonexistent/b.wav", .restore);
+    try std.testing.expectEqual(null, loader.poll()); // starts the first
+    loader.forget();
+    var waited: u32 = 0;
+    while (loader.busy()) : (waited += 1) {
+        if (waited == 5000) return error.NeverFinished;
+        try std.testing.expectEqual(null, loader.poll());
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
 }

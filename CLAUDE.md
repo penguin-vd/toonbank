@@ -47,7 +47,12 @@ bar below them; each widget's content is a file in `ui/views/`. Layout is comput
 (`views.*.Row` and `Layout`, `dock.Layout`, `components/window.zig`), which the probe uses to click
 things.
 `ui/ui.zig` is the immediate-mode context: only the topmost layer under the mouse reacts.
+`ui/dialogs.zig` is what lies over everything (project menu, save, open, unsaved changes).
 `tests/` runs the engine through the offline backend.
+
+Every change to the project goes through `App` (set `dirty`, or `setParams` / `setTempo`), which
+is how it gets into the undo history (`model/history.zig`); a new field of the model also belongs
+in `Project.clone`, `Project.sameContent` and `io/project_file.zig`.
 
 ## Zig setup
 
@@ -67,8 +72,9 @@ things.
 
 - Interface: Focusrite Scarlett 2i2 2nd Gen, PipeWire's default sink, 48 kHz. The default quantum is
   1024 frames; `PIPEWIRE_LATENCY=256/48000` in front of the command asks for less.
-- Settings are in `~/.config/toonbank/config.json` (`src/io/config.zig`), written on the first run.
-  It is the owner's: point `XDG_CONFIG_HOME` at a temporary folder when running the app.
+- Settings are in `~/.config/toonbank/` (`src/io/config.zig`, `state.zig`), projects by default in
+  `~/Documents/toonbank`. Both are the owner's: point `XDG_CONFIG_HOME` at a temporary folder
+  when running the app. The probe keeps its projects and state in `.zig-cache/probe-projects`.
 - Start-up without a window, up to a running JACK client: `env -u WAYLAND_DISPLAY DISPLAY=:99
   XDG_CONFIG_HOME=$(mktemp -d) zig-out/bin/toonbank --no-connect` (it ends with
   `error.NoWindow`).

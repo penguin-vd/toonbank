@@ -9,7 +9,9 @@ const paint = @import("paint.zig");
 const text = @import("text.zig");
 const window = @import("components/window.zig");
 const Ui = @import("ui.zig").Ui;
-const Input = @import("input.zig").Input;
+const input_zig = @import("input.zig");
+const Input = input_zig.Input;
+const dialogs = @import("dialogs.zig");
 const desktop_zig = @import("desktop.zig");
 const dock_zig = @import("dock.zig");
 const browser_zig = @import("views/browser.zig");
@@ -21,6 +23,8 @@ const Rect = rl.Rectangle;
 const Project = core.project.Project;
 const Loader = core.loader.Loader;
 const ChannelParams = core.graph.ChannelParams;
+const History = core.history.History;
+const WindowId = desktop_zig.WindowId;
 
 /// What the backend says about itself, for the dock.
 pub const Audio = struct {
@@ -32,8 +36,25 @@ pub const Audio = struct {
     gone: bool,
 };
 
+/// Where projects are saved and opened: as the config file says, read each time, or a folder
+/// given outright.
+pub const ProjectsFolder = union(enum) {
+    config: []const u8,
+    folder: []const u8,
+};
+
+pub const Settings = struct {
+    library: browser_zig.Source,
+    projects: ProjectsFolder,
+    /// Where which widgets are open is remembered; null forgets it.
+    state_path: ?[]const u8 = null,
+    home: []const u8,
+};
+
 pub const App = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
+    settings: Settings,
     engine: *core.Engine,
     project: *Project,
     loader: Loader,
@@ -46,6 +67,19 @@ pub const App = struct {
     playlist: Playlist = .{},
     piano: Piano = .{},
     audio: ?Audio = null,
+
+    history: History,
+    /// The file the project came from or went to. Owned.
+    project_path: ?[]u8 = null,
+    /// An edit the history hasn't recorded yet, and when and how it was last added to.
+    edited: bool = false,
+    edit_time: f64 = 0,
+    edit_by_wheel: bool = false,
+    dialog: dialogs.Dialog = .none,
+    /// The user is done: close the window.
+    quit: bool = false,
+    /// Which widgets were open when last written down, one bit each.
+    remembered: u8 = 0,
 
     // The engine's last report.
     playing: bool = false,
@@ -60,26 +94,35 @@ pub const App = struct {
 
     selected: ?usize = null,
 
-    /// Something that went wrong, shown for a while.
+    /// Something to tell, shown for a while.
+    message_is_error: bool = true,
     message_buffer: [256]u8 = undefined,
     message_len: usize = 0,
     message_seconds: f32 = 0,
 
     /// Set `ui.fonts` before the first frame.
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, engine: *core.Engine, project: *Project, library: browser_zig.Source) App {
-        return .{
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, engine: *core.Engine, project: *Project, settings: Settings) !App {
+        var self: App = .{
             .gpa = gpa,
+            .io = io,
+            .settings = settings,
             .engine = engine,
             .project = project,
+            .history = try .init(gpa, project),
             .loader = .{ .gpa = gpa, .io = io },
-            .browser = .init(gpa, io, library),
+            .browser = .init(gpa, io, settings.library),
         };
+        self.recallWidgets();
+        return self;
     }
 
     /// Leaves the engine's graphs alone: stop the backend, then `Engine.releaseGraphs`.
     pub fn deinit(self: *App) void {
         self.loader.deinit();
         self.browser.deinit();
+        self.history.deinit();
+        self.dialog.deinit(self.gpa);
+        if (self.project_path) |path| self.gpa.free(path);
         self.* = undefined;
     }
 
@@ -95,24 +138,31 @@ pub const App = struct {
         ui.begin(input);
         self.takeEvents();
         self.takeLoads();
-        self.keys();
+        // A menu or dialog that was up as the frame began takes the keys and the mouse.
+        const modal = self.dialog != .none;
+        if (!modal) self.keys();
 
         const dock = dock_zig.Layout.init(width, height);
         const area = desktopArea(width, height);
+        const over_dock = rl.checkCollisionPointRec(input.mouse, dock.area);
         // Only the topmost thing under the mouse reacts. A held widget keeps it.
-        const under: ?desktop_zig.WindowId = if (self.desktop.grab) |grab|
+        const under: ?WindowId = if (modal)
+            null
+        else if (self.desktop.grab) |grab|
             grab.id
-        else if (rl.checkCollisionPointRec(input.mouse, dock.area))
+        else if (over_dock)
             null
         else
             self.desktop.topAt(input.mouse, area);
-        ui.pointer = if (under) |id|
+        ui.pointer = if (modal)
+            if (rl.checkCollisionPointRec(input.mouse, self.overlayRect(dock, width, height))) .overlay else .none
+        else if (under) |id|
             .{ .window = id }
-        else if (rl.checkCollisionPointRec(input.mouse, dock.area))
+        else if (over_dock)
             .dock
         else
             .none;
-        self.desktop.update(ui, area, under);
+        if (!modal) self.desktop.update(ui, area, under);
 
         rl.clearBackground(theme.color.ground);
         var action: browser_zig.Action = .none;
@@ -141,21 +191,341 @@ pub const App = struct {
         self.browserAction(action, area);
         self.drawDrag();
         self.drawMessage(width, dock.area.y);
+        self.overlay(modal, dock, width, height);
         ui.drawTooltip(width, height);
 
+        self.settle();
         self.flush();
+        self.rememberWidgets();
         ui.end();
+    }
+
+    // The project and its history.
+
+    pub fn projectName(self: *const App) []const u8 {
+        const path = self.project_path orelse return "Untitled";
+        return std.fs.path.stem(path);
+    }
+
+    /// Whether there are changes that haven't been saved.
+    pub fn unsaved(self: *const App) bool {
+        if (self.history.present.id != self.history.saved) return true;
+        // Only an edit still under way needs the long comparison.
+        return self.edited and !self.history.present.project.sameContent(self.project);
+    }
+
+    pub fn openMenu(self: *App) void {
+        self.dialog.deinit(self.gpa);
+        self.dialog = .menu;
+    }
+
+    /// Asks about unsaved changes first, then does `action`.
+    pub fn request(self: *App, action: dialogs.Action) void {
+        self.record();
+        self.dialog.deinit(self.gpa);
+        if (self.unsaved()) self.dialog = .{ .unsaved = action } else self.perform(action);
+    }
+
+    pub fn newProject(self: *App) void {
+        var fresh = Project.init(self.gpa) catch |err| return self.fail("Can't start a project: {s}", .{@errorName(err)});
+        self.replaceProject(&fresh, null);
+    }
+
+    /// Opens the project at `path`; its samples load in the background.
+    pub fn openProject(self: *App, path: []const u8) void {
+        var loaded = core.project_file.load(self.gpa, self.io, path, self.settings.home) catch |err| {
+            return self.fail("Can't open {s}: {s}", .{ std.fs.path.basename(path), @errorName(err) });
+        };
+        self.replaceProject(&loaded, path);
+        for (self.project.channels.items, 0..) |channel, i| {
+            // One load serves every channel using the file.
+            const asked = for (self.project.channels.items[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier.path, channel.path)) break true;
+            } else false;
+            if (!asked) self.loader.request(channel.path, .restore) catch |err| {
+                self.fail("Can't load {s}: {s}", .{ channel.name, @errorName(err) });
+            };
+        }
+    }
+
+    /// Saves to `path`, which becomes the project's file. Says whether it worked.
+    pub fn saveProject(self: *App, path: []const u8) bool {
+        self.record();
+        const owned = self.gpa.dupe(u8, path) catch return false;
+        core.project_file.save(self.gpa, self.io, self.project, owned, self.settings.home) catch |err| {
+            self.fail("Can't save {s}: {s}", .{ std.fs.path.basename(owned), @errorName(err) });
+            self.gpa.free(owned);
+            return false;
+        };
+        if (self.project_path) |old| self.gpa.free(old);
+        self.project_path = owned;
+        self.history.markSaved();
+        self.notify("Saved {s}", .{self.projectName()});
+        return true;
+    }
+
+    pub fn undo(self: *App) void {
+        const done = self.history.undo(self.project) catch |err| return self.fail("Can't undo: {s}", .{@errorName(err)});
+        if (done) self.restored() else self.notify("Nothing to undo", .{});
+    }
+
+    pub fn redo(self: *App) void {
+        const done = self.history.redo(self.project) catch |err| return self.fail("Can't redo: {s}", .{@errorName(err)});
+        if (done) self.restored() else self.notify("Nothing to redo", .{});
+    }
+
+    /// Saves to the project's file, or asks for a name; then does `then`.
+    fn saveCommand(self: *App, then: ?dialogs.Action) void {
+        const path = self.project_path orelse return self.askName(then);
+        // Not the field itself: saving frees and replaces it.
+        if (self.saveProject(path)) if (then) |action| self.perform(action);
+    }
+
+    fn askName(self: *App, then: ?dialogs.Action) void {
+        const folder = self.projectsFolder() orelse return;
+        self.dialog.deinit(self.gpa);
+        self.dialog = .{ .save_as = .{ .folder = folder, .then = then } };
+        if (self.project_path != null) self.dialog.save_as.name.set(self.projectName());
+        self.ui.focus = .{ .kind = .name };
+    }
+
+    fn perform(self: *App, action: dialogs.Action) void {
+        switch (action) {
+            .new => self.newProject(),
+            .open => {
+                const folder = self.projectsFolder() orelse return;
+                defer self.gpa.free(folder);
+                self.dialog.deinit(self.gpa);
+                const open = dialogs.Open.init(self.gpa, self.io, folder) catch |err| {
+                    return self.fail("Can't list projects: {s}", .{@errorName(err)});
+                };
+                self.dialog = .{ .open = open };
+                self.ui.focus = .{ .kind = .name };
+            },
+            .quit => self.quit = true,
+        }
+    }
+
+    /// Owned by the caller.
+    fn projectsFolder(self: *App) ?[]u8 {
+        switch (self.settings.projects) {
+            .folder => |folder| return self.gpa.dupe(u8, folder) catch null,
+            .config => |path| {
+                var config = core.config.Config.load(self.gpa, self.io, path, self.settings.home) catch |err| {
+                    self.fail("Can't read {s}: {s}", .{ path, @errorName(err) });
+                    return null;
+                };
+                defer config.deinit();
+                return self.gpa.dupe(u8, config.projects) catch null;
+            },
+        }
+    }
+
+    /// Takes over `next`, leaving it empty.
+    fn replaceProject(self: *App, next: *Project, path: ?[]const u8) void {
+        const owned = if (path) |p| self.gpa.dupe(u8, p) catch null else null;
+        self.history.reset(next) catch |err| {
+            self.fail("Can't open the project: {s}", .{@errorName(err)});
+            next.deinit();
+            if (owned) |p| self.gpa.free(p);
+            return;
+        };
+        self.send(.stop);
+        self.loader.forget();
+        self.piano.release(self);
+        self.project.deinit();
+        self.project.* = next.*;
+        if (self.project_path) |old| self.gpa.free(old);
+        self.project_path = owned;
+        self.selected = null;
+        self.piano = .{};
+        self.playlist = .{};
+        self.channels = .{};
+        self.pending_audition = null;
+        self.pending_seek = null;
+        self.edited = false;
+        self.dirty = true;
+    }
+
+    /// Settles the view on a project undo or redo has changed.
+    fn restored(self: *App) void {
+        self.piano.release(self);
+        self.playlist.drag = null;
+        if (self.selected) |i| {
+            if (i >= self.project.channels.items.len) self.selected = null;
+        }
+        self.edited = false;
+        self.dirty = true;
+    }
+
+    /// Notes that the project may have changed.
+    fn touch(self: *App) void {
+        self.edited = true;
+        self.edit_time = self.ui.input.time;
+        self.edit_by_wheel = self.ui.input.wheel != 0;
+    }
+
+    /// Records an edit once it is complete: the buttons are up, and a turning wheel has stopped.
+    fn settle(self: *App) void {
+        if (self.dirty) self.touch();
+        const in = self.ui.input;
+        if (!self.edited or in.left_down or in.right_down) return;
+        if (self.edit_by_wheel and in.time - self.edit_time < theme.feel.wheel_settle_seconds) return;
+        self.record();
+    }
+
+    fn record(self: *App) void {
+        self.history.commit(self.project) catch |err| self.fail("Can't remember that edit: {s}", .{@errorName(err)});
+        self.edited = false;
+    }
+
+    // Menus and dialogs.
+
+    fn overlayRect(self: *const App, dock: dock_zig.Layout, width: f32, height: f32) Rect {
+        return switch (self.dialog) {
+            .menu => dialogs.menu(dock.area),
+            else => dialogs.card(self.dialog, width, height),
+        };
+    }
+
+    /// Draws the menu or dialog and acts on the choice made. One opened this frame doesn't react
+    /// until the next.
+    fn overlay(self: *App, modal: bool, dock: dock_zig.Layout, width: f32, height: f32) void {
+        if (self.dialog == .none) return;
+        const ui = &self.ui;
+        const area = self.overlayRect(dock, width, height);
+        if (self.dialog != .menu) {
+            paint.fill(.{ .x = 0, .y = 0, .width = width, .height = height }, paint.faded(theme.color.ground, theme.dialog.dim));
+        }
+        // Anything said about widgets below doesn't apply now.
+        ui.tooltip_len = 0;
+        // The mouse is only on this layer once the frame has begun with it up.
+        ui.layer = .overlay;
+        defer ui.layer = .none;
+        const choice: dialogs.Choice = switch (self.dialog) {
+            .none => unreachable,
+            .menu => blk: {
+                const picked = dialogs.drawMenu(ui, area, self.history.past.items.len > 0 or self.unsavedEdit(), self.history.future.items.len > 0);
+                if (picked != .none or !modal) break :blk picked;
+                const outside = ui.input.left_pressed and !rl.checkCollisionPointRec(ui.input.mouse, area);
+                break :blk if (outside or ui.input.escape) .close else .none;
+            },
+            .unsaved => |action| dialogs.drawUnsaved(ui, area, action, self.projectName()),
+            .save_as => |*save| if (modal) dialogs.drawSaveAs(ui, self.io, area, save) else .none,
+            .open => |*open| if (modal) dialogs.drawOpen(ui, area, open) else .none,
+        };
+        self.choose(choice);
+    }
+
+    fn unsavedEdit(self: *const App) bool {
+        return self.edited and !self.history.present.project.sameContent(self.project);
+    }
+
+    fn choose(self: *App, choice: dialogs.Choice) void {
+        switch (choice) {
+            .none => {},
+            .close => self.dialog.deinit(self.gpa),
+            .menu => |item| {
+                self.dialog.deinit(self.gpa);
+                self.shortcut(switch (item) {
+                    .new => .new,
+                    .open => .open,
+                    .save => .save,
+                    .save_as => .save_as,
+                    .undo => .undo,
+                    .redo => .redo,
+                });
+            },
+            // The paths live in the dialog: use them before closing it.
+            .save => |path| {
+                const then = self.dialog.save_as.then;
+                if (!self.saveProject(path)) return;
+                self.dialog.deinit(self.gpa);
+                if (then) |action| self.perform(action);
+            },
+            .open => |path| {
+                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const kept = buffer[0..path.len];
+                @memcpy(kept, path);
+                self.dialog.deinit(self.gpa);
+                self.openProject(kept);
+            },
+            .save_first => |action| {
+                self.dialog.deinit(self.gpa);
+                self.saveCommand(action);
+            },
+            .discard => |action| {
+                self.dialog.deinit(self.gpa);
+                self.perform(action);
+            },
+        }
+    }
+
+    fn shortcut(self: *App, which: input_zig.Command) void {
+        switch (which) {
+            .new => self.request(.new),
+            .open => self.request(.open),
+            .save => self.saveCommand(null),
+            .save_as => self.askName(null),
+            .undo => self.undo(),
+            .redo => self.redo(),
+        }
+    }
+
+    // Which widgets were open.
+
+    fn openWidgets(self: *const App) u8 {
+        var bits: u8 = 0;
+        for (std.enums.values(WindowId)) |id| {
+            if (self.desktop.isOpen(id)) bits |= @as(u8, 1) << @backingInt(id);
+        }
+        return bits;
+    }
+
+    /// Reopens the floating widgets that were open last time. The browser always opens.
+    fn recallWidgets(self: *App) void {
+        defer self.remembered = self.openWidgets();
+        const path = self.settings.state_path orelse return;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const state = core.state.load(arena.allocator(), self.io, path) orelse return;
+        for (std.enums.values(WindowId)) |id| {
+            if (id.fixed()) continue;
+            const was = for (state.open) |name| {
+                if (std.mem.eql(u8, name, @tagName(id))) break true;
+            } else false;
+            if (was != self.desktop.isOpen(id)) self.desktop.toggle(id);
+        }
+    }
+
+    fn rememberWidgets(self: *App) void {
+        const now = self.openWidgets();
+        if (now == self.remembered) return;
+        self.remembered = now;
+        const path = self.settings.state_path orelse return;
+        var names: [std.enums.values(WindowId).len][]const u8 = undefined;
+        var count: usize = 0;
+        for (std.enums.values(WindowId)) |id| {
+            if (!self.desktop.isOpen(id)) continue;
+            names[count] = @tagName(id);
+            count += 1;
+        }
+        core.state.save(self.gpa, self.io, path, .{ .open = names[0..count] }) catch |err| {
+            std.log.warn("can't write {s}: {s}", .{ path, @errorName(err) });
+        };
     }
 
     /// Changes a channel's knobs without a new graph.
     pub fn setParams(self: *App, index: usize, params: ChannelParams) void {
         const channel = &self.project.channels.items[index];
         channel.params = params;
+        self.touch();
         self.sendOrRebuild(.{ .set_params = .{ .slot = channel.slot, .params = params } });
     }
 
     pub fn setTempo(self: *App, bpm: f64) void {
         self.project.bpm = bpm;
+        self.touch();
         self.sendOrRebuild(.{ .set_tempo = bpm });
     }
 
@@ -216,10 +586,20 @@ pub const App = struct {
     }
 
     pub fn fail(self: *App, comptime fmt: []const u8, args: anytype) void {
+        self.say(true, fmt, args);
+        std.log.warn("{s}", .{self.message_buffer[0..self.message_len]});
+    }
+
+    /// Good news, or none: not an error.
+    pub fn notify(self: *App, comptime fmt: []const u8, args: anytype) void {
+        self.say(false, fmt, args);
+    }
+
+    fn say(self: *App, is_error: bool, comptime fmt: []const u8, args: anytype) void {
         const message = text.format(&self.message_buffer, fmt, args);
         self.message_len = message.len;
         self.message_seconds = theme.toast.seconds;
-        std.log.warn("{s}", .{message});
+        self.message_is_error = is_error;
     }
 
     /// For a change the next graph carries too.
@@ -250,26 +630,31 @@ pub const App = struct {
                 continue;
             };
             defer sample.release(self.gpa);
-            self.use(std.fs.path.stem(file), sample, result.purpose) catch |err| {
+            self.use(std.fs.path.stem(file), result.path, sample, result.purpose) catch |err| {
                 self.fail("Can't use {s}: {s}", .{ file, @errorName(err) });
             };
         }
     }
 
-    fn use(self: *App, name: []const u8, sample: *core.sample.Shared, purpose: core.loader.Purpose) !void {
+    fn use(self: *App, name: []const u8, path: []const u8, sample: *core.sample.Shared, purpose: core.loader.Purpose) !void {
         switch (purpose) {
             .preview => {
                 self.project.setPreview(sample);
                 self.browser.setPreview(name, sample.sample);
                 self.pending_audition = core.graph.preview_slot;
             },
-            .add => self.selected = try self.project.addChannel(name, sample),
+            .add => self.selected = try self.project.addChannel(name, path, sample),
+            // An opened project's sample: no edit, so the whole history gets it too.
+            .restore => {
+                _ = self.project.fillSample(path, sample);
+                self.history.fillSample(path, sample);
+            },
             .replace => |slot| {
                 // The channel may be gone by the time its sample has decoded.
                 const index = for (self.project.channels.items, 0..) |channel, i| {
                     if (channel.slot == slot) break i;
                 } else return;
-                try self.project.setSample(index, name, sample);
+                try self.project.setSample(index, name, path, sample);
                 self.selectAndAudition(index);
             },
         }
@@ -277,9 +662,11 @@ pub const App = struct {
     }
 
     fn keys(self: *App) void {
-        // A text field is taking them.
-        if (self.ui.focus.kind != .none) return;
         const in = self.ui.input;
+        // Not in the middle of a drag.
+        if (in.command) |which| if (!in.left_down and !in.right_down) self.shortcut(which);
+        // A text field is taking the rest.
+        if (self.ui.focus.kind != .none) return;
         if (in.space) self.togglePlay();
         if (in.home) self.seek(0);
         // Delete belongs to the channels only while they are in front.
@@ -328,7 +715,7 @@ pub const App = struct {
     }
 
     fn drawMessage(self: *App, width: f32, bottom: f32) void {
-        if (self.message_seconds <= 0) return;
+        if (self.message_seconds <= 0 or self.message_len == 0) return;
         const message = self.message_buffer[0..self.message_len :0];
         const w = @min(width - 2 * theme.desktop.margin, self.ui.fonts.width(.body, message) + 2 * theme.toast.pad);
         const area: Rect = .{
@@ -339,7 +726,8 @@ pub const App = struct {
         };
         paint.shadow(area, theme.radius.control);
         paint.rounded(area, theme.radius.control, theme.color.raised);
-        self.ui.fonts.drawIn(.body, message, paint.inset(area, theme.space.xs), theme.color.alert, .centre);
+        const color = if (self.message_is_error) theme.color.alert else theme.color.text;
+        self.ui.fonts.drawIn(.body, message, paint.inset(area, theme.space.xs), color, .centre);
     }
 
     /// Sends the graph if the project needs one, then what waits for it.

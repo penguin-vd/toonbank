@@ -28,7 +28,10 @@ pub const Channel = struct {
     slot: u8,
     /// Owned.
     name: [:0]const u8,
-    sample: *Shared,
+    /// Where the sample came from, absolute. Owned. What a saved project remembers.
+    path: [:0]const u8,
+    /// Null while it is still loading, or if its file can't be loaded: the channel is silent.
+    sample: ?*Shared,
     params: ChannelParams = .{},
 };
 
@@ -117,23 +120,102 @@ pub const Project = struct {
     }
 
     /// Adds a channel at the bottom of the rack, taking a reference to `sample`. Returns its index.
-    pub fn addChannel(self: *Project, name: []const u8, sample: *Shared) !usize {
+    pub fn addChannel(self: *Project, name: []const u8, path: []const u8, sample: ?*Shared) !usize {
         const slot = self.freeSlot() orelse return error.RackFull;
-        const owned = try self.gpa.dupeSentinel(u8, name, 0);
-        errdefer self.gpa.free(owned);
-        try self.channels.append(self.gpa, .{ .slot = slot, .name = owned, .sample = sample });
-        _ = sample.retain();
+        try self.channels.ensureUnusedCapacity(self.gpa, 1);
+        const owned_name = try self.gpa.dupeSentinel(u8, name, 0);
+        errdefer self.gpa.free(owned_name);
+        const owned_path = try self.gpa.dupeSentinel(u8, path, 0);
+        self.channels.appendAssumeCapacity(.{
+            .slot = slot,
+            .name = owned_name,
+            .path = owned_path,
+            .sample = if (sample) |s| s.retain() else null,
+        });
         return self.channels.items.len - 1;
     }
 
     /// Puts another sample on a channel, keeping its steps, notes and settings.
-    pub fn setSample(self: *Project, index: usize, name: []const u8, sample: *Shared) !void {
-        const owned = try self.gpa.dupeSentinel(u8, name, 0);
+    pub fn setSample(self: *Project, index: usize, name: []const u8, path: []const u8, sample: *Shared) !void {
+        const owned_name = try self.gpa.dupeSentinel(u8, name, 0);
+        errdefer self.gpa.free(owned_name);
+        const owned_path = try self.gpa.dupeSentinel(u8, path, 0);
         const channel = &self.channels.items[index];
         _ = sample.retain();
         self.freeChannel(channel.*);
-        channel.name = owned;
+        channel.name = owned_name;
+        channel.path = owned_path;
         channel.sample = sample;
+    }
+
+    /// Gives the loaded `sample` to the channels still waiting for the file at `path`.
+    pub fn fillSample(self: *Project, path: []const u8, sample: *Shared) bool {
+        var filled = false;
+        for (self.channels.items) |*channel| {
+            if (channel.sample != null or !std.mem.eql(u8, channel.path, path)) continue;
+            channel.sample = sample.retain();
+            filled = true;
+        }
+        return filled;
+    }
+
+    /// A copy sharing the samples, without the audition: a point in the undo history.
+    pub fn clone(self: *const Project, gpa: std.mem.Allocator) !Project {
+        var copy: Project = .{
+            .gpa = gpa,
+            .bpm = self.bpm,
+            .current = self.current,
+            .muted_tracks = self.muted_tracks,
+            .mode = self.mode,
+        };
+        errdefer copy.deinit();
+        try copy.clips.appendSlice(gpa, self.clips.items);
+        try copy.patterns.ensureTotalCapacity(gpa, self.patterns.items.len);
+        for (self.patterns.items) |*pattern| {
+            copy.patterns.appendAssumeCapacity(.{ .steps = pattern.steps });
+            const into = &copy.patterns.items[copy.patterns.items.len - 1];
+            for (&into.notes, pattern.notes) |*list, from| try list.appendSlice(gpa, from.items);
+        }
+        for (self.channels.items) |channel| {
+            const i = try copy.addChannel(channel.name, channel.path, channel.sample);
+            copy.channels.items[i].slot = channel.slot;
+            copy.channels.items[i].params = channel.params;
+        }
+        return copy;
+    }
+
+    /// Whether two projects would be saved the same. What is merely being looked at or played
+    /// (the selected pattern, the mode, the audition) and whether samples have loaded don't count.
+    pub fn sameContent(a: *const Project, b: *const Project) bool {
+        if (a.bpm != b.bpm or !std.mem.eql(bool, &a.muted_tracks, &b.muted_tracks)) return false;
+        if (a.channels.items.len != b.channels.items.len or a.patterns.items.len != b.patterns.items.len) return false;
+        if (a.clips.items.len != b.clips.items.len) return false;
+        for (a.clips.items, b.clips.items) |x, y| if (!std.meta.eql(x, y)) return false;
+        for (a.channels.items, b.channels.items) |x, y| {
+            if (x.slot != y.slot or !std.meta.eql(x.params, y.params)) return false;
+            if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.path, y.path)) return false;
+        }
+        for (a.patterns.items, b.patterns.items) |*x, *y| {
+            if (!std.mem.eql(u16, &x.steps, &y.steps)) return false;
+            for (x.notes, y.notes) |left, right| {
+                if (left.items.len != right.items.len) return false;
+                for (left.items, right.items) |l, r| if (!std.meta.eql(l, r)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// Takes over `other`'s content, keeping what is being looked at and auditioned.
+    pub fn adopt(self: *Project, other: Project) void {
+        const current = self.current;
+        const mode = self.mode;
+        const preview = self.preview;
+        self.preview = null;
+        self.deinit();
+        self.* = other;
+        self.current = @min(current, self.patterns.items.len - 1);
+        self.mode = mode;
+        self.preview = preview;
     }
 
     pub fn removeChannel(self: *Project, index: usize) void {
@@ -253,7 +335,10 @@ pub const Project = struct {
         };
         // Nothing can fail from here, so the references can't leak.
         for (self.channels.items) |channel| {
-            graph.slots[channel.slot] = .{ .sample = channel.sample.retain(), .params = channel.params };
+            graph.slots[channel.slot] = .{
+                .sample = if (channel.sample) |sample| sample.retain() else null,
+                .params = channel.params,
+            };
         }
         if (self.preview) |sample| graph.slots[graph_zig.preview_slot] = .{ .sample = sample.retain() };
         return graph;
@@ -303,7 +388,8 @@ pub const Project = struct {
 
     fn freeChannel(self: *Project, channel: Channel) void {
         self.gpa.free(channel.name);
-        channel.sample.release(self.gpa);
+        self.gpa.free(channel.path);
+        if (channel.sample) |sample| sample.release(self.gpa);
     }
 
     fn bit(s: usize) u16 {
@@ -323,8 +409,8 @@ test "compiles the current pattern's steps into sorted events" {
     defer sample.release(testing.allocator);
     var project: Project = try .init(testing.allocator);
     defer project.deinit();
-    const kick = try project.addChannel("kick", sample);
-    const hat = try project.addChannel("hat", sample);
+    const kick = try project.addChannel("kick", "", sample);
+    const hat = try project.addChannel("hat", "", sample);
     try testing.expect(project.setStep(hat, 2, true));
     try testing.expect(project.setStep(kick, 4, true));
     try testing.expect(project.setStep(kick, 0, true));
@@ -351,7 +437,7 @@ test "notes lengthen a pattern by whole bars, and its steps repeat over them" {
     defer sample.release(testing.allocator);
     var project: Project = try .init(testing.allocator);
     defer project.deinit();
-    const c = try project.addChannel("c", sample);
+    const c = try project.addChannel("c", "", sample);
     _ = project.setStep(c, 0, true);
     try testing.expectEqual(bar_ticks, project.currentPattern().length());
     _ = try project.addNote(c, .{ .tick = 0, .length = bar_ticks, .key = 64 });
@@ -377,7 +463,7 @@ test "a song places clips, repeating and cutting their patterns" {
     defer sample.release(testing.allocator);
     var project: Project = try .init(testing.allocator);
     defer project.deinit();
-    const c = try project.addChannel("c", sample);
+    const c = try project.addChannel("c", "", sample);
     _ = try project.addNote(c, .{ .tick = 0, .length = 2000, .key = 60 });
     try project.addPattern();
     _ = project.setStep(c, 8, true);
@@ -403,16 +489,16 @@ test "a removed channel's slot comes back empty" {
     defer sample.release(testing.allocator);
     var project: Project = try .init(testing.allocator);
     defer project.deinit();
-    _ = try project.addChannel("a", sample);
-    _ = try project.addChannel("b", sample);
+    _ = try project.addChannel("a", "", sample);
+    _ = try project.addChannel("b", "", sample);
     _ = project.setStep(0, 3, true);
     _ = try project.addNote(0, .{ .tick = 0, .length = 10, .key = 60 });
     project.removeChannel(0);
-    const c = try project.addChannel("c", sample);
+    const c = try project.addChannel("c", "", sample);
     try testing.expectEqual(0, project.channels.items[c].slot);
     try testing.expect(!project.step(c, 3));
     try testing.expectEqual(0, project.notes(c).len);
-    try project.setSample(c, "d", sample); // the same sample again must survive the swap
+    try project.setSample(c, "d", "", sample); // the same sample again must survive the swap
     try testing.expectEqual(3, sample.refs);
 }
 
@@ -421,8 +507,8 @@ test "the rack fills up" {
     defer sample.release(testing.allocator);
     var project: Project = try .init(testing.allocator);
     defer project.deinit();
-    for (0..max_channels) |_| _ = try project.addChannel("x", sample);
-    try testing.expectError(error.RackFull, project.addChannel("x", sample));
+    for (0..max_channels) |_| _ = try project.addChannel("x", "", sample);
+    try testing.expectError(error.RackFull, project.addChannel("x", "", sample));
 }
 
 test "compile validates the tempo" {
@@ -430,4 +516,21 @@ test "compile validates the tempo" {
     defer project.deinit();
     project.bpm = std.math.nan(f64);
     try testing.expectError(error.TempoOutOfRange, project.compile(testing.allocator));
+}
+
+test "a channel without its sample is silent until it is filled in" {
+    const sample = try testSample();
+    defer sample.release(testing.allocator);
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    const c = try project.addChannel("c", "/samples/c.wav", null);
+    _ = project.setStep(c, 0, true);
+    const silent = try project.compile(testing.allocator);
+    defer silent.destroy(testing.allocator);
+    try testing.expectEqual(null, silent.slots[0].sample);
+
+    try testing.expect(!project.fillSample("/samples/other.wav", sample));
+    try testing.expect(project.fillSample("/samples/c.wav", sample));
+    try testing.expect(!project.fillSample("/samples/c.wav", sample));
+    try testing.expectEqual(2, sample.refs);
 }

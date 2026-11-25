@@ -1,0 +1,312 @@
+//! Projects on disk: JSON, `.toonbank`. A project refers to its samples by path: relative to its
+//! own folder when they are inside it, from the home folder when there, else absolute. Does file
+//! I/O: UI side only.
+//!
+//! A file is untrusted: what would break the program is refused, values out of a knob's range
+//! are pulled into it.
+
+const std = @import("std");
+const time = @import("../engine/time.zig");
+const graph = @import("../engine/graph.zig");
+const model = @import("../model/project.zig");
+
+const Project = model.Project;
+const Pattern = model.Pattern;
+const bar_ticks = time.bar_ticks;
+
+pub const extension = ".toonbank";
+/// The format's version. A newer file is refused rather than half understood.
+const version = 1;
+const max_bytes = 64 << 20;
+const max_clips = 10_000;
+
+const File = struct {
+    toonbank: u32,
+    bpm: f64,
+    channels: []const Channel = &.{},
+    patterns: []const FilePattern = &.{},
+    clips: []const model.Clip = &.{},
+    muted_tracks: []const u8 = &.{},
+    /// The selected pattern, and what play plays.
+    pattern: usize = 0,
+    mode: graph.Mode = .pattern,
+
+    const Channel = struct {
+        slot: u8,
+        name: []const u8,
+        sample: []const u8,
+        gain: f32 = graph.ChannelParams.default_gain,
+        pan: f32 = 0,
+        pitch: f32 = 0,
+        muted: bool = false,
+    };
+
+    const FilePattern = struct {
+        /// Only the channels with something in this pattern.
+        channels: []const Part = &.{},
+    };
+
+    const Part = struct {
+        slot: u8,
+        /// The lit steps, 0 to 15.
+        steps: []const u8 = &.{},
+        notes: []const model.Note = &.{},
+    };
+};
+
+pub const LoadError = error{ NotAProject, NewerVersion, BadProject };
+
+/// Writes `project` to `path`, replacing it in one step: a failure leaves the old file.
+pub fn save(gpa: std.mem.Allocator, io: std.Io, project: *const Project, path: []const u8, home: []const u8) !void {
+    const text = try encode(gpa, project, std.fs.path.dirname(path) orelse ".", home);
+    defer gpa.free(text);
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .make_path = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, text);
+    try file.replace(io);
+}
+
+/// Reads a project. Its channels wait for their samples: `sample` is null throughout.
+pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8, home: []const u8) !Project {
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_bytes));
+    defer gpa.free(text);
+    return decode(gpa, text, std.fs.path.dirname(path) orelse ".", home);
+}
+
+pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u8, home: []const u8) ![]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const channels = try arena.alloc(File.Channel, project.channels.items.len);
+    for (channels, project.channels.items) |*out, channel| out.* = .{
+        .slot = channel.slot,
+        .name = channel.name,
+        .sample = try shorten(arena, channel.path, folder, home),
+        .gain = channel.params.gain,
+        .pan = channel.params.pan,
+        .pitch = channel.params.pitch,
+        .muted = channel.params.muted,
+    };
+
+    const patterns = try arena.alloc(File.FilePattern, project.patterns.items.len);
+    for (patterns, project.patterns.items) |*out, *pattern| {
+        var parts: std.ArrayList(File.Part) = .empty;
+        for (project.channels.items) |channel| {
+            var steps: std.ArrayList(u8) = .empty;
+            for (0..graph.steps_per_bar) |s| {
+                if (pattern.steps[channel.slot] & (@as(u16, 1) << @intCast(s)) != 0) try steps.append(arena, @intCast(s));
+            }
+            const notes = pattern.notes[channel.slot].items;
+            if (steps.items.len == 0 and notes.len == 0) continue;
+            try parts.append(arena, .{ .slot = channel.slot, .steps = steps.items, .notes = notes });
+        }
+        out.* = .{ .channels = parts.items };
+    }
+
+    var muted: std.ArrayList(u8) = .empty;
+    for (project.muted_tracks, 0..) |is_muted, track| if (is_muted) try muted.append(arena, @intCast(track));
+
+    const file: File = .{
+        .toonbank = version,
+        .bpm = project.bpm,
+        .channels = channels,
+        .patterns = patterns,
+        .clips = project.clips.items,
+        .muted_tracks = muted.items,
+        .pattern = project.current,
+        .mode = project.mode,
+    };
+    return std.json.Stringify.valueAlloc(gpa, file, .{ .whitespace = .indent_2 });
+}
+
+pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home: []const u8) !Project {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    // The version first, so a newer file is called that and not broken.
+    const header = std.json.parseFromSliceLeaky(struct { toonbank: u32 }, arena, text, options) catch
+        return error.NotAProject;
+    if (header.toonbank > version) return error.NewerVersion;
+    const file = std.json.parseFromSliceLeaky(File, arena, text, options) catch return error.BadProject;
+
+    if (!std.math.isFinite(file.bpm)) return error.BadProject;
+    if (file.channels.len > graph.max_channels) return error.BadProject;
+    if (file.patterns.len == 0 or file.patterns.len > model.max_patterns) return error.BadProject;
+    if (file.clips.len > max_clips) return error.BadProject;
+
+    var project: Project = .{ .gpa = gpa, .bpm = std.math.clamp(file.bpm, model.min_bpm, model.max_bpm) };
+    errdefer project.deinit();
+
+    var used: [graph.max_channels]bool = @splat(false);
+    for (file.channels) |channel| {
+        if (channel.slot >= graph.max_channels or used[channel.slot]) return error.BadProject;
+        // Names and paths end at their first zero byte everywhere else.
+        if (std.mem.findScalar(u8, channel.name, 0) != null) return error.BadProject;
+        if (std.mem.findScalar(u8, channel.sample, 0) != null) return error.BadProject;
+        used[channel.slot] = true;
+        const path = try resolve(arena, channel.sample, folder, home);
+        const i = try project.addChannel(channel.name, path, null);
+        project.channels.items[i].slot = channel.slot;
+        project.channels.items[i].params = .{
+            .gain = within(channel.gain, 0, 1),
+            .pan = within(channel.pan, -1, 1),
+            .pitch = within(channel.pitch, -graph.ChannelParams.pitch_range, graph.ChannelParams.pitch_range),
+            .muted = channel.muted,
+        };
+    }
+
+    try project.patterns.ensureTotalCapacity(gpa, file.patterns.len);
+    const longest = model.max_pattern_bars * bar_ticks;
+    for (file.patterns) |from| {
+        project.patterns.appendAssumeCapacity(.{});
+        const pattern: *Pattern = &project.patterns.items[project.patterns.items.len - 1];
+        for (from.channels) |part| {
+            if (part.slot >= graph.max_channels or !used[part.slot]) return error.BadProject;
+            for (part.steps) |s| {
+                if (s >= graph.steps_per_bar) return error.BadProject;
+                pattern.steps[part.slot] |= @as(u16, 1) << @intCast(s);
+            }
+            for (part.notes) |note| {
+                if (note.key > graph.max_key or note.length == 0) return error.BadProject;
+                if (note.tick >= longest or note.length > longest - note.tick) return error.BadProject;
+                var kept = note;
+                kept.velocity = within(note.velocity, 0, 1);
+                kept.pan = within(note.pan, -1, 1);
+                kept.fine_pitch = within(note.fine_pitch, -100, 100);
+                try pattern.notes[part.slot].append(gpa, kept);
+            }
+        }
+    }
+
+    const song = model.max_song_bars * bar_ticks;
+    for (file.clips) |clip| {
+        if (clip.pattern >= project.patterns.items.len or clip.track >= model.max_tracks) return error.BadProject;
+        if (clip.length == 0 or clip.start >= song or clip.length > song - clip.start) return error.BadProject;
+        try project.clips.append(gpa, clip);
+    }
+    for (file.muted_tracks) |track| {
+        if (track >= model.max_tracks) return error.BadProject;
+        project.muted_tracks[track] = true;
+    }
+    project.current = @min(file.pattern, project.patterns.items.len - 1);
+    project.mode = file.mode;
+    return project;
+}
+
+/// NaN, which no range holds, becomes the low end.
+fn within(value: f32, low: f32, high: f32) f32 {
+    return if (std.math.isNan(value)) low else std.math.clamp(value, low, high);
+}
+
+/// `path` as a project in `folder` writes it.
+fn shorten(arena: std.mem.Allocator, path: []const u8, folder: []const u8, home: []const u8) ![]const u8 {
+    if (inside(path, folder)) |rest| return rest;
+    if (inside(path, home)) |rest| return std.fmt.allocPrint(arena, "~/{s}", .{rest});
+    return path;
+}
+
+fn resolve(arena: std.mem.Allocator, path: []const u8, folder: []const u8, home: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, path, "~/")) return std.fs.path.join(arena, &.{ home, path[2..] });
+    if (std.fs.path.isAbsolute(path)) return path;
+    return std.fs.path.join(arena, &.{ folder, path });
+}
+
+/// What of `path` lies below `folder`.
+fn inside(path: []const u8, folder: []const u8) ?[]const u8 {
+    const base = std.mem.trimEnd(u8, folder, "/");
+    if (base.len == 0 or !std.mem.startsWith(u8, path, base)) return null;
+    if (path.len <= base.len + 1 or path[base.len] != '/') return null;
+    return path[base.len + 1 ..];
+}
+
+const testing = std.testing;
+
+/// A project using everything a file holds.
+fn example() !Project {
+    const gpa = testing.allocator;
+    var project: Project = try .init(gpa);
+    errdefer project.deinit();
+    project.bpm = 174.5;
+    const kick = try project.addChannel("kick", "/home/someone/Samples/kick.wav", null);
+    const bass = try project.addChannel("bässline \"808\"", "/home/someone/music/song/sounds/bass.wav", null);
+    _ = try project.addChannel("loop", "/srv/loops/loop.wav", null);
+    project.removeChannel(kick); // leaves slot 0 free
+    project.channels.items[bass - 1].params = .{ .gain = 0.25, .pan = -0.5, .pitch = 7, .muted = true };
+    _ = project.setStep(0, 0, true);
+    _ = project.setStep(0, 15, true);
+    try project.addPattern();
+    _ = try project.addNote(1, .{ .tick = 4000, .length = 240, .key = 67, .velocity = 0.5, .pan = 0.25, .fine_pitch = -12 });
+    _ = try project.addClip(.{ .pattern = 1, .track = 3, .start = bar_ticks, .length = 2 * bar_ticks });
+    project.muted_tracks[3] = true;
+    project.mode = .song;
+    return project;
+}
+
+test "a project comes back as it was saved" {
+    const gpa = testing.allocator;
+    var project = try example();
+    defer project.deinit();
+    const text = try encode(gpa, &project, "/home/someone/music/song", "/home/someone");
+    defer gpa.free(text);
+    try testing.expect(std.mem.find(u8, text, "\"sounds/bass.wav\"") != null);
+    try testing.expect(std.mem.find(u8, text, "\"/srv/loops/loop.wav\"") != null);
+
+    var back = try decode(gpa, text, "/home/someone/music/song", "/home/someone");
+    defer back.deinit();
+    try testing.expect(project.sameContent(&back));
+    try testing.expectEqual(1, back.current);
+    try testing.expectEqual(.song, back.mode);
+
+    // Moved along with its folder, the project finds what moved with it.
+    var moved = try decode(gpa, text, "/media/stick/song", "/home/other");
+    defer moved.deinit();
+    try testing.expectEqualStrings("/media/stick/song/sounds/bass.wav", moved.channels.items[0].path);
+}
+
+test "saving replaces the file" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(folder);
+    const path = try std.fs.path.join(gpa, &.{ folder, "new", "song" ++ extension });
+    defer gpa.free(path);
+    var project = try example();
+    defer project.deinit();
+    try save(gpa, testing.io, &project, path, "/home/someone");
+    project.bpm = 100;
+    try save(gpa, testing.io, &project, path, "/home/someone");
+    var back = try load(gpa, testing.io, path, "/home/someone");
+    defer back.deinit();
+    try testing.expectEqual(100, back.bpm);
+}
+
+test "refuses what isn't a sound project" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { []const u8, anyerror }{
+        .{ "RIFF....", error.NotAProject },
+        .{ "{\"bpm\": 120}", error.NotAProject },
+        .{ "{\"toonbank\": 2}", error.NewerVersion },
+        .{ "{\"toonbank\": 1, \"bpm\": 120}", error.BadProject }, // no pattern
+        .{ "{\"toonbank\": 1, \"bpm\": 120, \"patterns\": [{}], \"channels\": [{\"slot\": 64, \"name\": \"x\", \"sample\": \"x\"}]}", error.BadProject },
+        .{ "{\"toonbank\": 1, \"bpm\": 120, \"patterns\": [{}], \"clips\": [{\"pattern\": 1, \"track\": 0, \"start\": 0, \"length\": 1}]}", error.BadProject },
+        .{ "{\"toonbank\": 1, \"bpm\": 120, \"patterns\": [{\"channels\": [{\"slot\": 0}]}]}", error.BadProject }, // no such channel
+        .{ "{\"toonbank\": 1, \"bpm\": 120, \"patterns\": [{}], \"clips\": [{\"pattern\": 0, \"track\": 0, \"start\": 4294967295, \"length\": 2}]}", error.BadProject },
+    };
+    for (cases) |case| try testing.expectError(case[1], decode(gpa, case[0], "/", "/home/someone"));
+}
+
+test "pulls knob values into their range" {
+    var project = try decode(testing.allocator,
+        \\{"toonbank": 1, "bpm": 9000, "patterns": [{}],
+        \\ "channels": [{"slot": 2, "name": "x", "sample": "x.wav", "gain": 50, "pan": -3}]}
+    , "/songs", "/home/someone");
+    defer project.deinit();
+    try testing.expectEqual(model.max_bpm, project.bpm);
+    try testing.expectEqual(1, project.channels.items[0].params.gain);
+    try testing.expectEqual(-1, project.channels.items[0].params.pan);
+    try testing.expectEqualStrings("/songs/x.wav", project.channels.items[0].path);
+}

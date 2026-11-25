@@ -12,7 +12,8 @@ pub const default_text =
     \\{
     \\  "library": [
     \\    "~"
-    \\  ]
+    \\  ],
+    \\  "projects": "~/Documents/toonbank"
     \\}
     \\
 ;
@@ -21,11 +22,14 @@ pub const default_text =
 const File = struct {
     /// The browser's folders. `~` is the home folder; other relative paths start there too.
     library: []const []const u8 = &.{},
+    /// Where projects are saved and opened.
+    projects: []const u8 = "~/Documents/toonbank",
 };
 
 pub const Config = struct {
     /// Absolute paths.
     library: []const []const u8,
+    projects: []const u8,
     arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *Config) void {
@@ -56,7 +60,8 @@ pub const Config = struct {
 
         const library = try allocator.alloc([]const u8, file.library.len);
         for (library, file.library) |*out, entry| out.* = try expand(allocator, entry, home);
-        return .{ .library = library, .arena = arena };
+        const projects = try expand(allocator, file.projects, home);
+        return .{ .library = library, .projects = projects, .arena = arena };
     }
 };
 
@@ -89,6 +94,7 @@ test "writes a default once, and expands the folders it reads" {
     defer first.deinit();
     try testing.expectEqual(1, first.library.len);
     try testing.expectEqualStrings(home, first.library[0]);
+    try testing.expect(std.mem.endsWith(u8, first.projects, "/Documents/toonbank"));
 
     try std.Io.Dir.cwd().writeFile(testing.io, .{
         .sub_path = path,

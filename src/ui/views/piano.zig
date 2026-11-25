@@ -183,7 +183,7 @@ pub const Piano = struct {
     }
 
     /// Lets go of the audition and the drag.
-    fn release(self: *Piano, app: *App) void {
+    pub fn release(self: *Piano, app: *App) void {
         if (self.audition) |playing| app.send(.{ .audition_end = playing.slot });
         self.audition = null;
         self.drag = null;

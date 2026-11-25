@@ -187,6 +187,12 @@ pub const dock = struct {
     pub const toggle_label_height = 16;
     pub const toggle_dot_bottom = 3;
     pub const logo_gap = space.s + 2;
+    /// The name under the logo's wordmark: from the icon's top to each line.
+    pub const word_top = -2;
+    pub const project_top = 26;
+    pub const project_height = 16;
+    /// Room around the logo that opens the project menu.
+    pub const logo_pad = space.xs + 2;
     pub const number_pad = space.xs + 2;
     pub const unit_gap = space.xs + 1;
     /// Puts a small unit on a large number's baseline, as a part of their height difference.
@@ -326,6 +332,21 @@ pub const tooltip = struct {
     pub const offset = 14;
 };
 
+pub const dialog = struct {
+    pub const width = 420;
+    pub const menu_width = 240;
+    pub const pad = space.l;
+    /// A line of text.
+    pub const line = 28;
+    pub const field_height = 32;
+    pub const button_width = 108;
+    pub const button_height = 32;
+    pub const row_height = 30;
+    pub const list_rows = 7;
+    /// How dark the window gets behind a dialog.
+    pub const dim = 0.6;
+};
+
 pub const toast = struct {
     pub const seconds = 6.0;
     pub const height = 32;
@@ -335,6 +356,8 @@ pub const toast = struct {
 /// How things respond to the mouse.
 pub const feel = struct {
     pub const double_click_seconds = 0.35;
+    /// Wheel turns closer together than this are one step to undo.
+    pub const wheel_settle_seconds = 0.4;
     pub const drag_threshold = 6;
     /// Knob travel (0 to 1) per pixel dragged and per wheel notch.
     pub const knob_per_pixel = 0.006;

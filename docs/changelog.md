@@ -23,12 +23,19 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - The browser shows the library: the folders listed in `~/.config/toonbank/config.json`
   (`--library` overrides it). It is a fixed panel on the left, open at the start with the channels;
   the other widgets open on top, in the middle of the room beside it, at their default size.
+- Milestone 6, projects and undo: save, save as, open and new, from the menu on the logo or with
+  Ctrl+S, Ctrl+Shift+S, Ctrl+O and Ctrl+N; unsaved changes are asked about, also on closing.
+  Ctrl+Z and Ctrl+Y undo and redo. Which widgets were open is remembered.
 - The window draws at the monitor's refresh rate (V-sync) instead of 60 fps; the meters' tooltip
   shows the frame rate.
 - `CLAUDE.md`, and doka's hooks: `scripts/setup.sh` turns on a pre-commit (format, changelog,
   tests, probe), and Claude Code formats the Zig files it edits.
 
 ### Decided
+
+- Undo keeps copies of the model rather than a list of commands: every edit, present and future,
+  is undoable without code of its own, and a drag or stroke is one step.
+- Saving and undo (milestone 6) came before the mixer and the .flp import.
 
 - A pattern's steps are one bar that repeats over its length; its notes set the length, in whole
   bars. A step plays its whole sample, a drawn note ends where it ends.

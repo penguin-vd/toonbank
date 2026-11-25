@@ -7,17 +7,18 @@ const Source = @import("ui/views/browser.zig").Source;
 const Input = @import("ui/input.zig").Input;
 const Fonts = @import("ui/text.zig").Fonts;
 const theme = @import("ui/theme.zig");
+const text = @import("ui/text.zig");
 
 /// Only matters where the driver ignores V-sync: above any monitor here, so it never fights it.
 const frame_cap = 360;
 
 const usage =
-    \\usage: toonbank [sample.wav ...] [options]
+    \\usage: toonbank [project.toonbank] [sample.wav ...] [options]
     \\
     \\Each sample becomes a channel in the rack. The browser's folders are set in
     \\~/.config/toonbank/config.json.
     \\
-    \\  --bpm <tempo>    tempo, 10 to 522 (default 120)
+    \\  --bpm <tempo>    tempo, 10 to 522 (default 120, or the project's)
     \\  --library <dir>  a folder for the browser, instead of the config file's; repeatable
     \\  --play           start playing right away
     \\  --no-connect     don't connect to the system playback ports
@@ -26,8 +27,9 @@ const usage =
 ;
 
 const Options = struct {
+    project: ?[]const u8 = null,
     samples: std.ArrayList([]const u8) = .empty,
-    bpm: f64 = 120,
+    bpm: ?f64 = null,
     library: std.ArrayList([]const u8) = .empty,
     play: bool = false,
     connect: bool = true,
@@ -48,9 +50,14 @@ const Options = struct {
                 options.help = true;
             } else if (std.mem.startsWith(u8, arg, "--")) {
                 return error.UnknownArgument;
+            } else if (std.mem.endsWith(u8, arg, core.project_file.extension)) {
+                if (options.project != null) return error.MoreThanOneProject;
+                options.project = arg;
             } else try options.samples.append(arena, arg);
         }
-        if (!(options.bpm >= core.project.min_bpm and options.bpm <= core.project.max_bpm)) return error.TempoOutOfRange;
+        if (options.bpm) |bpm| {
+            if (!(bpm >= core.project.min_bpm and bpm <= core.project.max_bpm)) return error.TempoOutOfRange;
+        }
         return options;
     }
 };
@@ -70,13 +77,6 @@ pub fn main(init: std.process.Init) !void {
     // Teardown runs bottom-up: JACK stops first, then the engine's graphs go, then the project.
     var project: core.project.Project = try .init(gpa);
     defer project.deinit();
-    project.bpm = options.bpm;
-    for (options.samples.items) |path| {
-        addChannel(init.io, &project, path) catch |err| {
-            std.debug.print("toonbank: can't load {s}: {s}\n", .{ path, @errorName(err) });
-            std.process.exit(1);
-        };
-    }
 
     const engine = try gpa.create(core.Engine);
     defer gpa.destroy(engine);
@@ -84,15 +84,32 @@ pub fn main(init: std.process.Init) !void {
     defer engine.releaseGraphs(gpa);
 
     const home = init.environ_map.get("HOME") orelse ".";
-    const library: Source = if (options.library.items.len > 0)
-        .{ .folders = options.library.items }
-    else
-        .{ .config = .{
-            .path = try core.config.filePath(arena, init.environ_map.get("XDG_CONFIG_HOME"), home),
-            .home = home,
-        } };
-    var app: App = .init(gpa, init.io, engine, &project, library);
+    const config = try core.config.filePath(arena, init.environ_map.get("XDG_CONFIG_HOME"), home);
+    var app: App = try .init(gpa, init.io, engine, &project, .{
+        .library = if (options.library.items.len > 0)
+            .{ .folders = options.library.items }
+        else
+            .{ .config = .{ .path = config, .home = home } },
+        .projects = .{ .config = config },
+        .state_path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(config) orelse ".", core.state.file_name }),
+        .home = home,
+    });
     defer app.deinit();
+
+    if (options.project) |path| {
+        app.openProject(absolute(init.io, arena, path));
+        // It has said why.
+        if (app.project_path == null) std.process.exit(1);
+    }
+    if (options.bpm) |bpm| project.bpm = bpm;
+    for (options.samples.items) |path| {
+        addChannel(init.io, &project, absolute(init.io, arena, path)) catch |err| {
+            std.debug.print("toonbank: can't load {s}: {s}\n", .{ path, @errorName(err) });
+            std.process.exit(1);
+        };
+    }
+    // Without a project, what the command line set up is where it starts.
+    if (options.project == null) try app.history.reset(&project);
 
     var jack: Jack = undefined;
     jack.open(engine, "toonbank") catch |err| {
@@ -121,7 +138,18 @@ pub fn main(init: std.process.Init) !void {
     app.ui.fonts = &fonts;
     rl.setTargetFPS(frame_cap);
 
-    while (!rl.windowShouldClose()) {
+    var shown: [192]u8 = undefined;
+    var title: [192]u8 = @splat(0);
+    while (!app.quit) {
+        // Asks about unsaved changes before it quits.
+        if (rl.windowShouldClose()) app.request(.quit);
+        const wanted = text.format(&shown, "toonbank \u{2014} {s}{s}", .{
+            app.projectName(), if (app.unsaved()) " \u{2022}" else "",
+        });
+        if (!std.mem.eql(u8, wanted, std.mem.sliceTo(&title, 0))) {
+            @memcpy(title[0 .. wanted.len + 1], wanted[0 .. wanted.len + 1]);
+            rl.setWindowTitle(title[0..wanted.len :0]);
+        }
         app.audio = .{
             .sample_rate = jack.sample_rate.load(.monotonic),
             .buffer_size = jack.buffer_size.load(.monotonic),
@@ -135,8 +163,13 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+/// `path` from the root, as projects keep it; as given if there is nothing there.
+fn absolute(io: std.Io, arena: std.mem.Allocator, path: []const u8) []const u8 {
+    return std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
+}
+
 fn addChannel(io: std.Io, project: *core.project.Project, path: []const u8) !void {
     const sample = try core.sample.Shared.load(project.gpa, io, path);
     defer sample.release(project.gpa);
-    _ = try project.addChannel(std.fs.path.stem(path), sample);
+    _ = try project.addChannel(std.fs.path.stem(path), path, sample);
 }

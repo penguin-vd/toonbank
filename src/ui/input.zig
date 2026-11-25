@@ -2,6 +2,9 @@
 
 const rl = @import("raylib");
 
+/// A shortcut with Ctrl.
+pub const Command = enum { new, open, save, save_as, undo, redo };
+
 pub const Input = struct {
     mouse: rl.Vector2 = .{ .x = -1, .y = -1 },
     left_pressed: bool = false,
@@ -20,6 +23,7 @@ pub const Input = struct {
     backspace: bool = false,
     escape: bool = false,
     enter: bool = false,
+    command: ?Command = null,
     /// Characters typed this frame.
     typed: [16]u21 = undefined,
     typed_len: usize = 0,
@@ -49,6 +53,7 @@ pub const Input = struct {
             .time = rl.getTime(),
             .dt = rl.getFrameTime(),
         };
+        if (self.ctrl) self.command = shortcut(self.shift);
         while (self.typed_len < self.typed.len) {
             const c = rl.getCharPressed();
             if (c <= 0) break;
@@ -56,6 +61,15 @@ pub const Input = struct {
             self.typed_len += 1;
         }
         return self;
+    }
+
+    fn shortcut(shift: bool) ?Command {
+        if (rl.isKeyPressed(.s)) return if (shift) .save_as else .save;
+        if (rl.isKeyPressed(.o)) return .open;
+        if (rl.isKeyPressed(.n)) return .new;
+        if (rl.isKeyPressed(.y) or rl.isKeyPressedRepeat(.y)) return .redo;
+        if (rl.isKeyPressed(.z) or rl.isKeyPressedRepeat(.z)) return if (shift) .redo else .undo;
+        return null;
     }
 
     pub fn characters(self: *const Input) []const u21 {

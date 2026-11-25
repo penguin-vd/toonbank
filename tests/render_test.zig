@@ -44,7 +44,7 @@ const Rig = struct {
     /// A channel playing `sample` (whose reference it takes over) on `steps`.
     fn channel(self: *Rig, sample: *Shared, steps: []const usize) !usize {
         defer sample.release(gpa);
-        const index = try self.project.addChannel("test", sample);
+        const index = try self.project.addChannel("test", "", sample);
         self.project.channels.items[index].params.gain = 1;
         for (steps) |s| _ = self.project.setStep(index, s, true);
         return index;

@@ -6,6 +6,7 @@ const std = @import("std");
 const rl = @import("raylib");
 const core = @import("core");
 const App = @import("ui/app.zig").App;
+const Settings = @import("ui/app.zig").Settings;
 const Input = @import("ui/input.zig").Input;
 const Fonts = @import("ui/text.zig").Fonts;
 const theme = @import("ui/theme.zig");
@@ -17,6 +18,7 @@ const browser = @import("ui/views/browser.zig");
 const channels = @import("ui/views/channels.zig");
 const playlist = @import("ui/views/playlist.zig");
 const piano = @import("ui/views/piano.zig");
+const dialogs = @import("ui/dialogs.zig");
 
 const Rect = rl.Rectangle;
 const WindowId = desktop.WindowId;
@@ -25,6 +27,14 @@ const bar_ticks = core.time.bar_ticks;
 const sample_rate = 48000;
 const block = sample_rate / 60;
 const folder = ".zig-cache/probe";
+const projects_folder = ".zig-cache/probe-projects";
+const state_path = projects_folder ++ "/state.json";
+const settings: Settings = .{
+    .library = .{ .folders = &.{folder} },
+    .projects = .{ .folder = projects_folder },
+    .state_path = state_path,
+    .home = "/nonexistent",
+};
 var width: f32 = theme.window.width;
 var height: f32 = theme.window.height;
 
@@ -43,6 +53,8 @@ pub fn main(init: std.process.Init) !void {
         } else return error.UnknownArgument;
     }
 
+    // Nothing from an earlier run: no saved projects, no remembered widgets.
+    try std.Io.Dir.cwd().deleteTree(init.io, projects_folder);
     try makeSamples(init.io);
 
     rl.setTraceLogLevel(.warning);
@@ -241,7 +253,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     engine.* = .init(sample_rate);
     defer engine.releaseGraphs(gpa);
 
-    var probe: Probe = .{ .io = io, .app = .init(gpa, io, engine, &project, .{ .folders = &.{folder} }) };
+    var probe: Probe = .{ .io = io, .app = try .init(gpa, io, engine, &project, settings) };
     defer probe.app.deinit();
     probe.app.ui.fonts = fonts;
     probe.app.audio = .{ .sample_rate = sample_rate, .buffer_size = 256, .xruns = 0, .dsp_load = 4, .gone = false };
@@ -409,7 +421,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try expect(p.peak == 0, "stopped is silent");
 
     // More channels than fit scroll.
-    for (0..20) |_| _ = try project.addChannel("filler", list.items[0].sample);
+    for (0..20) |_| _ = try project.addChannel("filler", list.items[0].path, list.items[0].sample);
     p.app.dirty = true;
     p.mouse = paint.middleOf(channels.list(p.content(.channels)));
     p.frame(.{ .wheel = -100 });
@@ -418,6 +430,192 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try expect(last.y + last.height <= p.rect(.channels).y + p.rect(.channels).height, "to the last row");
 
     try expect(p.app.message_len == 0, "nothing was reported as failing");
+
+    try undoing(p, &project);
+    try saving(p, &project, bar, shot);
+    try remembering(gpa, p);
+}
+
+/// One gesture, one step to undo.
+fn undoing(p: *Probe, project: *core.project.Project) !void {
+    // A fresh start for the history: a small project without the filler.
+    while (project.channels.items.len > 2) project.removeChannel(2);
+    p.app.dirty = true;
+    p.layOut();
+    p.pause();
+    p.app.channels.scroll = 0;
+    p.frames(2);
+
+    const lit = project.step(0, 1);
+    p.click(p.step(0, 1));
+    p.frames(1);
+    p.frame(.{ .command = .undo });
+    try expect(project.step(0, 1) == lit, "Ctrl+Z takes back a click");
+    p.frame(.{ .command = .redo });
+    try expect(project.step(0, 1) != lit, "and Ctrl+Y brings it again");
+
+    var before: usize = 0;
+    for (0..16) |s| before += @intFromBool(project.step(1, s));
+    p.drag(paint.middleOf(p.step(1, 0)), paint.middleOf(p.step(1, 15)), .left);
+    p.frames(1);
+    p.frame(.{ .command = .undo });
+    var after: usize = 0;
+    for (0..16) |s| after += @intFromBool(project.step(1, s));
+    try expect(after == before, "a whole stroke is one step");
+
+    const gain = project.channels.items[0].params.gain;
+    const slider = paint.middleOf(p.row(0).volume);
+    p.pause();
+    p.drag(slider, .{ .x = slider.x + 300, .y = slider.y }, .left);
+    p.frames(1);
+    p.frame(.{ .command = .undo });
+    p.frames(2);
+    try expect(project.channels.items[0].params.gain == gain, "so is a drag");
+    try expect(p.app.engine.sampler.params[project.channels.items[0].slot].gain == gain, "and the engine hears the undo");
+
+    p.pause();
+    p.click(p.row(0).name);
+    p.frame(.{ .delete = true });
+    p.frames(2);
+    try expect(project.channels.items.len == 1, "a channel goes");
+    p.frame(.{ .command = .undo });
+    p.frames(2);
+    try expect(project.channels.items.len == 2 and project.channels.items[0].sample != null, "and comes back with its sample");
+}
+
+/// Saving, opening, and not losing changes by accident.
+fn saving(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:0]const u8) !void {
+    const menu = dialogs.menu(bar.area);
+    const channels_count = project.channels.items.len;
+
+    try expect(p.app.unsaved(), "edits count as unsaved");
+    p.frame(.{ .command = .save });
+    try expect(p.app.dialog == .save_as, "saving a new project asks for a name");
+    p.frames(1);
+    p.typeText("demo");
+    const playing = p.app.playing;
+    p.frame(.{ .space = true });
+    p.frames(2);
+    try expect(p.app.playing == playing, "a dialog takes the keys");
+    try picture(p, shot, "save");
+    p.frame(.{ .enter = true });
+    try expect(p.app.dialog == .none and !p.app.unsaved(), "enter saves");
+    try expect(std.mem.eql(u8, p.app.projectName(), "demo"), "under that name");
+    _ = try std.Io.Dir.cwd().statFile(p.io, projects_folder ++ "/demo.toonbank", .{});
+
+    p.wheel(bar.tempo, 2);
+    p.frames(2);
+    try expect(p.app.unsaved(), "a change shows");
+    p.frame(.{ .command = .undo });
+    p.pause();
+    try expect(!p.app.unsaved(), "undoing back to the saved state clears it");
+    p.frame(.{ .command = .redo });
+    p.frame(.{ .command = .save });
+    try expect(p.app.dialog == .none and !p.app.unsaved(), "saving again asks nothing");
+    const tempo = project.bpm;
+
+    p.frame(.{ .command = .save_as });
+    p.frames(1);
+    p.frame(.{ .enter = true });
+    try expect(p.app.dialog == .save_as and p.app.dialog.save_as.replacing, "a taken name asks before replacing");
+    p.frame(.{ .escape = true });
+    try expect(p.app.dialog == .none, "escape cancels");
+
+    // The menu, from the logo.
+    p.click(bar.project());
+    try expect(p.app.dialog == .menu, "the logo opens the menu");
+    try picture(p, shot, "menu");
+    p.clickAt(.{ .x = menu.x + menu.width + 40, .y = menu.y + 20 });
+    try expect(p.app.dialog == .none, "a click elsewhere closes it");
+
+    p.wheel(bar.tempo, 1);
+    p.pause();
+    p.click(bar.project());
+    p.click(dialogs.menuItem(menu, .new));
+    try expect(p.app.dialog == .unsaved, "a new project asks about unsaved changes");
+    const card = dialogs.card(.unsaved, width, height);
+    try picture(p, shot, "unsaved");
+    p.click(dialogs.choice(card, 2));
+    try expect(p.app.dialog == .none and project.channels.items.len == channels_count, "cancel keeps everything");
+    p.frame(.{ .command = .new });
+    p.frames(1);
+    p.click(dialogs.choice(card, 1));
+    p.frames(2);
+    try expect(project.channels.items.len == 0 and project.clips.items.len == 0, "don't save starts over");
+    try expect(!p.app.unsaved() and std.mem.eql(u8, p.app.projectName(), "Untitled"), "untitled");
+    p.frame(.{ .command = .undo });
+    try expect(project.channels.items.len == 0, "and there is no undo into the old project");
+
+    p.app.message_len = 0;
+    p.frame(.{ .command = .open });
+    try expect(p.app.dialog == .open, "Ctrl+O lists the projects");
+    p.frames(1);
+    try picture(p, shot, "open");
+    const list = dialogs.card(.open, width, height);
+    p.click(dialogs.row(list, 0, 0));
+    try p.load();
+    try expect(p.app.dialog == .none and std.mem.eql(u8, p.app.projectName(), "demo"), "a click opens one");
+    try expect(project.channels.items.len == channels_count and project.bpm == tempo, "as it was saved");
+    for (project.channels.items) |channel| try expect(channel.sample != null, "with its samples");
+    try expect(!p.app.unsaved() and p.app.message_len == 0, "and nothing unsaved or failing");
+
+    // A sample that has gone leaves its channel, silent, in the project.
+    const cwd = std.Io.Dir.cwd();
+    const gone = projects_folder ++ "/gone.wav";
+    try cwd.copyFile(folder ++ "/kick.wav", cwd, gone, p.io, .{});
+    const absolute = try cwd.realPathFileAlloc(p.io, gone, project.gpa);
+    defer project.gpa.free(absolute);
+    _ = try project.addChannel("gone", absolute, null);
+    p.app.dirty = true;
+    p.pause();
+    try expect(p.app.saveProject(projects_folder ++ "/demo.toonbank"), "saves with a missing sample");
+    try cwd.deleteFile(p.io, gone);
+    p.app.openProject(projects_folder ++ "/demo.toonbank");
+    try p.load();
+    const last = project.channels.items[project.channels.items.len - 1];
+    try expect(last.sample == null and std.mem.eql(u8, last.path, absolute), "the channel stays and keeps its path");
+    try expect(p.app.message_is_error and p.app.message_len > 0, "and it is reported");
+    p.app.message_len = 0;
+
+    // Quitting.
+    p.app.request(.quit);
+    try expect(p.app.quit, "nothing to save: quit at once");
+    p.app.quit = false;
+    p.wheel(bar.tempo, 1);
+    p.pause();
+    p.app.request(.quit);
+    p.frames(1);
+    try expect(!p.app.quit and p.app.dialog == .unsaved, "unsaved changes hold the window open");
+    p.click(dialogs.choice(card, 0));
+    try expect(p.app.quit and !p.app.unsaved(), "save, then quit");
+    p.app.quit = false;
+}
+
+/// Which widgets were open comes back next time; where they were doesn't.
+fn remembering(gpa: std.mem.Allocator, p: *Probe) !void {
+    p.app.desktop = .{};
+    p.pause();
+    p.app.toggleWidget(.playlist);
+    p.app.toggleWidget(.channels);
+    p.app.toggleWidget(.browser);
+    p.frames(1);
+
+    var project: core.project.Project = try .init(gpa);
+    defer project.deinit();
+    var next: App = try .init(gpa, p.io, p.app.engine, &project, settings);
+    defer next.deinit();
+    try expect(next.desktop.isOpen(.playlist) and !next.desktop.isOpen(.channels), "the open widgets come back");
+    try expect(next.desktop.isOpen(.browser), "and the browser always opens");
+    try expect(next.desktop.windows.get(.playlist).placed == null, "where they open is as always");
+}
+
+/// With `--shot x.png`, keeps x-`name`.png.
+fn picture(p: *Probe, shot: ?[:0]const u8, name: []const u8) !void {
+    const path = shot orelse return;
+    var buffer: [512]u8 = undefined;
+    const stem = path[0 .. path.len - std.fs.path.extension(path).len];
+    p.picture = try std.fmt.bufPrintSentinel(&buffer, "{s}-{s}.png", .{ stem, name }, 0);
+    p.frame(.{});
 }
 
 /// Widgets at the start, and opening them.

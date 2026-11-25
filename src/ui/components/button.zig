@@ -31,6 +31,13 @@ pub fn frame(ui: *Ui, area: rl.Rectangle, kind: Kind) bool {
     return ui.pressed(area);
 }
 
+/// With text in the middle.
+pub fn labelled(ui: *Ui, area: rl.Rectangle, kind: Kind, label: []const u8) bool {
+    const clicked = frame(ui, area, kind);
+    ui.fonts.drawIn(.strong, label, area, kind.foreground(), .centre);
+    return clicked;
+}
+
 /// With an icon of `size` in the middle.
 pub fn icon(ui: *Ui, area: rl.Rectangle, kind: Kind, symbol: icons.Icon, size: f32) bool {
     const clicked = frame(ui, area, kind);

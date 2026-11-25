@@ -14,6 +14,8 @@ pub const Layer = union(enum) {
     none,
     dock,
     window: WindowId,
+    /// A menu or dialog over everything.
+    overlay,
 
     pub fn eql(a: Layer, b: Layer) bool {
         return std.meta.eql(a, b);
@@ -22,7 +24,7 @@ pub const Layer = union(enum) {
 
 /// Names a widget across frames.
 pub const Id = struct {
-    kind: enum { none, tempo, pan, volume, pitch, paint_on, paint_off, file, search, note, erase, velocity, keys, clip, ruler, track },
+    kind: enum { none, tempo, pan, volume, pitch, paint_on, paint_off, file, search, note, erase, velocity, keys, clip, ruler, track, name },
     index: u32 = 0,
 
     pub const none: Id = .{ .kind = .none };
