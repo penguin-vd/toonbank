@@ -14,6 +14,8 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   patterns, and a tempo you can drag. A file browser auditions samples; double-click one or drag it
   into the rack (onto a channel to replace its sample). Samples decode on a worker thread.
   `zig build probe` drives the window's interactions without showing it.
+- `CLAUDE.md`, and doka's hooks: `scripts/setup.sh` turns on a pre-commit (format, changelog,
+  tests, probe), and Claude Code formats the Zig files it edits.
 
 ### Decided
 
