@@ -34,6 +34,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   also from an Edit menu. Snap and channel are dropdowns (the playlist's snap too), a ruler moves
   the playhead, the velocity lane folds away, and the keyboard looks like one, with taller rows.
   The piano roll's snap goes from a bar to 1/64, with dotted and triplet values.
+- Piano roll, round 2: the lane sets velocity, pan or fine pitch, picked on its bar, and a right
+  drag puts them back; the other channels' notes show faintly behind the channel's own; Ctrl and
+  the wheel over the keys zoom their height.
 - The browser is always open: no close button and no switch in the dock. The project last open
   opens again at the start, unless the command line names a project or samples.
 - A step in the channel rack is a note on C5 in the piano roll, editable like any other. Projects
@@ -55,6 +58,8 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - No scale highlighting or chord stamps in the piano roll: the owner doesn't use them.
 - A widget opens at its default size each time, rather than as it was last resized: simpler, and
   the owner didn't need it.
+- The piano roll's lane has no Release yet, though the design shows one: the sampler has no
+  release per note to set.
 - Widgets are refined one at a time, when they start to matter; the playlist's tools and colours
   wait for their own round.
 - Keys are named as in FL Studio: 60, where a sample plays at its own pitch, is C5.

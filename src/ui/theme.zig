@@ -98,6 +98,8 @@ pub const opacity = struct {
     pub const beyond = 0.4;
     /// A muted track's clips.
     pub const muted = 0.35;
+    /// The other channels' notes behind the piano roll's own.
+    pub const ghost = 0.22;
 };
 
 pub const radius = struct {
@@ -296,7 +298,12 @@ pub const piano = struct {
     /// The keyboard, and the gap between it and the grid.
     pub const keys_width = 56;
     pub const keys_gap = space.s;
+    /// A key's row, and how far it zooms.
     pub const key_height = 22;
+    pub const key_min = 10;
+    pub const key_max = 40;
+    /// Lower rows leave the names off notes and keys.
+    pub const named_height = 15;
     /// A black key's length, as a part of a white one's.
     pub const black_share = 0.6;
     /// Between a note and its row's edges.
@@ -309,7 +316,6 @@ pub const piano = struct {
     /// The bar that names the lane and folds it.
     pub const lane_bar = 30;
     pub const lane_toggle = 24;
-    pub const lane_toggle_width = 96;
     pub const lane_chevron = 10;
     pub const channel_width = 140;
     pub const tool = 28;
@@ -324,11 +330,13 @@ pub const piano = struct {
     pub const muted_line = 1.5;
     /// The slice tool's line.
     pub const slice_line = 2;
-    pub const velocity_height = 72;
-    pub const velocity_stem = 2;
-    pub const velocity_dot = 4;
+    pub const lane_height = 72;
+    pub const lane_stem = 2;
+    pub const lane_dot = 4;
     /// How near a stem the mouse must pass to set it.
-    pub const velocity_reach = 5;
+    pub const lane_reach = 5;
+    /// Near the middle of a two-sided lane, a value snaps to it.
+    pub const lane_centre = 0.05;
     /// Zoom, in pixels per beat.
     pub const beat_width = 64;
     pub const beat_min = 16;

@@ -235,7 +235,7 @@ const Probe = struct {
         const grid = self.roll().grid;
         return .{
             .x = self.app.piano.xOf(grid, tick) + 2,
-            .y = self.app.piano.yOf(grid, key) + theme.piano.key_height / 2,
+            .y = self.app.piano.yOf(grid, key) + self.app.piano.key_height / 2,
         };
     }
 };
@@ -743,10 +743,48 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     const note_end = p.onKey(3 * ppq + ppq / 4, 64);
     p.drag(.{ .x = note_end.x - 5, .y = note_end.y }, .{ .x = p.onKey(4 * ppq, 64).x - 2, .y = note_end.y }, .left);
     try expect(project.notes(0)[0].length == ppq, "a note stretches by its right end");
-    const lane = p.roll().velocity;
+    const lane = p.roll().lane;
     p.pause();
     p.clickAt(.{ .x = p.onKey(3 * ppq, 64).x + 2, .y = lane.y + lane.height * 0.75 });
     try expect(@abs(project.notes(0)[0].velocity - 0.25) < 0.02, "the lane below sets velocity");
+    // The lane's other parameters, and a right click putting one back.
+    const stem_x = p.onKey(3 * ppq, 64).x + 2;
+    p.click(p.roll().laneParam(&p.app.ui, p.app.piano.lane_param));
+    try expect(p.app.dropdownOpen(.piano_lane), "the lane's button opens its list");
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), @backingInt(piano.LaneParam.pan)));
+    p.frames(1);
+    try expect(p.app.piano.lane_param == .pan, "a pick changes what the lane sets");
+    p.clickAt(.{ .x = stem_x, .y = lane.y + lane.height * 0.2 });
+    try expect(project.notes(0)[0].pan > 0.5, "up in the pan lane is right");
+    p.pause();
+    p.drag(.{ .x = stem_x, .y = lane.y + 4 }, .{ .x = stem_x, .y = lane.y + 4 }, .right);
+    try expect(project.notes(0)[0].pan == 0, "a right click centres it again");
+    p.pause();
+    p.clickAt(.{ .x = stem_x, .y = lane.y + lane.height / 2 + 1 });
+    try expect(project.notes(0)[0].pan == 0, "near the middle is the middle");
+    p.click(p.roll().laneParam(&p.app.ui, p.app.piano.lane_param));
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), @backingInt(piano.LaneParam.fine_pitch)));
+    p.frames(1);
+    p.clickAt(.{ .x = stem_x, .y = lane.y + 1 });
+    try expect(project.notes(0)[0].fine_pitch == 100 and project.notes(0)[0].velocity < 0.3, "the fine pitch lane goes to +100 cents, and leaves velocity be");
+    p.pause();
+    p.drag(.{ .x = stem_x, .y = lane.y + 4 }, .{ .x = stem_x, .y = lane.y + 4 }, .right);
+    p.app.piano.lane_param = .velocity;
+
+    // Ctrl and the wheel over the keys zoom them, keeping the key under the mouse.
+    p.pause();
+    const keys = p.roll().keys;
+    const point: rl.Vector2 = .{ .x = keys.x + 10, .y = keys.y + keys.height / 2 };
+    const key_before = p.app.piano.keyAt(p.roll().grid, point.y);
+    const row_before = p.app.piano.key_height;
+    const scroll_before = p.app.piano.scroll_y;
+    p.mouse = point;
+    p.frame(.{ .wheel = 2, .ctrl = true });
+    try expect(p.app.piano.key_height > row_before and p.app.piano.keyAt(p.roll().grid, point.y) == key_before, "the keys zoom around the mouse");
+    p.frame(.{ .wheel = -30, .ctrl = true });
+    try expect(p.app.piano.key_height == theme.piano.key_min, "down to the smallest rows");
+    p.app.piano.key_height = row_before;
+    p.app.piano.scroll_y = scroll_before;
     p.clickAt(p.onKey(bar_ticks, 60));
     try expect(project.currentPattern().length() == 2 * bar_ticks, "a note past the bar lengthens the pattern");
     p.pause();
@@ -928,6 +966,8 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     project.clips.clearRetainingCapacity();
     project.current = 1;
     for (project.channels.items, 0..) |_, i| _ = project.setStep(i, i * 2, true);
+    // A bass line on the second channel, under the melody as ghosts.
+    for ([_]u8{ 57, 57, 62, 55 }, 0..) |key, i| _ = try project.addNote(1, .{ .tick = @as(u32, @intCast(i)) * bar_ticks / 2, .length = ppq, .key = key });
     const melody = [_][3]u32{ .{ 0, 3, 53 }, .{ 3, 3, 53 }, .{ 6, 4, 56 }, .{ 10, 2, 58 }, .{ 12, 4, 53 }, .{ 16, 3, 51 }, .{ 19, 3, 51 }, .{ 22, 6, 54 }, .{ 28, 4, 56 } };
     for (melody, 0..) |note, i| {
         _ = try project.addNote(0, .{
@@ -988,6 +1028,12 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     const stem = path[0 .. path.len - std.fs.path.extension(path).len];
     p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-piano.png", .{stem}, 0);
     p.frame(.{});
+    // The pan lane.
+    for (project.notes(0), 0..) |*note, i| note.pan = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.3;
+    p.app.piano.lane_param = .pan;
+    p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-pan.png", .{stem}, 0);
+    p.frame(.{});
+    p.app.piano.lane_param = .velocity;
     p.click(bar.stop);
     // With the channel list open.
     p.click(piano.Bar.init(p.rect(.piano)).channel);
