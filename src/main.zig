@@ -158,6 +158,9 @@ pub fn main(init: std.process.Init) !void {
     defer rl.closeWindow();
     rl.setWindowMinSize(theme.window.min_width, theme.window.min_height);
     rl.setExitKey(.null); // Escape mustn't throw away the project
+    // Plugins' editors embed in this window: on X11, raylib's handle points at its id.
+    const handle: *const c_ulong = @ptrCast(@alignCast(rl.getWindowHandle()));
+    app.plugin_windows.host = handle.*;
     var fonts: Fonts = try .load();
     defer fonts.unload();
     app.ui.fonts = &fonts;

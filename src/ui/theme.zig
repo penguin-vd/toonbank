@@ -313,15 +313,20 @@ pub const effect = struct {
     pub const min_width = 260;
     pub const min_height = 170;
     pub const pad = space.m;
-    pub const power_width = 120;
-    pub const power_height = 24;
     pub const gap = space.s;
     pub const knob = 36;
     pub const cell_width = 72;
     pub const cell_height = 84;
     pub const caption = 15;
-    /// The button that opens a plugin's own window.
-    pub const window_button = 84;
+    /// The on light left of the name in the title bar, and the room it is clicked in.
+    pub const power = 22;
+    /// The title bar's Plugin and Parameters, the plugin's editor or its parameters.
+    pub const tab_height = 26;
+    pub const tab_plugin = 64;
+    pub const tab_parameters = 92;
+    pub const tab_gap = 2;
+    /// The search above a plugin's parameters.
+    pub const search_height = 28;
     /// A plugin's parameters, one row each: name, slider, value.
     pub const param_height = 28;
     pub const param_name_share = 0.4;

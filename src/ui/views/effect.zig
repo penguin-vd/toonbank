@@ -1,6 +1,8 @@
-//! The effect widget: one mixer effect's parameters and its switch, opened from the mixer's panel,
-//! or a plugin instrument's parameters, opened from its channel. It names what it shows in its
-//! title.
+//! The effect widget: one plugin, a mixer effect opened from the mixer's panel or a channel's
+//! instrument opened from its channel. A plugin with an editor of its own shows it, embedded,
+//! the widget sized to it (`ui/plugin_window.zig`); the title bar switches between it and the
+//! plugin's parameters, which are all there is of one without. The title bar also names the
+//! plugin and where it plays, and holds an effect's on light.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -10,17 +12,45 @@ const paint = @import("../paint.zig");
 const text = @import("../text.zig");
 const slider = @import("../components/slider.zig").slider;
 const button = @import("../components/button.zig");
-const icons = @import("../icons.zig");
+const window = @import("../components/window.zig");
 const TextField = @import("../components/text_field.zig").TextField;
 const mixer = @import("mixer.zig");
 const ui_zig = @import("../ui.zig");
 const App = @import("../app.zig").App;
+const plugin_window = @import("../plugin_window.zig");
 
 const Rect = rl.Rectangle;
 const effect = core.effect;
 const metrics = theme.effect;
+const Size = core.editor.Size;
 
-/// Where the widget's parts are; pure, so the probe can click them.
+/// The title bar's own controls; pure, so the probe can click them.
+pub const Bar = struct {
+    /// An effect's on light: on or bypassed.
+    power: Rect,
+    /// The plugin's editor, or its parameters: shown only for a plugin with an editor.
+    plugin: Rect,
+    parameters: Rect,
+
+    pub fn init(rect: Rect) Bar {
+        const y = rect.y + (theme.widget.title_height - metrics.tab_height) / 2;
+        const close = window.closeButton(rect);
+        const parameters_x = close.x - theme.space.xs - metrics.tab_parameters;
+        return .{
+            .power = .{ .x = rect.x + theme.space.m, .y = rect.y + (theme.widget.title_height - metrics.power) / 2, .width = metrics.power, .height = metrics.power },
+            .plugin = .{ .x = parameters_x - metrics.tab_gap - metrics.tab_plugin, .y = y, .width = metrics.tab_plugin, .height = metrics.tab_height },
+            .parameters = .{ .x = parameters_x, .y = y, .width = metrics.tab_parameters, .height = metrics.tab_height },
+        };
+    }
+
+    /// Whether `point` is on one of them, where a press doesn't move the widget.
+    pub fn holds(self: Bar, point: rl.Vector2) bool {
+        return rl.checkCollisionPointRec(point, self.power) or rl.checkCollisionPointRec(point, self.plugin) or
+            rl.checkCollisionPointRec(point, self.parameters);
+    }
+};
+
+/// Where the parameters' parts are; pure, so the probe can click them.
 pub const Layout = struct {
     content: Rect,
 
@@ -28,28 +58,14 @@ pub const Layout = struct {
         return .{ .content = paint.inset(content, metrics.pad) };
     }
 
-    /// The switch: a light and On or Bypassed.
-    pub fn power(self: Layout) Rect {
-        return .{ .x = self.content.x, .y = self.content.y, .width = metrics.power_width, .height = metrics.power_height };
-    }
-
-    /// Opens the plugin's own window: at the right, beside the switch.
-    pub fn window(self: Layout) Rect {
-        const beside = self.power();
-        return .{ .x = self.content.x + self.content.width - metrics.window_button, .y = beside.y, .width = metrics.window_button, .height = beside.height };
-    }
-
-    /// Filters a plugin's parameters by name: between the switch and the window button.
+    /// Filters a plugin's parameters by name: above them.
     pub fn search(self: Layout) Rect {
-        const beside = self.power();
-        const x = beside.x + beside.width + metrics.gap;
-        const end = self.window().x - metrics.gap;
-        return .{ .x = x, .y = beside.y, .width = @max(0, end - x), .height = beside.height };
+        return .{ .x = self.content.x, .y = self.content.y, .width = self.content.width, .height = metrics.search_height };
     }
 
-    /// Where a plugin's parameters are listed: below the switch.
+    /// Where a plugin's parameters are listed: below the search.
     pub fn params(self: Layout) Rect {
-        const top = self.power().y + metrics.power_height + metrics.gap;
+        const top = self.content.y + metrics.search_height + metrics.gap;
         return .{ .x = self.content.x, .y = top, .width = self.content.width, .height = self.content.y + self.content.height - top };
     }
 
@@ -67,16 +83,34 @@ pub const Layout = struct {
     }
 };
 
+/// Where the plugin's editor goes in the widget's content: its corner, as large as it is.
+pub fn editorRect(content: Rect, size: Size) Rect {
+    return .{
+        .x = content.x,
+        .y = content.y,
+        .width = @min(content.width, @as(f32, @floatFromInt(size.width))),
+        .height = @min(content.height, @as(f32, @floatFromInt(size.height))),
+    };
+}
+
 pub const Target = struct { insert: usize, slot: usize };
 
 /// Where a plugin's parameter changes go.
 const Where = union(enum) { effect: Target, channel: u8 };
+
+pub const View = enum { plugin, parameters };
 
 pub const Effect = struct {
     /// The effect shown.
     target: ?Target = null,
     /// Or the channel, by slot, whose plugin instrument is shown.
     instrument: ?u8 = null,
+    /// The plugin's editor or its parameters.
+    view: View = .plugin,
+    /// The size of the editor shown, while it is open.
+    editor: ?Size = null,
+    /// A plugin whose editor wouldn't open: not tried again while it is shown.
+    failed: ?*const effect.Plugin = null,
     /// How far a plugin's parameters are scrolled.
     scroll: f32 = 0,
     /// Shows only the plugin parameters whose name holds it.
@@ -98,51 +132,117 @@ pub const Effect = struct {
         return null;
     }
 
-    /// "kick · Equalizer", or the instrument's channel.
-    pub fn title(self: Effect, app: *const App, buffer: []u8) []const u8 {
-        if (self.channel(app)) |item| return text.format(buffer, "{s}", .{item.name});
-        const at = self.valid(app) orelse return "Effect";
-        var name: [24]u8 = undefined;
-        return text.format(buffer, "{s} \u{b7} {s}", .{ mixer.insertName(app, at.insert, &name), app.project.effects[at.insert][at.slot].label() });
+    /// The plugin shown, and where its changes go.
+    fn showing(self: Effect, app: *const App) ?struct { plugin: *effect.Plugin, where: Where } {
+        if (self.channel(app)) |item| return .{ .plugin = item.plugin.?, .where = .{ .channel = item.slot } };
+        const at = self.valid(app) orelse return null;
+        const plugin = app.project.effects[at.insert][at.slot].plugin orelse return null;
+        return .{ .plugin = plugin, .where = .{ .effect = at } };
     }
 
-    pub fn frame(self: *Effect, app: *App, content: Rect) void {
+    /// Before the widgets are laid out: opens the editor of the plugin shown, off the screen,
+    /// and gives the widget its size, or lets it be sized freely for one without an editor.
+    pub fn fit(self: *Effect, app: *App) void {
+        self.editor = null;
+        if (!app.desktop.isOpen(.effect)) return app.desktop.fit(.effect, null);
+        const what = self.showing(app) orelse return app.desktop.fit(.effect, null);
+        const instance = what.plugin.instance orelse return app.desktop.fit(.effect, null);
+        if (!instance.hasEditor() or self.failed == what.plugin) return app.desktop.fit(.effect, null);
+        const size = app.plugin_windows.ensure(what.plugin) catch |err| {
+            self.failed = what.plugin;
+            app.fail("Can't open {s}'s editor: {s}", .{ what.plugin.name, @errorName(err) });
+            return app.desktop.fit(.effect, null);
+        };
+        self.editor = size;
+        app.desktop.fit(.effect, .{
+            .x = @floatFromInt(size.width),
+            .y = @as(f32, @floatFromInt(size.height)) + theme.widget.title_height,
+        });
+    }
+
+    /// The plugin's name and where it plays: "Toony Comp", "snare"; or a channel's instrument
+    /// and the channel.
+    pub fn title(self: Effect, app: *const App, buffer: []u8) struct { name: []const u8, place: []const u8 } {
+        if (self.channel(app)) |item| return .{ .name = item.plugin.?.name, .place = item.name };
+        const at = self.valid(app) orelse return .{ .name = "Effect", .place = "" };
+        return .{ .name = app.project.effects[at.insert][at.slot].label(), .place = mixer.insertName(app, at.insert, buffer) };
+    }
+
+    /// The whole widget but its frame: the title bar's parts, then the editor or the parameters.
+    pub fn frame(self: *Effect, app: *App, rect: Rect) void {
         const ui = &app.ui;
-        if (self.channel(app)) |item| {
-            const layout: Layout = .init(content);
-            windowButton(app, layout, item.plugin.?);
-            return self.pluginParams(app, layout, layout.params(), .{ .channel = item.slot }, item.plugin.?);
-        }
-        const at = self.valid(app) orelse {
+        const content = window.content(rect);
+        const what = self.showing(app) orelse {
             ui.fonts.drawIn(.body, "Open an effect from the mixer.", content, theme.color.soft, .centre);
             return;
         };
-        const layout: Layout = .init(content);
-        var settings = app.project.effects[at.insert][at.slot];
+        self.bar(app, rect, what.where);
+        const view: View = if (self.editor != null) self.view else .parameters;
+        ui.pushClip(content);
+        defer ui.popClip();
+        if (self.editor) |size| {
+            const at = editorRect(content, size);
+            const show: plugin_window.Show = if (view == .parameters)
+                .hidden
+            else if (app.covers(.effect, at))
+                .frozen
+            else
+                .live;
+            const picture = app.plugin_windows.place(what.plugin, at, show);
+            if (show == .frozen) {
+                if (picture) |texture| paint.picture(texture, at) else ui.fonts.drawIn(.body, what.plugin.name, at, theme.color.soft, .centre);
+            }
+        }
+        if (view == .parameters) self.pluginParams(app, .init(content), what.where, what.plugin);
+    }
 
-        const power = layout.power();
-        if (ui.pressed(power)) settings.enabled = !settings.enabled;
-        const middle = power.y + power.height / 2;
-        paint.circle(power.x + theme.mixer.light / 2.0, middle, theme.mixer.light / 2.0, if (settings.enabled) theme.color.meter else theme.color.hover);
-        ui.fonts.drawIn(.body, if (settings.enabled) "On" else "Bypassed", .{
-            .x = power.x + theme.mixer.light + theme.space.s,
-            .y = power.y,
-            .width = power.width,
-            .height = power.height,
-        }, if (settings.enabled) theme.color.text else theme.color.soft, .left);
-        if (ui.over(power)) ui.tooltip("{s}", .{if (settings.enabled) "Click to bypass" else "Click to turn on"});
+    /// The on light, the name and where it plays, and Plugin and Parameters.
+    fn bar(self: *Effect, app: *App, rect: Rect, where: Where) void {
+        const ui = &app.ui;
+        const parts: Bar = .init(rect);
+        var x = rect.x + theme.widget.title_pad;
+        switch (where) {
+            .effect => |at| {
+                var settings = app.project.effects[at.insert][at.slot];
+                if (ui.pressed(parts.power)) {
+                    settings.enabled = !settings.enabled;
+                    app.setEffect(at.insert, at.slot, settings);
+                }
+                const middle = paint.middleOf(parts.power);
+                paint.circle(middle.x, middle.y, theme.mixer.light / 2.0, if (settings.enabled) theme.color.meter else theme.color.hover);
+                if (ui.over(parts.power)) ui.tooltip("{s}", .{if (settings.enabled) "Click to bypass" else "Click to turn on"});
+                x = parts.power.x + parts.power.width + theme.space.xs;
+            },
+            .channel => {},
+        }
+        var buffer: [64]u8 = undefined;
+        const heading = self.title(app, &buffer);
+        const on = switch (where) {
+            .effect => |at| app.project.effects[at.insert][at.slot].enabled,
+            .channel => true,
+        };
+        const end = if (self.editor != null) parts.plugin.x - theme.space.s else window.closeButton(rect).x - theme.space.s;
+        var name: [128]u8 = undefined;
+        const name_z = text.format(&name, "{s}", .{heading.name});
+        const name_width = @min(ui.fonts.width(.title, name_z), @max(0, end - x));
+        const line: Rect = .{ .x = x, .y = rect.y, .width = name_width, .height = theme.widget.title_height };
+        ui.fonts.drawIn(.title, heading.name, line, if (on) theme.color.text else theme.color.soft, .left);
+        const place_x = x + name_width + theme.space.s;
+        ui.fonts.drawIn(.body, heading.place, .{ .x = place_x, .y = rect.y, .width = @max(0, end - place_x), .height = theme.widget.title_height }, theme.color.soft, .left);
 
-        if (!settings.eql(app.project.effects[at.insert][at.slot])) app.setEffect(at.insert, at.slot, settings);
-        const plugin = settings.plugin orelse return;
-        windowButton(app, layout, plugin);
-        return self.pluginParams(app, layout, layout.params(), .{ .effect = at }, plugin);
+        if (self.editor == null) return;
+        for ([_]View{ .plugin, .parameters }, [_]Rect{ parts.plugin, parts.parameters }, [_][]const u8{ "Plugin", "Parameters" }) |view, area, label| {
+            const active = self.view == view;
+            if (button.frame(ui, area, if (active) .raised else .ghost)) self.view = view;
+            ui.fonts.drawIn(.strong, label, area, if (active) theme.color.text else theme.color.soft, .centre);
+        }
     }
 
     /// A plugin's parameters as rows: name, a slider of its value from 0 to 1, and the value as
     /// the plugin writes it. The wheel scrolls them, except over a slider.
-    fn pluginParams(self: *Effect, app: *App, layout: Layout, list: Rect, where: Where, plugin: *effect.Plugin) void {
+    fn pluginParams(self: *Effect, app: *App, layout: Layout, where: Where, plugin: *effect.Plugin) void {
         const ui = &app.ui;
-        const shift = list.y - layout.params().y;
+        const list = layout.params();
         const instance = plugin.instance orelse {
             var buffer: [256]u8 = undefined;
             ui.fonts.drawIn(.body, text.format(&buffer, "Not loaded: {s}", .{plugin.bundle}), list, theme.color.alert, .left);
@@ -157,7 +257,7 @@ pub const Effect = struct {
         for (instance.params()) |param| {
             if (!visible(param, wanted)) continue;
             defer n += 1;
-            over_slider = over_slider or ui.over(Layout.paramSlider(paramAt(layout, n, self.scroll, shift)));
+            over_slider = over_slider or ui.over(Layout.paramSlider(layout.param(n, self.scroll)));
         }
         if (ui.over(list) and !over_slider) self.scroll -= ui.input.wheel * metrics.param_height * 3;
         const height = @as(f32, @floatFromInt(shown)) * metrics.param_height;
@@ -169,7 +269,7 @@ pub const Effect = struct {
         for (instance.params(), 0..) |param, index| {
             if (!visible(param, wanted)) continue;
             defer n += 1;
-            const row = paramAt(layout, n, self.scroll, shift);
+            const row = layout.param(n, self.scroll);
             if (row.y + row.height < list.y or row.y > list.y + list.height) continue;
             ui.fonts.drawIn(.body, param.label(), .{ .x = row.x, .y = row.y, .width = row.width * metrics.param_name_share - theme.space.s, .height = row.height }, theme.color.text, .left);
             const now = instance.value(param.id);
@@ -194,24 +294,5 @@ pub const Effect = struct {
 
     fn visible(param: core.plugin.Param, wanted: []const u8) bool {
         return param.shown and (wanted.len == 0 or std.ascii.findIgnoreCase(param.label(), wanted) != null);
-    }
-
-    /// "Window": opens the plugin's own editor, or closes it.
-    fn windowButton(app: *App, layout: Layout, plugin: *effect.Plugin) void {
-        const ui = &app.ui;
-        const instance = plugin.instance orelse return;
-        // Our own plugins have none: their parameters are all there is.
-        if (!instance.hasEditor()) return;
-        const area = layout.window();
-        const open = app.plugin_windows.isOpen(plugin);
-        if (button.frame(ui, area, if (open) .raised else .ghost)) app.togglePluginWindow(plugin, plugin.name);
-        ui.fonts.drawIn(.strong, if (open) "Close window" else "Window", area, theme.color.text, .centre);
-        if (ui.over(area)) ui.tooltip("{s}", .{if (open) "Close the plugin's own window" else "Open the plugin's own window"});
-    }
-
-    fn paramAt(layout: Layout, n: usize, scroll: f32, shift: f32) Rect {
-        var row = layout.param(n, scroll);
-        row.y += shift;
-        return row;
     }
 };

@@ -8,6 +8,7 @@ const theme = @import("theme.zig");
 const window = @import("components/window.zig");
 const piano = @import("views/piano.zig");
 const channels = @import("views/channels.zig");
+const effect = @import("views/effect.zig");
 const Ui = @import("ui.zig").Ui;
 
 const Rect = rl.Rectangle;
@@ -72,7 +73,8 @@ pub const WindowId = enum {
             .piano => rl.checkCollisionPointRec(point, piano.Bar.init(at).controls()) or
                 rl.checkCollisionPointRec(point, window.controls(at)),
             .channels => channels.Bar.init(at).holds(point),
-            .browser, .mixer, .effect => false,
+            .effect => effect.Bar.init(at).holds(point),
+            .browser, .mixer => false,
         };
     }
 };
@@ -86,6 +88,8 @@ pub const Window = struct {
     open: bool = false,
     /// Where the user put it. Null is the middle, at the default size.
     placed: ?Rect = null,
+    /// A size it must have, set by what it shows (a plugin's editor): it can't be resized then.
+    fit: ?rl.Vector2 = null,
 };
 
 const Grab = struct {
@@ -114,7 +118,11 @@ pub const Desktop = struct {
     pub fn rect(self: *const Desktop, id: WindowId, area: Rect) Rect {
         if (id.fixed()) return panel(area);
         const w = self.windows.get(id);
-        const wanted = w.placed orelse centred(id, besidePanel(area));
+        var wanted = w.placed orelse centred(w.fit orelse id.defaultSize(), besidePanel(area));
+        if (w.fit) |size| {
+            wanted.width = size.x;
+            wanted.height = size.y;
+        }
         const min = id.minSize();
         const width = std.math.clamp(wanted.width, min.x, @max(min.x, area.width));
         const height = std.math.clamp(wanted.height, min.y, @max(min.y, area.height));
@@ -142,9 +150,8 @@ pub const Desktop = struct {
         return .{ .x = area.x + taken, .y = area.y, .width = area.width - taken, .height = area.height };
     }
 
-    /// The default size, or as much of it as fits, in the middle of `room`.
-    fn centred(id: WindowId, room: Rect) Rect {
-        const size = id.defaultSize();
+    /// `size`, or as much of it as fits, in the middle of `room`.
+    fn centred(size: rl.Vector2, room: Rect) Rect {
         const width = @min(size.x, room.width - 2 * theme.desktop.margin);
         const height = @min(size.y, room.height - 2 * theme.desktop.margin);
         return .{
@@ -159,6 +166,16 @@ pub const Desktop = struct {
         return self.windows.get(id).open;
     }
 
+    /// Gives `id` the size `size`, or lets it be sized again by the user if null.
+    pub fn fit(self: *Desktop, id: WindowId, size: ?rl.Vector2) void {
+        self.windows.getPtr(id).fit = size;
+    }
+
+    /// Whether the user may resize `id` by its corner.
+    pub fn resizable(self: *const Desktop, id: WindowId) bool {
+        return !id.fixed() and self.windows.get(id).fit == null;
+    }
+
     pub fn close(self: *Desktop, id: WindowId) void {
         if (id.fixed()) return;
         self.windows.getPtr(id).open = false;
@@ -168,7 +185,7 @@ pub const Desktop = struct {
     pub fn toggle(self: *Desktop, id: WindowId) void {
         if (id.fixed()) return;
         if (self.isOpen(id)) return self.close(id);
-        self.windows.set(id, .{ .open = true });
+        self.windows.set(id, .{ .open = true, .fit = self.windows.get(id).fit });
         self.raise(id);
     }
 
@@ -244,7 +261,7 @@ pub const Desktop = struct {
                 return rl.checkCollisionPointRec(point, r);
             }
         }.f;
-        const kind: @FieldType(Grab, "kind") = if (on(mouse, window.resizeGrip(at)))
+        const kind: @FieldType(Grab, "kind") = if (self.resizable(id) and on(mouse, window.resizeGrip(at)))
             .resize
         else if (on(mouse, window.titleBar(at)) and !on(mouse, window.closeButton(at)) and
             !id.onControl(at, mouse))

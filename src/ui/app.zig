@@ -56,7 +56,7 @@ pub const Settings = struct {
     home: []const u8,
     /// Where VST 3 and VST2 plugins are looked for.
     plugins: []const []const u8 = &.{},
-    /// Make plugins' own windows without showing them: for the probe.
+    /// Make plugins' editors without showing them: for the probe.
     hidden_plugin_windows: bool = false,
 };
 
@@ -111,6 +111,8 @@ pub const App = struct {
     pending_seek: ?u32 = null,
 
     selected: ?usize = null,
+    /// Where the widgets float this frame.
+    area: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
 
     /// Something to tell, shown for a while.
     message_is_error: bool = true,
@@ -165,9 +167,12 @@ pub const App = struct {
         // A menu or dialog that was up as the frame began takes the keys and the mouse.
         const modal = self.dialog != .none;
         if (!modal) self.keys();
+        // A plugin's editor sizes its widget.
+        self.effect.fit(self);
 
         const dock = dock_zig.Layout.init(width, height);
         const area = desktopArea(width, height);
+        self.area = area;
         const over_dock = rl.checkCollisionPointRec(input.mouse, dock.area);
         // Only the topmost thing under the mouse reacts. A held widget keeps it.
         const under: ?WindowId = if (modal)
@@ -194,26 +199,26 @@ pub const App = struct {
             if (!self.desktop.isOpen(id)) continue;
             const rect = self.desktop.rect(id, area);
             ui.layer = .{ .window = id };
-            var heading: [64]u8 = undefined;
-            const title = if (id == .effect) self.effect.title(self, &heading) else id.title();
+            // The effect widget names its plugin itself.
+            const title = if (id == .effect) "" else id.title();
             if (window.frame(ui, rect, title, !id.fixed())) self.desktop.close(id);
             const content = window.content(rect);
             switch (id) {
-                .browser, .mixer, .effect => {
+                .browser, .mixer => {
                     ui.pushClip(content);
                     defer ui.popClip();
                     switch (id) {
                         .browser => action = self.browser.frame(ui, content),
-                        .mixer => self.mixer.frame(self, content),
-                        else => self.effect.frame(self, content),
+                        else => self.mixer.frame(self, content),
                     }
                 },
                 // These put controls in their title bar too, and clip their own parts.
                 .channels => self.channels.frame(self, rect),
                 .playlist => self.playlist.frame(self, rect),
                 .piano => self.piano.frame(self, rect),
+                .effect => self.effect.frame(self, rect),
             }
-            if (!id.fixed()) window.grip(ui, rect, if (self.desktop.grab) |grab| grab.id == id else false);
+            if (self.desktop.resizable(id)) window.grip(ui, rect, if (self.desktop.grab) |grab| grab.id == id else false);
         }
         ui.layer = .dock;
         self.dock.frame(self, dock);
@@ -644,6 +649,8 @@ pub const App = struct {
         self.effect.instrument = null;
         self.effect.scroll = 0;
         self.effect.filter.clear();
+        self.effect.view = .plugin;
+        self.effect.failed = null;
         if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
     }
 
@@ -692,11 +699,16 @@ pub const App = struct {
         return false;
     }
 
-    /// Opens the plugin's own window, or closes it.
-    pub fn togglePluginWindow(self: *App, plugin: *core.plugin.Plugin, title: []const u8) void {
-        self.plugin_windows.toggle(plugin, title) catch |err| {
-            self.fail("Can't open {s}'s window: {s}", .{ plugin.name, @errorName(err) });
-        };
+    /// Whether something lies over `area` of widget `id`: a widget in front of it, or a menu or
+    /// dialog. A plugin's editor there must not be shown then, as it would lie over them.
+    pub fn covers(self: *const App, id: WindowId, area: Rect) bool {
+        if (self.dialog != .none) return true;
+        const at = std.mem.findScalar(WindowId, &self.desktop.order, id) orelse return false;
+        for (self.desktop.order[at + 1 ..]) |other| {
+            if (!self.desktop.isOpen(other)) continue;
+            if (rl.checkCollisionRecs(self.desktop.rect(other, self.area), area)) return true;
+        }
+        return false;
     }
 
     /// Starts the project's plugins that aren't running; one that can't stays silent.
@@ -824,6 +836,8 @@ pub const App = struct {
         self.effect.instrument = self.project.channels.items[index].slot;
         self.effect.scroll = 0;
         self.effect.filter.clear();
+        self.effect.view = .plugin;
+        self.effect.failed = null;
         if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
     }
 

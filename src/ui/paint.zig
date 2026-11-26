@@ -10,6 +10,13 @@ pub fn fill(area: Rect, color: rl.Color) void {
     rl.drawRectangleRec(area, color);
 }
 
+/// A picture at `area`'s corner, as much of it as `area` holds, unscaled.
+pub fn picture(texture: rl.Texture2D, area: Rect) void {
+    const w = @min(area.width, @as(f32, @floatFromInt(texture.width)));
+    const h = @min(area.height, @as(f32, @floatFromInt(texture.height)));
+    rl.drawTextureRec(texture, .{ .x = 0, .y = 0, .width = w, .height = h }, .{ .x = area.x, .y = area.y }, .white);
+}
+
 pub fn rounded(area: Rect, radius: f32, color: rl.Color) void {
     if (area.width <= 0 or area.height <= 0) return;
     rl.drawRectangleRounded(area, roundness(area, radius), theme.corner_segments, color);

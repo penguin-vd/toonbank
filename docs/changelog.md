@@ -73,6 +73,11 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - The equalizer and compressor are our own CLAP plugins now, Toony EQ and Toony Comp, beside
   Toony Reverb under "Add effect" (built in). They sound as before; old projects open with
   them in place of the built-ins, their settings kept (file version 7).
+- A plugin's editor sits in toonbank now, not in a window of its own: an effect's name in the
+  mixer, or a plugin channel's, opens the effect widget on it, sized to the editor, with the
+  plugin's name, where it plays, an effect's on light, and Plugin and Parameters in its title
+  bar. While a widget, menu or dialog lies over it, the widget shows a picture of it instead.
+  The Window button is gone.
 - Toony Reverb gets its own window (Window button), as designed: the room from above with
   its first reflections and tail, the echoes over time, and nine knobs (drag, Shift for fine,
   the wheel, double-click for the default). Its sound is new: reflections from a modelled
@@ -151,6 +156,10 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   opens: the same window in toonbank and in other hosts, so ours get nothing external plugins
   don't (owner, 2026-11-26). Knob moves reach the host as parameter events with gestures.
   A slow parameter (decay, damping) moves by ratio: the host sees a 0-to-1 position.
+- Plugins' editors embed in an X11 child of raylib's window, laid over the effect widget
+  (owner, 2026-11-26: the windows beside toonbank's felt apart from it). A child always lies
+  over what raylib draws, so while something covers it, it is taken off the screen and the
+  widget draws a picture taken as it went; a meter in it stands still meanwhile.
 - Undo keeps copies of the model rather than a list of commands: every edit, present and future,
   is undoable without code of its own, and a drag or stroke is one step.
 - Saving and undo (milestone 6) came before the mixer and the .flp import.
