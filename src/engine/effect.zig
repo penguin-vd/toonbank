@@ -112,7 +112,7 @@ pub const Settings = struct {
 };
 
 /// The same plugin: one object, or the same bundle and class (as a saved one comes back).
-fn samePlugin(a: ?*Plugin, b: ?*Plugin) bool {
+pub fn samePlugin(a: ?*Plugin, b: ?*Plugin) bool {
     const x = a orelse return b == null;
     const y = b orelse return false;
     return x == y or (std.mem.eql(u8, x.bundle, y.bundle) and std.mem.eql(u8, &x.cid, &y.cid));

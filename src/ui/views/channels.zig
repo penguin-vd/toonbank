@@ -12,6 +12,7 @@ const knob = @import("../components/knob.zig");
 const slider = @import("../components/slider.zig").slider;
 const button = @import("../components/button.zig");
 const window = @import("../components/window.zig");
+const dropdown = @import("../components/dropdown.zig");
 const mixer = @import("mixer.zig");
 const ui_zig = @import("../ui.zig");
 const App = @import("../app.zig").App;
@@ -31,20 +32,25 @@ pub const Mode = enum { routing, steps };
 pub const Bar = struct {
     routing: Rect,
     steps: Rect,
+    /// Adds a channel played by a plugin instrument.
+    add: Rect,
 
     pub fn init(rect: Rect) Bar {
         const x = rect.x + theme.widget.title_pad + theme.widget.title_width;
         const y = rect.y + (theme.widget.title_height - theme.dropdown.height) / 2;
         const w = routing_metrics.mode_width;
+        const close = window.closeButton(rect);
         return .{
             .routing = .{ .x = x, .y = y, .width = w, .height = theme.dropdown.height },
             .steps = .{ .x = x + w, .y = y, .width = w, .height = theme.dropdown.height },
+            .add = .{ .x = close.x - theme.space.s - routing_metrics.add_width, .y = y, .width = routing_metrics.add_width, .height = theme.dropdown.height },
         };
     }
 
-    /// Both, where a press doesn't move the widget.
-    pub fn controls(self: Bar) Rect {
-        return .{ .x = self.routing.x, .y = self.routing.y, .width = self.steps.x + self.steps.width - self.routing.x, .height = self.routing.height };
+    /// Whether `point` is on one of them, where a press doesn't move the widget.
+    pub fn holds(self: Bar, point: rl.Vector2) bool {
+        const modes: Rect = .{ .x = self.routing.x, .y = self.routing.y, .width = self.steps.x + self.steps.width - self.routing.x, .height = self.routing.height };
+        return rl.checkCollisionPointRec(point, modes) or rl.checkCollisionPointRec(point, self.add);
     }
 };
 
@@ -149,6 +155,8 @@ pub const Row = struct {
 pub const Channels = struct {
     scroll: f32 = 0,
     mode: Mode = .routing,
+    /// The plugins the open "Add" list offers, as indices into the plugin host's offers.
+    choices: [dropdown.max_items]usize = undefined,
 
     pub fn frame(self: *Channels, app: *App, rect: Rect) void {
         const ui = &app.ui;
@@ -159,6 +167,22 @@ pub const Channels = struct {
             const color = if (self.mode == mode) theme.color.accent else if (ui.over(area)) theme.color.text else theme.color.soft;
             ui.fonts.drawIn(.strong, label, area, color, .left);
         }
+        if (app.takePick(.channels_add)) |n| app.addInstrumentChannel(app.plugins.offers.items[self.choices[n]]);
+        if (button.frame(ui, bar.add, if (app.dropdownOpen(.channels_add)) .raised else .ghost)) {
+            app.scanPlugins();
+            var menu: dropdown.List = .{ .owner = .channels_add, .anchor = bar.add, .width = theme.dropdown.wide };
+            for (app.plugins.offers.items, 0..) |offer, k| {
+                if (offer.class.kind != .instrument or menu.count == dropdown.max_items) continue;
+                self.choices[menu.count] = k;
+                menu.add(offer.class.label(), .{ .hint = "VST 3" });
+            }
+            if (menu.count == 0) menu.add("No VST 3 instruments found", .{ .enabled = false });
+            app.openDropdown(menu);
+        }
+        const plus = paint.inset(bar.add, theme.space.s);
+        icons.draw(.plus, .{ .x = plus.x, .y = bar.add.y + (bar.add.height - metrics.icon) / 2, .width = metrics.icon, .height = metrics.icon }, theme.color.soft);
+        ui.fonts.drawIn(.strong, "Add", .{ .x = plus.x + metrics.icon + theme.space.xs, .y = bar.add.y, .width = plus.width, .height = bar.add.height }, theme.color.text, .left);
+        if (ui.over(bar.add)) ui.tooltip("Add a channel played by a plugin", .{});
 
         const content = window.content(rect);
         ui.pushClip(content);
@@ -230,6 +254,22 @@ pub const Channels = struct {
         };
     }
 
+    /// A row whose channel a plugin plays: its name and what it is, then the knobs as any.
+    fn instrumentRow(self: *Channels, app: *App, i: usize, row: Row, plugin: *core.plugin.Plugin, params: ChannelParams, shown: rl.Color) void {
+        const ui = &app.ui;
+        const item = &app.project.channels.items[i];
+        const title_height = Fonts.height(.strong);
+        const detail_height = Fonts.height(.caption);
+        const top = row.name.y + (row.name.height - title_height - detail_height) / 2;
+        ui.fonts.drawIn(.strong, item.name, .{ .x = row.name.x, .y = top, .width = row.name.width, .height = title_height }, theme.color.text, .left);
+        const loaded = plugin.instance != null;
+        ui.fonts.drawIn(.caption, if (loaded) "VST 3 instrument" else "Plugin not found", .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, if (loaded) theme.color.soft else theme.color.alert, .left);
+        if (ui.over(row.name)) {
+            if (loaded) ui.tooltip("Double-click for its parameters, Delete to remove", .{}) else ui.tooltip("Not found: {s}", .{plugin.bundle});
+        }
+        self.knobs(app, i, row, params, shown);
+    }
+
     fn channel(self: *Channels, app: *App, i: usize, row: Row) void {
         const ui = &app.ui;
         const item = &app.project.channels.items[i];
@@ -242,10 +282,13 @@ pub const Channels = struct {
         if (ui.pressed(row.mute)) params.muted = !params.muted;
         const shown = if (params.muted) theme.color.soft else color;
         paint.rounded(row.mute, theme.radius.control, if (params.muted) theme.color.hover else paint.faded(color, theme.opacity.tint));
-        icons.draw(.sound, paint.centred(row.mute, metrics.icon, metrics.icon), shown);
+        icons.draw(if (item.plugin != null) .plug else .sound, paint.centred(row.mute, metrics.icon, metrics.icon), shown);
         if (ui.over(row.mute)) ui.tooltip("{s}: click to {s}", .{ item.name, if (params.muted) "unmute" else "mute" });
 
-        if (ui.pressed(row.name)) app.selectAndAudition(i);
+        if (ui.pressed(row.name)) {
+            if (item.plugin != null and ui.doubleClick(.{ .kind = .channel_name, .index = slot })) app.openInstrument(i) else app.selectAndAudition(i);
+        }
+        if (item.plugin) |plugin| return self.instrumentRow(app, i, row, plugin, params, shown);
         const title_height = Fonts.height(.strong);
         const detail_height = Fonts.height(.caption);
         const top = row.name.y + (row.name.height - title_height - detail_height) / 2;
@@ -260,6 +303,16 @@ pub const Channels = struct {
             if (missing) ui.tooltip("Not found: {s}. Drag a file here to replace it", .{item.path}) else ui.tooltip("Click to hear, Delete to remove", .{});
         }
 
+        self.knobs(app, i, row, params, shown);
+    }
+
+    /// Pan, volume, pitch and the piano roll's button; then the steps or the routing.
+    fn knobs(self: *Channels, app: *App, i: usize, row: Row, start: ChannelParams, shown: rl.Color) void {
+        const ui = &app.ui;
+        const item = &app.project.channels.items[i];
+        var params = start;
+        const slot: u32 = item.slot;
+        const color = theme.channelColor(slot);
         const pan_id: ui_zig.Id = .{ .kind = .pan, .index = slot };
         if (knob.knob(ui, pan_id, row.pan, params.pan, .{
             .min = -1,

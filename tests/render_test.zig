@@ -512,3 +512,30 @@ test "an insert's compressor turns a loud sound down, and off it doesn't" {
     defer through.deinit(gpa);
     try testing.expectEqual(data.sample.left[19_000], through.left[19_000]);
 }
+
+test "a channel played by a plugin instrument sounds its notes through its insert" {
+    // Only with an instrument to try: zig build test -Dtest-vst3=/path/to/Synth.vst3.
+    const bundle = std.mem.span(std.c.getenv("TOONBANK_TEST_VST3") orelse return error.SkipZigTest);
+    var host: core.plugin.Host = .{ .gpa = gpa };
+    defer host.deinit();
+    const module = try host.module(bundle);
+    const class = for (module.classes.items) |class| {
+        if (class.kind == .instrument) break class;
+    } else return error.SkipZigTest;
+
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const plugin = try core.plugin.Plugin.create(gpa, bundle, class.cid, class.label());
+    try host.instantiate(plugin, 48000);
+    const index = try rig.project.addInstrument(plugin);
+    rig.project.channels.items[index].params.gain = 1;
+    _ = try rig.project.addNote(index, .{ .tick = 0, .length = 480, .key = 60 });
+    try rig.play();
+    var out = try rig.render(24_000, 256); // half a second: the note and its release
+    defer out.deinit(gpa);
+    var energy: f32 = 0;
+    for (out.left) |x| energy += x * x;
+    try testing.expect(energy > 0);
+    try testing.expect(rig.engine.instruments.count == 0); // its end came
+    for (out.left) |x| try testing.expect(std.math.isFinite(x));
+}

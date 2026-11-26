@@ -24,7 +24,7 @@ pub const Layer = union(enum) {
 
 /// Names a widget across frames.
 pub const Id = struct {
-    kind: enum { none, tempo, pan, volume, pitch, paint_on, paint_off, file, search, note, erase, lane, lane_reset, keys, clip, ruler, track, name, insert_pan, insert_volume, send_level, effect_param },
+    kind: enum { none, tempo, pan, volume, pitch, paint_on, paint_off, file, search, note, erase, lane, lane_reset, keys, clip, ruler, track, name, insert_pan, insert_volume, send_level, effect_param, channel_name },
     index: u32 = 0,
 
     pub const none: Id = .{ .kind = .none };

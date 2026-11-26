@@ -42,6 +42,11 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   the channels widget's new Routing view: a cable from each channel to its insert; Steps shows
   the steps as before. A new channel gets the first insert no channel uses. An insert takes the name and colour of the first channel in it. Projects
   are saved as version 3.
+- Plugins, round 2: VST 3 instruments. "+ Add" in the channels' title bar lists them; a
+  channel played by one has a plug for its icon, its notes and steps go to the plugin as
+  events (with the channel's pitch), and its sound goes through the channel's volume and pan
+  into its insert. A double click on its name shows its parameters in the effect widget. Saved
+  with its state, like an effect.
 - Plugins, round 1: VST 3 effects. "Add effect" lists the VST 3 plugins in ~/.vst3,
   /usr/lib/vst3 and /usr/local/lib/vst3 (or `--plugins DIR`) after the built-in effects; one
   runs on its insert like they do, its parameters listed in the effect widget as sliders with
@@ -80,6 +85,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   the owner didn't need it.
 - The mixer is mixed in pieces of at most 256 frames, a bus per insert, so it needs no memory
   of its own on the audio thread and stays the same whatever the block size.
+- A plugin's note always ends: a step on a plugin channel lasts its step, where a sample's
+  plays whole. Clicking a plugin channel's name selects it without a sound, as a note held by
+  hand would play on.
 - Plugins are VST 3 first, CLAP later: the VST 3 SDK is MIT since 3.8 (October 2025), and it is
   what most Linux plugins and yabridge offer. We host it through Steinberg's C header alone
   (`vendor/vst3_c_api`), no C++ SDK. Plugin parameters aren't in the undo history: the plugin

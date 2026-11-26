@@ -9,6 +9,7 @@ const messages = @import("messages.zig");
 const time = @import("time.zig");
 const Sampler = @import("sampler.zig").Sampler;
 const mixer_zig = @import("mixer.zig");
+const Instruments = @import("instruments.zig").Instruments;
 const Mixer = mixer_zig.Mixer;
 const graph_zig = @import("graph.zig");
 const RenderGraph = graph_zig.RenderGraph;
@@ -23,6 +24,7 @@ pub const Engine = struct {
     retired: ?*const RenderGraph = null,
     sampler: Sampler = .{},
     mixer: Mixer = .{},
+    instruments: Instruments = .{},
 
     playing: bool = false,
     /// Frames the transport has run; only moves while playing.
@@ -106,10 +108,12 @@ pub const Engine = struct {
                 .stop => {
                     self.playing = false;
                     self.sampler.release(null);
+                    self.instruments.release(null, false);
                     self.seek(0);
                 },
                 .seek => |tick| {
                     self.sampler.release(null);
+                    self.instruments.release(null, false);
                     self.seek(@floatFromInt(tick));
                 },
                 .set_graph => |graph| self.swapGraph(graph),
@@ -119,8 +123,14 @@ pub const Engine = struct {
                 .set_send => |c| self.mixer.setSend(c.insert, c.send, c.level),
                 .set_effect => |c| self.mixer.setEffect(c.insert, c.slot, c.settings),
                 .set_plugin_param => |c| self.mixer.effects[c.insert][c.slot].change(c.id, c.value),
+                .set_instrument_param => |c| if (self.graph) |graph| {
+                    if (graph.slots[c.slot].plugin) |plugin| if (plugin.instance) |instance| instance.queueChange(c.id, c.value);
+                },
                 .audition => |c| self.audition(c.slot, c.key),
-                .audition_end => |slot| self.sampler.releaseAuditions(slot),
+                .audition_end => |slot| {
+                    self.sampler.releaseAuditions(slot);
+                    self.instruments.release(slot, true);
+                },
             }
         }
     }
@@ -146,6 +156,10 @@ pub const Engine = struct {
 
     fn audition(self: *Engine, slot: u8, key: u8) void {
         const graph = self.graph orelse return;
+        if (graph.slots[slot].plugin != null) {
+            self.instruments.release(slot, true);
+            return self.instruments.start(slot, key, 1, null, true);
+        }
         const sample = graph.slots[slot].sample orelse return;
         // Auditions don't pile up.
         self.sampler.releaseAuditions(slot);
@@ -157,9 +171,10 @@ pub const Engine = struct {
         const playhead = self.playheadTick();
         self.graph = new;
         // An emptied slot keeps its settings, so what is still fading there doesn't jump.
+        self.instruments.forget(old, new);
         for (new.slots, 0..) |slot, i| {
-            if (slot.sample == null) continue;
-            const appeared = old == null or old.?.slots[i].sample == null;
+            if (slot.sample == null and slot.plugin == null) continue;
+            const appeared = old == null or (old.?.slots[i].sample == null and old.?.slots[i].plugin == null);
             self.sampler.setParams(i, slot.params, appeared);
             self.sampler.routes[i] = slot.insert;
         }
@@ -171,6 +186,7 @@ pub const Engine = struct {
         if (new.mode != previous.mode) {
             // Between the pattern and the song there is no place to keep: start over.
             self.sampler.release(null);
+            self.instruments.release(null, false);
             self.seek(0);
         } else if (new.loop_ticks != previous.loop_ticks) {
             // Keep the place within the loop, counted from a new origin.
@@ -200,10 +216,14 @@ pub const Engine = struct {
             if (running) {
                 n = @intCast(@min(n, self.playDue(self.graph.?)));
                 self.sampler.releaseDue(self.tempo, self.position);
+                self.instruments.releaseDue(self.tempo, self.position);
                 // Every end left is later than this frame, so the block always moves on.
                 if (self.sampler.nextRelease(self.tempo)) |frame| n = @intCast(@min(n, frame - self.position));
+                if (self.instruments.nextRelease(self.tempo)) |frame| n = @intCast(@min(n, frame - self.position));
             }
             self.mixer.clear(n);
+            // Before the sampler, which moves the channels' gain ramps on.
+            if (self.graph) |graph| self.instruments.render(graph, &self.mixer.buses, &self.sampler.gains, &self.sampler.routes, n);
             self.sampler.render(&self.mixer.buses, n);
             self.mixer.mix(left[done..][0..n], right[done..][0..n]);
             if (running) {
@@ -232,6 +252,13 @@ pub const Engine = struct {
             if (frame > self.position) return frame - self.position;
             for (graph.events[index..]) |event| {
                 if (event.tick != tick) break;
+                if (graph.slots[event.slot].plugin != null) {
+                    // A plugin's note keeps its length; the channel's pitch moves its key.
+                    const shifted = @as(i32, event.key) + @as(i32, @intFromFloat(@round(self.sampler.params[event.slot].pitch)));
+                    const key: u8 = @intCast(std.math.clamp(shifted, 0, graph_zig.max_key));
+                    self.instruments.start(event.slot, key, event.velocity, absolute + @max(event.length, 1), false);
+                    continue;
+                }
                 const sample = graph.slots[event.slot].sample orelse continue;
                 self.sampler.start(event.slot, sample, .{
                     .key = event.key,

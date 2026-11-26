@@ -1,5 +1,6 @@
-//! The effect widget: one mixer effect's knobs and its switch, opened from the mixer's panel.
-//! It names the insert and the effect in its title, and closes when the effect is gone.
+//! The effect widget: one mixer effect's knobs and its switch, opened from the mixer's panel,
+//! or a plugin instrument's parameters, opened from its channel. It names what it shows in its
+//! title.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -69,9 +70,14 @@ pub const Layout = struct {
 
 pub const Target = struct { insert: usize, slot: usize };
 
+/// Where a plugin's parameter changes go.
+const Where = union(enum) { effect: Target, channel: u8 };
+
 pub const Effect = struct {
     /// The effect shown.
     target: ?Target = null,
+    /// Or the channel, by slot, whose plugin instrument is shown.
+    instrument: ?u8 = null,
     /// How far a plugin's parameters are scrolled.
     scroll: f32 = 0,
 
@@ -82,8 +88,18 @@ pub const Effect = struct {
         return at;
     }
 
-    /// "kick · Equalizer".
+    /// The channel shown, while it is there and played by a plugin.
+    pub fn channel(self: Effect, app: *const App) ?*core.project.Channel {
+        const slot = self.instrument orelse return null;
+        for (app.project.channels.items) |*item| {
+            if (item.slot == slot) return if (item.plugin != null) item else null;
+        }
+        return null;
+    }
+
+    /// "kick · Equalizer", or the instrument's channel.
     pub fn title(self: Effect, app: *const App, buffer: []u8) []const u8 {
+        if (self.channel(app)) |item| return text.format(buffer, "{s}", .{item.name});
         const at = self.valid(app) orelse return "Effect";
         var name: [24]u8 = undefined;
         return text.format(buffer, "{s} \u{b7} {s}", .{ mixer.insertName(app, at.insert, &name), app.project.effects[at.insert][at.slot].label() });
@@ -91,6 +107,12 @@ pub const Effect = struct {
 
     pub fn frame(self: *Effect, app: *App, content: Rect) void {
         const ui = &app.ui;
+        if (self.channel(app)) |item| {
+            const layout: Layout = .init(content);
+            const top = layout.power().y;
+            const list: Rect = .{ .x = layout.content.x, .y = top, .width = layout.content.width, .height = layout.content.y + layout.content.height - top };
+            return self.pluginParams(app, layout, list, .{ .channel = item.slot }, item.plugin.?);
+        }
         const at = self.valid(app) orelse {
             ui.fonts.drawIn(.body, "Open an effect from the mixer.", content, theme.color.soft, .centre);
             return;
@@ -112,7 +134,7 @@ pub const Effect = struct {
 
         if (settings.kind == .plugin) {
             if (!settings.eql(app.project.effects[at.insert][at.slot])) app.setEffect(at.insert, at.slot, settings);
-            return self.pluginParams(app, layout, at, settings.plugin.?);
+            return self.pluginParams(app, layout, layout.params(), .{ .effect = at }, settings.plugin.?);
         }
         for (settings.kind.params(), 0..) |param, n| {
             const cell = layout.knob(n);
@@ -137,9 +159,9 @@ pub const Effect = struct {
 
     /// A plugin's parameters as rows: name, a slider of its value from 0 to 1, and the value as
     /// the plugin writes it. The wheel scrolls them, except over a slider.
-    fn pluginParams(self: *Effect, app: *App, layout: Layout, at: Target, plugin: *effect.Plugin) void {
+    fn pluginParams(self: *Effect, app: *App, layout: Layout, list: Rect, where: Where, plugin: *effect.Plugin) void {
         const ui = &app.ui;
-        const list = layout.params();
+        const shift = list.y - layout.params().y;
         const instance = plugin.instance orelse {
             var buffer: [256]u8 = undefined;
             ui.fonts.drawIn(.body, text.format(&buffer, "Not loaded: {s}", .{plugin.bundle}), list, theme.color.alert, .left);
@@ -152,7 +174,7 @@ pub const Effect = struct {
         for (instance.params) |param| {
             if (!param.shown) continue;
             defer n += 1;
-            over_slider = over_slider or ui.over(Layout.paramSlider(layout.param(n, self.scroll)));
+            over_slider = over_slider or ui.over(Layout.paramSlider(paramAt(layout, n, self.scroll, shift)));
         }
         if (ui.over(list) and !over_slider) self.scroll -= ui.input.wheel * metrics.param_height * 3;
         const height = @as(f32, @floatFromInt(shown)) * metrics.param_height;
@@ -164,7 +186,7 @@ pub const Effect = struct {
         for (instance.params, 0..) |param, index| {
             if (!param.shown) continue;
             defer n += 1;
-            const row = layout.param(n, self.scroll);
+            const row = paramAt(layout, n, self.scroll, shift);
             if (row.y + row.height < list.y or row.y > list.y + list.height) continue;
             ui.fonts.drawIn(.body, param.label(), .{ .x = row.x, .y = row.y, .width = row.width * metrics.param_name_share - theme.space.s, .height = row.height }, theme.color.text, .left);
             const now = instance.value(param.id);
@@ -172,13 +194,25 @@ pub const Effect = struct {
             if (slider(ui, id, Layout.paramSlider(row), @floatCast(now), .{
                 .default = @floatCast(param.default),
                 .per_notch = theme.feel.knob_per_notch,
-                .fill = mixer.insertColor(app, at.insert),
-            })) |position| app.setPluginParam(at.insert, at.slot, param.id, position);
+                .fill = switch (where) {
+                    .effect => |at| mixer.insertColor(app, at.insert),
+                    .channel => |slot| theme.channelColor(slot),
+                },
+            })) |position| switch (where) {
+                .effect => |at| app.setPluginParam(at.insert, at.slot, param.id, position),
+                .channel => |slot| app.setInstrumentParam(slot, param.id, position),
+            };
             var value: [64]u8 = undefined;
             const written = instance.display(&value, param.id, instance.value(param.id));
             ui.fonts.drawIn(.label, written, .{ .x = row.x + row.width - metrics.param_value_width, .y = row.y, .width = metrics.param_value_width, .height = row.height }, theme.color.soft, .right);
         }
         if (shown == 0) ui.fonts.drawIn(.body, "This plugin shows no parameters.", list, theme.color.soft, .left);
+    }
+
+    fn paramAt(layout: Layout, n: usize, scroll: f32, shift: f32) Rect {
+        var row = layout.param(n, scroll);
+        row.y += shift;
+        return row;
     }
 
     fn formatValue(buffer: []u8, param: effect.Param, value: f32) []const u8 {

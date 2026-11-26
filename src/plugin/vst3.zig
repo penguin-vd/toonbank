@@ -968,9 +968,7 @@ test "loads a plugin, lists its parameters, runs audio through it and keeps its 
     const module = try Module.open(gpa, std.mem.span(bundle));
     defer module.close(gpa);
     try std.testing.expect(module.classes.items.len > 0);
-    const class = for (module.classes.items) |class| {
-        if (class.kind == .effect) break class;
-    } else module.classes.items[0];
+    const class = module.classes.items[0];
     const instance = try Instance.create(gpa, module, class, 48000);
     defer instance.destroy(gpa);
     try std.testing.expect(instance.params.len > 0);
@@ -984,7 +982,13 @@ test "loads a plugin, lists its parameters, runs audio through it and keeps its 
             l.* = 0.5 * @sin(t * 0.05);
             r.* = l.*;
         }
-        instance.process(&left, &right, &.{});
+        // An instrument gets a note to play; an effect, the sine.
+        const play = [_]Note{.{ .offset = 0, .key = 60, .velocity = 0.8, .on = true }};
+        if (class.kind == .instrument) {
+            @memset(&left, 0);
+            @memset(&right, 0);
+        }
+        instance.process(&left, &right, if (class.kind == .instrument and block == 0) &play else &.{});
         for (left) |x| {
             try std.testing.expect(std.math.isFinite(x));
             energy += x * x;

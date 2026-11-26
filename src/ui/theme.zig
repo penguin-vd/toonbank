@@ -337,6 +337,8 @@ pub const routing = struct {
     pub const cable_chosen = 3.5;
     /// The modes' buttons in the title bar.
     pub const mode_width = 64;
+    /// The title bar's button that adds a plugin instrument.
+    pub const add_width = 72;
 };
 
 pub const playlist = struct {

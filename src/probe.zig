@@ -406,7 +406,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     p.click(try p.file("probe"));
 
     // Resizing, closing and reopening.
-    p.clickAt(.{ .x = p.rect(.channels).x + p.rect(.channels).width - 100, .y = p.rect(.channels).y + 20 });
+    p.clickAt(.{ .x = p.rect(.channels).x + 40, .y = p.rect(.channels).y + 20 });
     const sized = p.rect(.channels);
     const corner = paint.middleOf(window.resizeGrip(sized));
     const narrower = @min(120, sized.width - theme.channels.min_width);
@@ -625,6 +625,64 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     try expect(@abs(back.instance.?.value(first.id) - changed) < 1e-6, "in the state it was saved in");
     p.app.desktop.close(.effect);
     p.app.desktop.close(.mixer);
+    try instruments(p, project, shot);
+}
+
+/// A channel played by a VST 3 instrument: added from the channels' title bar, its parameters
+/// in the effect widget, its notes played, and back from a saved project.
+fn instruments(p: *Probe, project: *core.project.Project, shot: ?[:0]const u8) !void {
+    var has_instrument = false;
+    for (p.app.plugins.offers.items) |offer| has_instrument = has_instrument or offer.class.kind == .instrument;
+    if (!has_instrument) return;
+    if (!p.app.desktop.isOpen(.channels)) p.app.toggleWidget(.channels);
+    p.app.desktop.raise(.channels);
+    p.app.channels.mode = .routing;
+    p.frames(1);
+    p.pause();
+    const count = project.channels.items.len;
+    p.click(channels.Bar.init(p.rect(.channels)).add);
+    try expect(p.app.dropdownOpen(.channels_add), "the channels' Add button lists the instruments");
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 0));
+    p.frames(2);
+    try expect(project.channels.items.len == count + 1, "a pick adds a channel");
+    const index = project.channels.items.len - 1;
+    const added = project.channels.items[index];
+    try expect(added.plugin != null and added.plugin.?.instance != null and added.insert != 0, "played by the plugin, on an insert of its own");
+    try expect(p.app.engine.graph.?.slots[added.slot].plugin == added.plugin, "and the engine plays it");
+
+    // A note from the piano roll's keys, and steps.
+    p.app.selected = index;
+    _ = project.setStep(index, 0, true);
+    _ = try project.addNote(index, .{ .tick = core.time.ppq, .length = core.time.ppq, .key = 64 });
+    p.app.dirty = true;
+    p.peak = 0;
+    p.click(dock.Layout.init(width, height).play);
+    p.frames(40);
+    try expect(p.peak > 0, "its notes sound");
+    p.click(dock.Layout.init(width, height).stop);
+    p.frames(5);
+    try expect(p.app.engine.instruments.count == 0, "and stop lets them all go");
+
+    // Its parameters, by a double click on its name.
+    p.mouse = paint.middleOf(p.row(index).name);
+    p.pause();
+    p.click(p.row(index).name);
+    p.click(p.row(index).name);
+    p.frames(1);
+    try expect(p.app.desktop.front() == .effect and p.app.effect.channel(&p.app) != null, "a double click on its name opens its parameters");
+    if (shot) |path| {
+        var name: [512]u8 = undefined;
+        const stem = path[0 .. path.len - std.fs.path.extension(path).len];
+        p.picture = try std.fmt.bufPrintSentinel(&name, "{s}-instrument.png", .{stem}, 0);
+        p.frame(.{});
+    }
+
+    try expect(p.app.saveProject(projects_folder ++ "/instrument.toonbank"), "a project with an instrument saves");
+    p.app.openProject(projects_folder ++ "/instrument.toonbank");
+    try p.load();
+    const back = project.channels.items[index];
+    try expect(back.plugin != null and back.plugin.?.instance != null, "and opens with its instrument started again");
+    p.app.desktop.close(.effect);
 }
 
 /// One gesture, one step to undo.

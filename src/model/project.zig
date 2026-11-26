@@ -39,6 +39,8 @@ pub const Channel = struct {
     params: ChannelParams = .{},
     /// The mixer insert it plays into; the master is 0.
     insert: u8 = graph_zig.master,
+    /// A plugin instrument that plays its notes, in place of a sample. Shared.
+    plugin: ?*effect.Plugin = null,
 };
 
 /// A note drawn in the piano roll.
@@ -276,6 +278,8 @@ pub const Project = struct {
         channel.name = owned_name;
         channel.path = owned_path;
         channel.sample = sample;
+        // A sample replaces a plugin too.
+        channel.plugin = null;
     }
 
     /// Gives the loaded `sample` to the channels still waiting for the file at `path`.
@@ -318,6 +322,7 @@ pub const Project = struct {
             copy.channels.items[i].slot = channel.slot;
             copy.channels.items[i].params = channel.params;
             copy.channels.items[i].insert = channel.insert;
+            if (channel.plugin) |plugin| copy.channels.items[i].plugin = plugin.retain();
         }
         return copy;
     }
@@ -334,6 +339,7 @@ pub const Project = struct {
         for (a.clips.items, b.clips.items) |x, y| if (!std.meta.eql(x, y)) return false;
         for (a.channels.items, b.channels.items) |x, y| {
             if (x.slot != y.slot or x.insert != y.insert or !std.meta.eql(x.params, y.params)) return false;
+            if (!effect.samePlugin(x.plugin, y.plugin)) return false;
             if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.path, y.path)) return false;
         }
         for (a.patterns.items, b.patterns.items) |*x, *y| {
@@ -498,6 +504,7 @@ pub const Project = struct {
                 .sample = if (channel.sample) |sample| sample.retain() else null,
                 .params = channel.params,
                 .insert = channel.insert,
+                .plugin = if (channel.plugin) |plugin| plugin.retain() else null,
             };
         }
         if (self.preview) |sample| graph.slots[graph_zig.preview_slot] = .{ .sample = sample.retain() };
@@ -517,11 +524,13 @@ pub const Project = struct {
             for (pattern.notes[channel.slot].items) |note| {
                 const tick = from + note.tick;
                 if (tick >= end or note.muted) continue;
-                // A one-shot plays on past the clip's end, as a whole sample does.
+                // A one-shot plays on past the clip's end, as a whole sample does; a plugin has
+                // no whole sample, so its notes always end.
+                const whole = note.one_shot and channel.plugin == null;
                 try events.append(gpa, .{
                     .tick = tick,
                     .slot = channel.slot,
-                    .length = if (note.one_shot) 0 else @min(note.length, end - tick),
+                    .length = if (whole) 0 else @min(note.length, end - tick),
                     .key = note.key,
                     .velocity = note.velocity,
                     .pan = note.pan,
@@ -542,6 +551,17 @@ pub const Project = struct {
         self.gpa.free(channel.name);
         self.gpa.free(channel.path);
         if (channel.sample) |sample| sample.release(self.gpa);
+        if (channel.plugin) |plugin| plugin.release(self.gpa);
+    }
+
+    /// Adds a channel played by `plugin` (whose reference it takes over), named after it.
+    pub fn addInstrument(self: *Project, plugin: *effect.Plugin) !usize {
+        const i = self.addChannel(plugin.name, "", null) catch |err| {
+            plugin.release(self.gpa);
+            return err;
+        };
+        self.channels.items[i].plugin = plugin;
+        return i;
     }
 };
 

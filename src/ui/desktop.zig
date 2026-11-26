@@ -71,7 +71,7 @@ pub const WindowId = enum {
             .playlist => rl.checkCollisionPointRec(point, window.controls(at)),
             .piano => rl.checkCollisionPointRec(point, piano.Bar.init(at).controls()) or
                 rl.checkCollisionPointRec(point, window.controls(at)),
-            .channels => rl.checkCollisionPointRec(point, channels.Bar.init(at).controls()),
+            .channels => channels.Bar.init(at).holds(point),
             .browser, .mixer, .effect => false,
         };
     }

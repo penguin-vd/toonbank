@@ -49,6 +49,8 @@ const File = struct {
         muted: bool = false,
         /// The mixer insert; 0 is the master.
         insert: u8 = graph.master,
+        /// For a channel played by a plugin; its `sample` is then empty.
+        plugin: ?SavedPlugin = null,
     };
 
     const Insert = struct {
@@ -140,6 +142,7 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
         .pitch = channel.params.pitch,
         .muted = channel.params.muted,
         .insert = channel.insert,
+        .plugin = if (channel.plugin) |plugin| try savePlugin(arena, plugin, folder, home) else null,
     };
 
     var inserts: std.ArrayList(File.Insert) = .empty;
@@ -154,16 +157,7 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
                 .enabled = settings.enabled,
                 .values = settings.values[0..settings.kind.params().len],
             };
-            const plugin = settings.plugin orelse continue;
-            const state = try plugin.currentState(arena) orelse &.{};
-            const encoder = std.base64.standard.Encoder;
-            const text = try arena.alloc(u8, encoder.calcSize(state.len));
-            out.plugin = .{
-                .bundle = try shorten(arena, plugin.bundle, folder, home),
-                .class = try std.fmt.allocPrint(arena, "{x}", .{&plugin.cid}),
-                .name = plugin.name,
-                .state = encoder.encode(text, state),
-            };
+            if (settings.plugin) |plugin| out.plugin = try savePlugin(arena, plugin, folder, home);
         }
         try inserts.append(arena, .{
             .index = @intCast(i),
@@ -241,8 +235,9 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
         if (std.mem.findScalar(u8, channel.name, 0) != null) return error.BadProject;
         if (std.mem.findScalar(u8, channel.sample, 0) != null) return error.BadProject;
         used[channel.slot] = true;
-        const path = try resolve(arena, channel.sample, folder, home);
+        const path = if (channel.plugin != null) "" else try resolve(arena, channel.sample, folder, home);
         const i = try project.addChannel(channel.name, path, null);
+        if (channel.plugin) |saved| project.channels.items[i].plugin = try loadPlugin(gpa, arena, saved, folder, home);
         project.channels.items[i].slot = channel.slot;
         project.channels.items[i].params = .{
             .gain = within(channel.gain, 0, 1),
@@ -340,6 +335,19 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
     return project;
 }
 
+/// A plugin as it is saved: where, which, and its state now.
+fn savePlugin(arena: std.mem.Allocator, plugin: *effect.Plugin, folder: []const u8, home: []const u8) !File.SavedPlugin {
+    const state = try plugin.currentState(arena) orelse &.{};
+    const encoder = std.base64.standard.Encoder;
+    const text = try arena.alloc(u8, encoder.calcSize(state.len));
+    return .{
+        .bundle = try shorten(arena, plugin.bundle, folder, home),
+        .class = try std.fmt.allocPrint(arena, "{x}", .{&plugin.cid}),
+        .name = plugin.name,
+        .state = encoder.encode(text, state),
+    };
+}
+
 /// A plugin as saved, waiting to be made, with its state.
 fn loadPlugin(gpa: std.mem.Allocator, arena: std.mem.Allocator, saved: File.SavedPlugin, folder: []const u8, home: []const u8) !*effect.Plugin {
     var cid: [16]u8 = undefined;
@@ -407,6 +415,9 @@ fn example() !Project {
     const fx = try effect.Plugin.create(gpa, "/home/someone/.vst3/Fx.vst3", @splat(0xab), "Fx");
     fx.state = try gpa.dupe(u8, "the plugin's own bytes");
     try testing.expect(project.addPlugin(6, fx));
+    const synth = try effect.Plugin.create(gpa, "/home/someone/.vst3/Synth.vst3", @splat(0x5e), "Synth");
+    synth.state = try gpa.dupe(u8, "a patch");
+    _ = try project.addInstrument(synth);
     _ = project.setStep(0, 0, true);
     _ = project.setStep(0, 15, true);
     try project.addPattern();
@@ -432,6 +443,9 @@ test "a project comes back as it was saved" {
     const plugin = back.effects[6][0].plugin.?;
     try testing.expectEqualStrings("/home/someone/.vst3/Fx.vst3", plugin.bundle);
     try testing.expectEqualStrings("the plugin's own bytes", plugin.state.?);
+    const synth_back = back.channels.items[back.channels.items.len - 1].plugin.?;
+    try testing.expectEqualStrings("a patch", synth_back.state.?);
+    try testing.expectEqualStrings("", back.channels.items[back.channels.items.len - 1].path);
     try testing.expectEqual(1, back.current);
     try testing.expectEqual(.song, back.mode);
 

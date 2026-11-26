@@ -97,6 +97,8 @@ pub const Slot = struct {
     params: ChannelParams = .{},
     /// The mixer insert it plays into.
     insert: u8 = master,
+    /// A plugin instrument in place of a sample. The graph holds a reference.
+    plugin: ?*effect.Plugin = null,
 };
 
 pub const NoteEvent = struct {
@@ -135,7 +137,10 @@ pub const RenderGraph = struct {
 
     /// UI thread: frees the graph and drops its sample and plugin references.
     pub fn destroy(self: *const RenderGraph, gpa: std.mem.Allocator) void {
-        for (self.slots) |slot| if (slot.sample) |sample| sample.release(gpa);
+        for (self.slots) |slot| {
+            if (slot.sample) |sample| sample.release(gpa);
+            if (slot.plugin) |plugin| plugin.release(gpa);
+        }
         for (self.effects) |slots| for (slots) |settings| if (settings.plugin) |plugin| plugin.release(gpa);
         gpa.free(self.events);
         gpa.destroy(self);

@@ -22,6 +22,8 @@ pub const Command = union(enum) {
     set_effect: struct { insert: u8, slot: u8, settings: effect.Settings },
     /// A plugin parameter, 0 to 1.
     set_plugin_param: struct { insert: u8, slot: u8, id: u32, value: f64 },
+    /// A parameter of the plugin playing a channel, by the channel's slot.
+    set_instrument_param: struct { slot: u8, id: u32, value: f64 },
     /// Plays a slot's sample now at a key, in place of that slot's last audition.
     audition: struct { slot: u8, key: u8 = graph.root_key },
     /// Lets go of a slot's audition.

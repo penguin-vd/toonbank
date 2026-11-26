@@ -283,6 +283,7 @@ pub const App = struct {
         self.replaceProject(&loaded, path);
         self.makePlugins();
         for (self.project.channels.items, 0..) |channel, i| {
+            if (channel.plugin != null) continue;
             // One load serves every channel using the file.
             const asked = for (self.project.channels.items[0..i]) |earlier| {
                 if (std.mem.eql(u8, earlier.path, channel.path)) break true;
@@ -625,6 +626,7 @@ pub const App = struct {
     /// Shows an effect's knobs in the effect widget, on top.
     pub fn openEffect(self: *App, insert: usize, slot: usize) void {
         self.effect.target = .{ .insert = insert, .slot = slot };
+        self.effect.instrument = null;
         self.effect.scroll = 0;
         if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
     }
@@ -648,6 +650,13 @@ pub const App = struct {
 
     /// Starts the project's plugins that aren't running; one that can't stays silent.
     fn makePlugins(self: *App) void {
+        for (self.project.channels.items) |channel| {
+            const plugin = channel.plugin orelse continue;
+            if (plugin.instance != null) continue;
+            self.plugins.instantiate(plugin, @floatFromInt(self.engine.sample_rate)) catch |err| {
+                self.fail("Can't start {s}: {s}", .{ plugin.name, @errorName(err) });
+            };
+        }
         for (self.project.effects) |slots| for (slots) |settings| {
             const plugin = settings.plugin orelse continue;
             if (plugin.instance != null) continue;
@@ -737,9 +746,46 @@ pub const App = struct {
         return @min(self.selected orelse 0, self.project.channels.items.len - 1);
     }
 
+    /// Selects a channel and plays its sample; a plugin's channel is only selected, as a held
+    /// note of it would sound on.
     pub fn selectAndAudition(self: *App, index: usize) void {
         self.selected = index;
-        self.pending_audition = self.project.channels.items[index].slot;
+        const channel = self.project.channels.items[index];
+        if (channel.plugin == null) self.pending_audition = channel.slot;
+    }
+
+    /// Adds a channel played by the plugin instrument `offer` names, and selects it.
+    pub fn addInstrumentChannel(self: *App, offer: core.plugin.Offer) void {
+        const plugin = core.plugin.Plugin.create(self.gpa, offer.bundle, offer.class.cid, offer.class.label()) catch |err| {
+            return self.fail("Can't add {s}: {s}", .{ offer.class.label(), @errorName(err) });
+        };
+        self.plugins.instantiate(plugin, @floatFromInt(self.engine.sample_rate)) catch |err| {
+            plugin.release(self.gpa);
+            return self.fail("Can't start {s}: {s}", .{ offer.class.label(), @errorName(err) });
+        };
+        const index = self.project.addInstrument(plugin) catch |err| {
+            return self.fail("Can't add {s}: {s}", .{ offer.class.label(), @errorName(err) });
+        };
+        self.selected = index;
+        self.dirty = true;
+    }
+
+    /// Shows a plugin channel's parameters in the effect widget, on top.
+    pub fn openInstrument(self: *App, index: usize) void {
+        self.effect.target = null;
+        self.effect.instrument = self.project.channels.items[index].slot;
+        self.effect.scroll = 0;
+        if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
+    }
+
+    /// Changes a parameter of the plugin playing a channel; not part of the undo history.
+    pub fn setInstrumentParam(self: *App, slot: u8, id: u32, value: f64) void {
+        for (self.project.channels.items) |channel| {
+            if (channel.slot != slot) continue;
+            const instance = (channel.plugin orelse return).instance orelse return;
+            instance.setValue(id, value);
+            self.send(.{ .set_instrument_param = .{ .slot = slot, .id = id, .value = value } });
+        }
     }
 
     pub fn togglePlay(self: *App) void {
