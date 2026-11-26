@@ -42,6 +42,10 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   the channels widget's new Routing view: a cable from each channel to its insert; Steps shows
   the steps as before. A new channel gets the first insert no channel uses. An insert takes the name and colour of the first channel in it. Projects
   are saved as version 3.
+- Mixer, round 2: sends. The panel beside the strips shows where the chosen insert sends its
+  sound: each send a level to drag (double click for 0 dB) and a cross to take it away, and
+  "Send to…" for another insert. The master is a send like any other. Projects are saved as
+  version 4.
 - Piano roll, round 3: quantize, strum, arpeggio, chop, glue, flip and randomize in the Edit
   menu, with Alt+Q, S, A, U, F, R and Ctrl+G. They work on the selection, or on every note.
 - The browser is always open: no close button and no switch in the dock. The project last open
@@ -67,6 +71,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   the owner didn't need it.
 - The mixer is mixed in pieces of at most 256 frames, a bus per insert, so it needs no memory
   of its own on the audio thread and stays the same whatever the block size.
+- Sends come before the effect slots: without effects to put in them, slots would be a mock-up.
+  A send that would make a loop isn't offered; the engine mixes each insert before those it
+  sends to.
 - Inserts have no names of their own yet: one is named after the first channel playing into it.
   Fader travel follows the cube root of the volume, 0 dB at four fifths, up to about +6 dB.
 - The Edit menu's tools act at once, measured by the snap (quantize, chop, arpeggio), rather than

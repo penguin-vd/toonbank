@@ -585,6 +585,22 @@ pub const App = struct {
         self.sendOrRebuild(.{ .set_insert = .{ .index = @intCast(index), .params = params } });
     }
 
+    /// Changes a send's level without a new graph.
+    pub fn setSend(self: *App, insert: usize, which: usize, level: f32) void {
+        self.project.routes[insert].sends[which].level = level;
+        self.touch();
+        self.sendOrRebuild(.{ .set_send = .{ .insert = @intCast(insert), .send = @intCast(which), .level = level } });
+    }
+
+    pub fn addSend(self: *App, insert: usize, target: u8) void {
+        if (self.project.addSend(insert, target)) self.dirty = true;
+    }
+
+    pub fn removeSend(self: *App, insert: usize, which: usize) void {
+        self.project.removeSend(insert, which);
+        self.dirty = true;
+    }
+
     /// Sends a channel into another mixer insert.
     pub fn route(self: *App, index: usize, insert: u8) void {
         const channel = &self.project.channels.items[index];

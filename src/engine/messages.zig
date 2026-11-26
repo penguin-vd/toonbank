@@ -15,6 +15,8 @@ pub const Command = union(enum) {
     set_tempo: f64,
     set_params: struct { slot: u8, params: graph.ChannelParams },
     set_insert: struct { index: u8, params: graph.InsertParams },
+    /// A send's level; which sends there are comes with the graph.
+    set_send: struct { insert: u8, send: u8, level: f32 },
     /// Plays a slot's sample now at a key, in place of that slot's last audition.
     audition: struct { slot: u8, key: u8 = graph.root_key },
     /// Lets go of a slot's audition.

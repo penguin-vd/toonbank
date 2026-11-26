@@ -291,6 +291,15 @@ pub const mixer = struct {
     pub const mute = 14;
     /// The fader's travel per wheel notch.
     pub const fader_per_notch = 0.02;
+    /// The panel beside the strips: the chosen insert's sends.
+    pub const panel_width = 172;
+    pub const panel_gap = space.m;
+    pub const panel_title = 22;
+    pub const panel_label = 20;
+    pub const send_height = 26;
+    pub const send_remove = 18;
+    /// A send's level per pixel dragged, as fader travel.
+    pub const send_per_pixel = 0.005;
 };
 
 pub const routing = struct {

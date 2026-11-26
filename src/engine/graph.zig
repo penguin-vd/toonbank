@@ -55,6 +55,41 @@ pub const InsertParams = struct {
     pub const max_volume = 2;
 };
 
+/// How many inserts one insert can send to.
+pub const max_sends = 8;
+
+/// Part of an insert's output, after its fader, going into another insert.
+pub const Send = struct {
+    target: u8 = master,
+    /// Linear; changed without a new graph.
+    level: f32 = 1,
+};
+
+/// Where an insert's output goes. Every insert but the master starts on the master.
+pub const Route = struct {
+    sends: [max_sends]Send = @splat(.{}),
+    count: u8 = 0,
+
+    pub const to_master: Route = .{ .count = 1 };
+
+    pub fn items(self: *const Route) []const Send {
+        return self.sends[0..self.count];
+    }
+
+    pub fn eql(a: Route, b: Route) bool {
+        if (a.count != b.count) return false;
+        for (a.items(), b.items()) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
+    }
+};
+
+/// The master on nothing, every insert on the master.
+pub const default_routes: [insert_count]Route = blk: {
+    var routes: [insert_count]Route = @splat(Route.to_master);
+    routes[master] = .{};
+    break :blk routes;
+};
+
 pub const Slot = struct {
     /// The graph holds a reference.
     sample: ?*Shared = null,
@@ -77,12 +112,21 @@ pub const NoteEvent = struct {
     fine_pitch: f32 = 0,
 };
 
+pub const default_order: [insert_count - 1]u8 = blk: {
+    var order: [insert_count - 1]u8 = undefined;
+    for (&order, 1..) |*o, i| o.* = i;
+    break :blk order;
+};
+
 pub const RenderGraph = struct {
     mode: Mode = .pattern,
     bpm: f64,
     loop_ticks: u32,
     slots: [slot_count]Slot = @splat(.{}),
     inserts: [insert_count]InsertParams = @splat(.{}),
+    routes: [insert_count]Route = default_routes,
+    /// The inserts but the master, each before those it sends to.
+    order: [insert_count - 1]u8 = default_order,
     /// Sorted by tick, all before `loop_ticks`. Owned.
     events: []const NoteEvent = &.{},
 

@@ -119,6 +119,10 @@ fn busyRender(block: usize) !core.offline.Buffer {
     // Through an insert, whose fader moves mid-way.
     rig.project.channels.items[high].insert = 2;
     rig.project.inserts[2] = .{ .volume = 0.6, .pan = 0.2 };
+    // And on, through a send, into another.
+    try testing.expect(rig.project.addSend(2, 7));
+    rig.project.routes[2].sends[1].level = 0.3;
+    rig.project.inserts[7].pan = 0.9;
     try rig.play();
 
     // Commands land on the same frames whatever the block size, so render in sections.
@@ -133,7 +137,10 @@ fn busyRender(block: usize) !core.offline.Buffer {
                 try rig.send(.{ .set_tempo = 93 });
                 try rig.send(.{ .set_insert = .{ .index = 2, .params = .{ .volume = 1.4, .pan = -0.5 } } });
             },
-            3 => try rig.send(.{ .set_params = .{ .slot = 1, .params = .{ .muted = true } } }),
+            3 => {
+                try rig.send(.{ .set_params = .{ .slot = 1, .params = .{ .muted = true } } });
+                try rig.send(.{ .set_send = .{ .insert = 2, .send = 1, .level = 0.9 } });
+            },
             4 => try rig.send(.stop),
             else => {},
         }
@@ -446,4 +453,31 @@ test "a channel plays through its insert and the master" {
     var quiet = try rig.render(1000, 1000);
     defer quiet.deinit(gpa);
     for (quiet.right[fade..]) |x| try testing.expectEqual(0, x);
+}
+
+test "an insert sends into another before the master" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const index = try rig.channel(try ramp(48000, 999), &.{0});
+    rig.project.channels.items[index].insert = 5;
+    // 5 goes only to 6, at half; 6 goes to the master.
+    rig.project.removeSend(5, 0);
+    try testing.expect(rig.project.addSend(5, 6));
+    rig.project.routes[5].sends[0].level = 0.5;
+    try rig.play();
+    var out = try rig.render(1000, 1000);
+    defer out.deinit(gpa);
+    const data = try ramp(48000, 999);
+    defer data.release(gpa);
+    for (0..999) |i| try testing.expectEqual(data.sample.left[i] * 0.5, out.left[i]);
+    const status = rig.engine.events.pop().?.status;
+    try testing.expectEqual(0.999, status.inserts[5][0]);
+    try testing.expectEqual(0.999 * 0.5, status.inserts[6][0]);
+
+    // A send's level moves without a new graph.
+    try rig.send(.{ .set_send = .{ .insert = 5, .send = 0, .level = 0.25 } });
+    try rig.send(.{ .seek = 0 });
+    var quieter = try rig.render(1000, 1000);
+    defer quieter.deinit(gpa);
+    for (fade..999) |i| try testing.expectEqual(data.sample.left[i] * 0.25, quieter.left[i]);
 }

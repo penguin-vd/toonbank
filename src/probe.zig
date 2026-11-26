@@ -490,6 +490,32 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.frames(2);
     try expect(std.meta.eql(project.inserts[2], core.graph.InsertParams{}), "and undo puts it all back");
     try expect(p.app.engine.mixer.params[2].volume == 1, "in the engine too");
+
+    // Sends: the chosen insert's, in the panel beside the strips.
+    p.pause();
+    p.click(strip.name);
+    try expect(p.app.mixer.selected == 2, "a strip's name chooses it");
+    const panel: mixer.Panel = .init(content);
+    p.click(panel.send(1));
+    try expect(p.app.dropdownOpen(.mixer_send), "the panel's last row offers to send somewhere else");
+    // The list leaves out the master (sent to already) and the insert itself: 1, then 3.
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 1));
+    p.frames(2);
+    const route = project.routes[2];
+    try expect(route.count == 2 and route.sends[1].target == 3, "a pick adds the send");
+    try expect(p.app.engine.mixer.routes[2].count == 2, "and the engine sends there");
+    p.pause();
+    const level = mixer.Panel.level(panel.send(1));
+    p.drag(paint.middleOf(level), .{ .x = level.x + 10, .y = level.y + 40 }, .left);
+    try expect(project.routes[2].sends[1].level < 1, "dragging a send down turns it down");
+    p.pause();
+    p.click(mixer.Panel.remove(panel.send(0)));
+    p.frames(2);
+    try expect(project.routes[2].count == 1 and project.routes[2].sends[0].target == 3, "and the cross takes one away");
+    try expect(!project.canSend(3, 2), "no send goes round in a loop");
+    project.routes = core.graph.default_routes;
+    p.app.mixer.selected = 0;
+    p.app.dirty = true;
     p.click(window.closeButton(p.rect(.mixer)));
     p.frames(2);
 }
@@ -1132,6 +1158,8 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     for (project.channels.items, 0..) |*channel, i| channel.insert = @intCast(i + 1);
     project.inserts[2].volume = 0.5;
     project.inserts[3].pan = -0.4;
+    _ = project.addSend(1, 3);
+    project.routes[1].sends[1].level = 0.4;
     p.app.selected = 1;
     p.app.channels.mode = .routing;
     p.app.dirty = true;
@@ -1147,6 +1175,7 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.click(bar.stop);
     p.click(window.closeButton(p.rect(.mixer)));
     project.inserts = @splat(.{});
+    project.routes = core.graph.default_routes;
     p.app.channels.mode = .steps;
     project.current = 0;
     p.app.dirty = true;

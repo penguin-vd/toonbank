@@ -114,6 +114,7 @@ pub const Engine = struct {
                 .set_tempo => |bpm| self.retime(bpm),
                 .set_params => |c| self.sampler.setParams(c.slot, c.params, false),
                 .set_insert => |c| self.mixer.setParams(c.index, c.params, false),
+                .set_send => |c| self.mixer.setSend(c.insert, c.send, c.level),
                 .audition => |c| self.audition(c.slot, c.key),
                 .audition_end => |slot| self.sampler.releaseAuditions(slot),
             }
@@ -159,6 +160,7 @@ pub const Engine = struct {
             self.sampler.routes[i] = slot.insert;
         }
         for (new.inserts, 0..) |params, i| self.mixer.setParams(i, params, old == null);
+        self.mixer.setRouting(new.routes, new.order);
         if (new.bpm != self.bpm) self.retime(new.bpm);
         const previous = old orelse return;
         if (new.mode != previous.mode) {

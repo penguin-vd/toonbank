@@ -1,6 +1,7 @@
 //! The mixer widget: a strip for the master, then one for each insert, with its name, pan,
 //! meters, fader, level and mute. An insert is named and coloured after the first channel
-//! playing into it. The inserts scroll sideways; the master stays.
+//! playing into it. The inserts scroll sideways; the master stays. Beside them, a panel shows
+//! where the chosen insert sends its sound, and how much.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -9,6 +10,9 @@ const theme = @import("../theme.zig");
 const paint = @import("../paint.zig");
 const text = @import("../text.zig");
 const knob = @import("../components/knob.zig");
+const button = @import("../components/button.zig");
+const dropdown = @import("../components/dropdown.zig");
+const icons = @import("../icons.zig");
 const fader_zig = @import("../components/fader.zig");
 const Meter = @import("../components/meter.zig").Meter;
 const ui_zig = @import("../ui.zig");
@@ -19,15 +23,54 @@ const InsertParams = core.graph.InsertParams;
 const insert_count = core.graph.insert_count;
 const metrics = theme.mixer;
 
-/// The strips' area within the widget's content.
+/// The strips' area within the widget's content, left of the panel.
 pub fn list(content: Rect) Rect {
     return .{
         .x = content.x + metrics.pad,
         .y = content.y,
-        .width = content.width - 2 * metrics.pad,
+        .width = content.width - 2 * metrics.pad - metrics.panel_width - metrics.panel_gap,
         .height = content.height - metrics.pad,
     };
 }
+
+/// The panel beside the strips; pure, so the probe can click it.
+pub const Panel = struct {
+    area: Rect,
+
+    pub fn init(content: Rect) Panel {
+        const strips = list(content);
+        const x = strips.x + strips.width + metrics.panel_gap;
+        return .{ .area = .{ .x = x, .y = strips.y + metrics.strip_pad, .width = metrics.panel_width, .height = strips.height - metrics.strip_pad } };
+    }
+
+    pub fn title(self: Panel) Rect {
+        return .{ .x = self.area.x, .y = self.area.y, .width = self.area.width, .height = metrics.panel_title };
+    }
+
+    pub fn label(self: Panel) Rect {
+        return .{ .x = self.area.x, .y = self.area.y + metrics.panel_title + metrics.part_gap, .width = self.area.width, .height = metrics.panel_label };
+    }
+
+    /// Send `k`'s row.
+    pub fn send(self: Panel, k: usize) Rect {
+        const under = self.label();
+        return .{
+            .x = self.area.x,
+            .y = under.y + under.height + @as(f32, @floatFromInt(k)) * metrics.send_height,
+            .width = self.area.width,
+            .height = metrics.send_height,
+        };
+    }
+
+    /// Where a send's level is dragged: all of its row but the remove button.
+    pub fn level(row: Rect) Rect {
+        return .{ .x = row.x, .y = row.y, .width = row.width - metrics.send_remove - theme.space.xs, .height = row.height };
+    }
+
+    pub fn remove(row: Rect) Rect {
+        return .{ .x = row.x + row.width - metrics.send_remove, .y = @round(row.y + (row.height - metrics.send_remove) / 2), .width = metrics.send_remove, .height = metrics.send_remove };
+    }
+};
 
 /// Where the inserts scroll: right of the master.
 pub fn insertsArea(content: Rect) Rect {
@@ -107,6 +150,8 @@ pub const Mixer = struct {
     /// The strip last clicked.
     selected: usize = core.graph.master,
     meters: [insert_count][2]Meter = @splat(.{ .{}, .{} }),
+    /// The inserts the open "Send to" list offers, in its order.
+    choices: [insert_count]u8 = undefined,
 
     pub fn update(self: *Mixer, peaks: [insert_count][2]f32, dt: f32) void {
         for (&self.meters, peaks) |*pair, peak| {
@@ -129,6 +174,7 @@ pub const Mixer = struct {
         const width = @as(f32, insert_count - 1) * (metrics.strip_width + metrics.strip_gap) - metrics.strip_gap;
         self.scroll = std.math.clamp(self.scroll, 0, @max(0, width - inserts.width));
 
+        self.panel(app, Panel.init(content));
         ui.pushClip(list(content));
         self.drawStrip(app, Strip.init(content, 0, self.scroll), 0);
         ui.popClip();
@@ -139,6 +185,67 @@ pub const Mixer = struct {
             if (at.area.x + at.area.width < inserts.x or at.area.x > inserts.x + inserts.width) continue;
             self.drawStrip(app, at, i);
         }
+    }
+
+    /// The chosen insert's name and its sends: each a target and a level to drag, which a
+    /// double click puts back to 0 dB, and a button to take it away; then one to add a send.
+    fn panel(self: *Mixer, app: *App, at: Panel) void {
+        const ui = &app.ui;
+        if (app.takePick(.mixer_send)) |n| app.addSend(self.selected, self.choices[n]);
+        const i = self.selected;
+        var buffer: [24]u8 = undefined;
+        ui.fonts.drawIn(.strong, insertName(app, i, &buffer), at.title(), insertColor(app, i), .left);
+        if (i == core.graph.master) {
+            ui.fonts.drawIn(.label, "Plays out of the speakers.", at.label(), theme.color.soft, .left);
+            return;
+        }
+        ui.fonts.drawIn(.label, "Sends", at.label(), theme.color.soft, .left);
+        const route = app.project.routes[i];
+        var removed: ?usize = null;
+        for (route.items(), 0..) |send, k| {
+            const row = at.send(k);
+            const area = Panel.level(row);
+            const id: ui_zig.Id = .{ .kind = .send_level, .index = @intCast(k) };
+            if (ui.drag(id, area, fader_zig.positionOf(send.level), .{
+                .min = 0,
+                .max = @min(1, fader_zig.positionOf(InsertParams.max_volume)),
+                .default = fader_zig.unity,
+                .per_pixel = metrics.send_per_pixel,
+                .per_notch = metrics.fader_per_notch,
+            })) |position| app.setSend(i, k, fader_zig.volumeOf(@floatCast(position)));
+            const level = app.project.routes[i].sends[k].level;
+            if (ui.engaged(id, area)) paint.rounded(area, theme.radius.control, theme.color.raised);
+            const inner = paint.inset(area, theme.space.s);
+            var name: [24]u8 = undefined;
+            ui.fonts.drawIn(.body, insertName(app, send.target, &name), inner, theme.color.text, .left);
+            var db: [16]u8 = undefined;
+            var shown: [24]u8 = undefined;
+            ui.fonts.drawIn(.label, text.format(&shown, "{s} dB", .{fader_zig.decibels(&db, level)}), inner, theme.color.soft, .right);
+            if (ui.engaged(id, area)) ui.tooltip("Drag or scroll the level; double click for 0 dB", .{});
+            if (button.icon(ui, Panel.remove(row), .ghost, .close, metrics.send_remove / 2)) removed = k;
+            if (ui.over(Panel.remove(row))) ui.tooltip("Stop sending here", .{});
+        }
+        if (removed) |k| app.removeSend(i, k);
+
+        var count: usize = 0;
+        for (0..insert_count) |target| {
+            if (!app.project.canSend(i, target)) continue;
+            self.choices[count] = @intCast(target);
+            count += 1;
+        }
+        if (route.count == core.graph.max_sends or count == 0) return;
+        const add = at.send(route.count);
+        if (button.frame(ui, add, .ghost)) {
+            var menu: dropdown.List = .{ .owner = .mixer_send, .anchor = add };
+            for (self.choices[0..count]) |target| {
+                var name: [24]u8 = undefined;
+                menu.add(insertName(app, target, &name), .{ .dot = insertColor(app, target) });
+            }
+            app.openDropdown(menu);
+        }
+        const inner = paint.inset(add, theme.space.s);
+        icons.draw(.plus, .{ .x = inner.x, .y = add.y + (add.height - metrics.mute) / 2, .width = metrics.mute, .height = metrics.mute }, theme.color.soft);
+        ui.fonts.drawIn(.body, "Send to\u{2026}", .{ .x = inner.x + metrics.mute + theme.space.s, .y = inner.y, .width = inner.width, .height = inner.height }, theme.color.soft, .left);
     }
 
     fn drawStrip(self: *Mixer, app: *App, at: Strip, i: usize) void {

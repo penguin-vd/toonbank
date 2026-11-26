@@ -8,6 +8,8 @@ const Shared = @import("../io/sample.zig").Shared;
 const RenderGraph = graph_zig.RenderGraph;
 const ChannelParams = graph_zig.ChannelParams;
 pub const InsertParams = graph_zig.InsertParams;
+pub const Route = graph_zig.Route;
+pub const Send = graph_zig.Send;
 pub const insert_count = graph_zig.insert_count;
 const NoteEvent = graph_zig.NoteEvent;
 const max_channels = graph_zig.max_channels;
@@ -114,8 +116,9 @@ pub const Project = struct {
     /// The playlist, in no particular order; later ones are drawn on top.
     clips: std.ArrayList(Clip) = .empty,
     muted_tracks: [max_tracks]bool = @splat(false),
-    /// The mixer's master and inserts.
+    /// The mixer's master and inserts, and where each sends its output.
     inserts: [insert_count]InsertParams = @splat(.{}),
+    routes: [insert_count]Route = graph_zig.default_routes,
     /// Whether the transport plays the current pattern or the playlist.
     mode: Mode = .pattern,
     /// The file being auditioned from the browser.
@@ -154,6 +157,66 @@ pub const Project = struct {
             .insert = insert,
         });
         return self.channels.items.len - 1;
+    }
+
+    /// Whether `from`'s output reaches `to`, through any sends.
+    pub fn reaches(self: *const Project, from: usize, to: usize) bool {
+        if (from == to) return true;
+        var seen: [insert_count]bool = @splat(false);
+        return self.reachesFrom(from, to, &seen);
+    }
+
+    fn reachesFrom(self: *const Project, from: usize, to: usize, seen: *[insert_count]bool) bool {
+        if (seen[from]) return false;
+        seen[from] = true;
+        for (self.routes[from].items()) |send| {
+            if (send.target == to or self.reachesFrom(send.target, to, seen)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `from` may send to `to`: not the master's, not twice, not round in a loop.
+    pub fn canSend(self: *const Project, from: usize, to: usize) bool {
+        if (from == graph_zig.master or from == to) return false;
+        const route = self.routes[from];
+        if (route.count == graph_zig.max_sends) return false;
+        for (route.items()) |send| if (send.target == to) return false;
+        return !self.reaches(to, from);
+    }
+
+    pub fn addSend(self: *Project, from: usize, to: u8) bool {
+        if (!self.canSend(from, to)) return false;
+        const route = &self.routes[from];
+        route.sends[route.count] = .{ .target = to };
+        route.count += 1;
+        return true;
+    }
+
+    pub fn removeSend(self: *Project, from: usize, send: usize) void {
+        const route = &self.routes[from];
+        std.debug.assert(send < route.count);
+        std.mem.copyForwards(Send, route.sends[send .. route.count - 1], route.sends[send + 1 .. route.count]);
+        route.count -= 1;
+        route.sends[route.count] = .{};
+    }
+
+    /// The inserts but the master, each before every insert it sends to; null if they loop.
+    pub fn mixOrder(self: *const Project) ?[insert_count - 1]u8 {
+        var feeding: [insert_count]u8 = @splat(0);
+        for (self.routes[1..]) |route| for (route.items()) |send| {
+            feeding[send.target] += 1;
+        };
+        var order: [insert_count - 1]u8 = undefined;
+        var done: [insert_count]bool = @splat(false);
+        for (&order) |*next| {
+            const free = for (1..insert_count) |i| {
+                if (!done[i] and feeding[i] == 0) break i;
+            } else return null;
+            done[free] = true;
+            next.* = @intCast(free);
+            for (self.routes[free].items()) |send| feeding[send.target] -= 1;
+        }
+        return order;
     }
 
     fn freeInsert(self: *const Project) u8 {
@@ -195,6 +258,7 @@ pub const Project = struct {
             .current = self.current,
             .muted_tracks = self.muted_tracks,
             .inserts = self.inserts,
+            .routes = self.routes,
             .mode = self.mode,
         };
         errdefer copy.deinit();
@@ -221,6 +285,7 @@ pub const Project = struct {
         if (a.channels.items.len != b.channels.items.len or a.patterns.items.len != b.patterns.items.len) return false;
         if (a.clips.items.len != b.clips.items.len) return false;
         if (!std.meta.eql(a.inserts, b.inserts)) return false;
+        for (a.routes, b.routes) |x, y| if (!x.eql(y)) return false;
         for (a.clips.items, b.clips.items) |x, y| if (!std.meta.eql(x, y)) return false;
         for (a.channels.items, b.channels.items) |x, y| {
             if (x.slot != y.slot or x.insert != y.insert or !std.meta.eql(x.params, y.params)) return false;
@@ -374,6 +439,8 @@ pub const Project = struct {
             .bpm = self.bpm,
             .loop_ticks = loop,
             .inserts = self.inserts,
+            .routes = self.routes,
+            .order = self.mixOrder() orelse return error.RoutingLoop,
             .events = try events.toOwnedSlice(gpa),
         };
         // Nothing can fail from here, so the references can't leak.
@@ -597,4 +664,29 @@ test "a new channel plays into the first insert no channel uses" {
     try testing.expectEqual(1, project.channels.items[try project.addChannel("d", "", null)].insert);
     for (0..graph_zig.insert_count) |_| _ = try project.addChannel("e", "", null);
     try testing.expectEqual(graph_zig.master, project.channels.items[project.channels.items.len - 1].insert);
+}
+
+test "sends never loop, and mix before what they feed" {
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    try testing.expect(project.addSend(1, 2));
+    try testing.expect(project.addSend(2, 3));
+    try testing.expect(!project.addSend(3, 1)); // round in a loop
+    try testing.expect(!project.addSend(1, 2)); // twice
+    try testing.expect(!project.addSend(graph_zig.master, 4));
+    try testing.expect(project.reaches(1, 3) and !project.reaches(3, 1));
+    // 3 feeds 1, which feeds 2: mixed in that order, whatever their numbers.
+    project.routes = graph_zig.default_routes;
+    try testing.expect(project.addSend(3, 1));
+    try testing.expect(project.addSend(1, 2));
+    try testing.expect(!project.canSend(2, 3));
+    const order = project.mixOrder().?;
+    const at = struct {
+        fn f(o: []const u8, insert: u8) usize {
+            return std.mem.findScalar(u8, o, insert).?;
+        }
+    }.f;
+    try testing.expect(at(&order, 3) < at(&order, 1) and at(&order, 1) < at(&order, 2));
+    project.removeSend(1, 0); // the master
+    try testing.expectEqual(2, project.routes[1].items()[0].target);
 }
