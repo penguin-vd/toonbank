@@ -40,18 +40,24 @@ const settings: Settings = .{
     .home = "/nonexistent",
     .hidden_plugin_windows = true,
 };
+/// With `--plugin-shots` (and `--plugins`, `--shot`): pictures of the plugins' own windows,
+/// which are shown on screen for a moment to be drawn.
+var plugin_shots = false;
 /// With `--plugins DIR`, the plugin checks run with the plugins there.
 var plugin_folder: ?[]const u8 = null;
 var width: f32 = theme.window.width;
 var height: f32 = theme.window.height;
 
 pub fn main(init: std.process.Init) !void {
+    core.vst2.allowExecutableStacks(init, init.arena.allocator());
     var args = try init.minimal.args.iterateAllocator(init.arena.allocator());
     _ = args.skip();
     var shot: ?[:0]const u8 = null;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--shot")) {
             shot = args.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, arg, "--plugin-shots")) {
+            plugin_shots = true;
         } else if (std.mem.eql(u8, arg, "--plugins")) {
             plugin_folder = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--size")) {
@@ -596,7 +602,7 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     p.frames(1);
     try expect(p.app.desktop.front() == .effect, "its name opens its parameters");
     const knobs: effect_view.Layout = .init(p.content(.effect));
-    const first = for (instance.params) |param| {
+    const first = for (instance.params()) |param| {
         if (param.shown) break param;
     } else return error.NoShownParameter;
     const before = instance.value(first.id);
@@ -643,9 +649,9 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     try expect(p.app.saveProject(projects_folder ++ "/plugin.toonbank") and !p.app.unsaved(), "saved, nothing is left to save");
     // As a plugin does: its controller takes the value, then tells the host.
     instance.setValue(first.id, 0.25);
-    _ = instance.handler.vtbl.performEdit.?(&instance.handler, first.id, 0.25);
+    _ = instance.vst3.handler.vtbl.performEdit.?(&instance.vst3.handler, first.id, 0.25);
     p.frames(1);
-    try expect(instance.handler.count == 0 and p.app.unsaved(), "an edit in its window reaches the processor and asks to be saved");
+    try expect(instance.vst3.handler.count == 0 and p.app.unsaved(), "an edit in its window reaches the processor and asks to be saved");
 
     // Saved and opened again, it comes back with its parameter where it was.
     const changed = instance.value(first.id);
@@ -720,6 +726,35 @@ fn instruments(p: *Probe, project: *core.project.Project, shot: ?[:0]const u8) !
     const back = project.channels.items[index];
     try expect(back.plugin != null and back.plugin.?.instance != null, "and opens with its instrument started again");
     p.app.desktop.close(.effect);
+    if (plugin_shots) if (shot) |path| try pluginShots(p, project, path);
+}
+
+/// The plugins' own windows, shown for a moment so they draw, then kept as pictures.
+fn pluginShots(p: *Probe, project: *core.project.Project, path: [:0]const u8) !void {
+    p.app.plugin_windows.hidden = false;
+    defer p.app.plugin_windows.hidden = true;
+    var plugins_shown: [2]?*core.plugin.Plugin = .{ null, null };
+    for (project.channels.items) |channel| if (channel.plugin) |plugin| if (plugin.instance != null) {
+        plugins_shown[0] = plugin;
+    };
+    for (project.effects) |slots| for (slots) |slot| if (slot.plugin) |plugin| if (plugin.instance != null) {
+        plugins_shown[1] = plugin;
+    };
+    const stem = path[0 .. path.len - std.fs.path.extension(path).len];
+    for (plugins_shown, [_][]const u8{ "editor-instrument", "editor-effect" }) |maybe, label| {
+        const plugin = maybe orelse continue;
+        p.app.togglePluginWindow(plugin, plugin.name);
+        // Real time for the plugin's timers and its window to draw.
+        for (0..120) |_| {
+            p.frames(1);
+            std.Io.sleep(p.io, .fromMilliseconds(16), .awake) catch {};
+        }
+        var name: [512]u8 = undefined;
+        const file = try std.fmt.bufPrintSentinel(&name, "{s}-{s}.png", .{ stem, label }, 0);
+        p.app.plugin_windows.capture(plugin, file) catch |err| std.debug.print("probe: can't picture {s}: {s}\n", .{ plugin.name, @errorName(err) });
+        p.app.togglePluginWindow(plugin, plugin.name);
+        p.frames(2);
+    }
 }
 
 /// One gesture, one step to undo.

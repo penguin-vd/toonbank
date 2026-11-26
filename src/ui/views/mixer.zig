@@ -335,7 +335,7 @@ pub const Mixer = struct {
             var n: usize = 0;
             for (app.plugins.offers.items, 0..) |offer, k| {
                 if (offer.class.kind == .instrument or menu.count == dropdown.max_items) continue;
-                menu.add(offer.class.label(), .{ .hint = "VST 3", .divided = n == 0 });
+                menu.add(offer.class.label(), .{ .hint = offer.format().label(), .divided = n == 0 });
                 self.plugin_choices[n] = k;
                 n += 1;
             }

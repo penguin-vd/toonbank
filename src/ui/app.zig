@@ -54,7 +54,7 @@ pub const Settings = struct {
     /// Where which widgets are open, and the project's file, are remembered; null forgets them.
     state_path: ?[]const u8 = null,
     home: []const u8,
-    /// Where VST 3 plugins are looked for.
+    /// Where VST 3 and VST2 plugins are looked for.
     plugins: []const []const u8 = &.{},
     /// Make plugins' own windows without showing them: for the probe.
     hidden_plugin_windows: bool = false,

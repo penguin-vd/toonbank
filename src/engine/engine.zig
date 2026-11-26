@@ -10,6 +10,7 @@ const time = @import("time.zig");
 const Sampler = @import("sampler.zig").Sampler;
 const mixer_zig = @import("mixer.zig");
 const Instruments = @import("instruments.zig").Instruments;
+const Transport = @import("../plugin/types.zig").Transport;
 const Mixer = mixer_zig.Mixer;
 const graph_zig = @import("graph.zig");
 const RenderGraph = graph_zig.RenderGraph;
@@ -222,10 +223,11 @@ pub const Engine = struct {
                 if (self.instruments.nextRelease(self.tempo)) |frame| n = @intCast(@min(n, frame - self.position));
             }
             self.mixer.clear(n);
+            const transport = self.transportAt(running);
             // Before the sampler, which moves the channels' gain ramps on.
-            if (self.graph) |graph| self.instruments.render(graph, &self.mixer.buses, &self.sampler.gains, &self.sampler.routes, n);
+            if (self.graph) |graph| self.instruments.render(graph, &self.mixer.buses, &self.sampler.gains, &self.sampler.routes, n, transport);
             self.sampler.render(&self.mixer.buses, n);
-            self.mixer.mix(left[done..][0..n], right[done..][0..n]);
+            self.mixer.mix(left[done..][0..n], right[done..][0..n], transport);
             if (running) {
                 self.position += n;
                 // Notes a later graph adds behind the playhead mustn't sound late.
@@ -233,6 +235,21 @@ pub const Engine = struct {
             }
             done += n;
         }
+    }
+
+    /// Where the song is at the current frame, for the plugins.
+    pub fn transportAt(self: *const Engine, running: bool) Transport {
+        const beats = self.playheadTick() / time.ppq;
+        const bar: f64 = time.bar_ticks / time.ppq;
+        return .{
+            .bpm = self.bpm,
+            .playing = running,
+            .frame = self.position,
+            .beats = beats,
+            .bar_start = @floor(beats / bar) * bar,
+            .loop_beats = if (self.graph) |graph| @as(f64, @floatFromInt(graph.loop_ticks)) / time.ppq else 0,
+            .bar_beats = @intFromFloat(bar),
+        };
     }
 
     /// Starts the notes due at the current frame; returns the frames until the next one.

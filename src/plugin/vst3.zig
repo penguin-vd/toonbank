@@ -10,6 +10,13 @@
 
 const std = @import("std");
 const c = @import("vst3");
+const types = @import("types.zig");
+
+pub const Kind = types.Kind;
+pub const Class = types.Class;
+pub const Param = types.Param;
+pub const Note = types.Note;
+pub const Transport = types.Transport;
 
 pub const max_block = 256;
 /// Parameter changes and note events one block can carry.
@@ -148,7 +155,7 @@ const Handler = extern struct {
     edits: [max_changes]Edit = undefined,
     count: u32 = 0,
 
-    pub const Edit = extern struct { id: u32, value: f64 };
+    pub const Edit = types.Edit;
 
     const vtable: c.struct_Steinberg_Vst_IComponentHandlerVtbl = .{
         .queryInterface = query,
@@ -560,14 +567,6 @@ const Changes = extern struct {
     }
 };
 
-pub const Note = struct {
-    /// Within the block.
-    offset: u32,
-    key: u8,
-    velocity: f32,
-    on: bool,
-};
-
 const Events = extern struct {
     vtbl: *const c.struct_Steinberg_Vst_IEventListVtbl = &vtable,
     count: u32 = 0,
@@ -608,20 +607,6 @@ fn noInterface(_: ?*anyopaque, _: [*c]const u8, obj: [*c]?*anyopaque) callconv(.
 }
 
 // Modules and the plugins in them.
-
-pub const Kind = enum { effect, instrument, other };
-
-/// A plugin a module offers.
-pub const Class = struct {
-    cid: Uid,
-    name: [64]u8,
-    name_len: usize,
-    kind: Kind,
-
-    pub fn label(self: *const Class) []const u8 {
-        return self.name[0..self.name_len];
-    }
-};
 
 pub const Module = struct {
     library: std.DynLib,
@@ -674,11 +659,7 @@ pub const Module = struct {
                     kind = if (std.mem.find(u8, sub, "Instrument") != null) .instrument else if (std.mem.find(u8, sub, "Fx") != null) .effect else .other;
                 }
             }
-            var class: Class = .{ .cid = info.cid, .name = undefined, .name_len = 0, .kind = kind };
-            const name = ascii(@ptrCast(&info.name));
-            class.name_len = @min(name.len, class.name.len);
-            @memcpy(class.name[0..class.name_len], name[0..class.name_len]);
-            try self.classes.append(gpa, class);
+            try self.classes.append(gpa, .named(info.cid, ascii(@ptrCast(&info.name)), kind));
         }
     }
 
@@ -690,22 +671,6 @@ pub const Module = struct {
         self.library.close();
         self.classes.deinit(gpa);
         gpa.destroy(self);
-    }
-};
-
-/// A parameter as the plugin's controller describes it.
-pub const Param = struct {
-    id: u32,
-    name: [64]u8,
-    name_len: usize,
-    default: f64,
-    /// 0 for continuous.
-    steps: i32,
-    /// Meant to be seen and changed by the user.
-    shown: bool,
-
-    pub fn label(self: *const Param) []const u8 {
-        return self.name[0..self.name_len];
     }
 };
 
@@ -728,6 +693,8 @@ pub const Instance = struct {
     scratch: [2][max_block]f32 = undefined,
     changes: Changes = .{},
     events: Events = .{},
+    context: c.struct_Steinberg_Vst_ProcessContext = .{},
+    sample_rate: f64,
 
     /// Makes plugin `class` of `module` and readies it for stereo at `sample_rate`.
     pub fn create(gpa: std.mem.Allocator, module: *Module, class: Class, sample_rate: f64) !*Instance {
@@ -752,6 +719,7 @@ pub const Instance = struct {
             .separate = false,
             .inputs = 0,
             .has_events = false,
+            .sample_rate = sample_rate,
         };
         self.openController(module);
         errdefer self.closeController();
@@ -930,7 +898,7 @@ pub const Instance = struct {
     }
 
     /// Runs `left` and `right` through the plugin in place, with `notes` for an instrument.
-    pub fn process(self: *Instance, left: []f32, right: []f32, notes: []const Note) void {
+    pub fn process(self: *Instance, left: []f32, right: []f32, notes: []const Note, transport: Transport) void {
         std.debug.assert(left.len <= max_block and right.len == left.len);
         const frames = left.len;
         @memcpy(self.scratch[0][0..frames], left);
@@ -967,20 +935,40 @@ pub const Instance = struct {
             .outputs = &out_bus,
             .inputParameterChanges = @ptrCast(&self.changes),
             .inputEvents = if (self.has_events) @ptrCast(&self.events) else null,
+            .processContext = self.contextOf(transport),
         };
         _ = call(self.processor, "process", .{&data});
         self.changes.count = 0;
     }
-};
 
-/// The folders VST 3 plugins are installed in on Linux.
-pub fn standardFolders(gpa: std.mem.Allocator, home: []const u8) ![]const []const u8 {
-    const folders = try gpa.alloc([]const u8, 3);
-    folders[0] = try std.fs.path.join(gpa, &.{ home, ".vst3" });
-    folders[1] = try gpa.dupe(u8, "/usr/lib/vst3");
-    folders[2] = try gpa.dupe(u8, "/usr/local/lib/vst3");
-    return folders;
-}
+    fn contextOf(self: *Instance, transport: Transport) *c.struct_Steinberg_Vst_ProcessContext {
+        const flags = struct {
+            const playing = c.Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
+            const cycle = c.Steinberg_Vst_ProcessContext_StatesAndFlags_kCycleActive | c.Steinberg_Vst_ProcessContext_StatesAndFlags_kCycleValid;
+            const always = c.Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid |
+                c.Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid |
+                c.Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid |
+                c.Steinberg_Vst_ProcessContext_StatesAndFlags_kBarPositionValid |
+                c.Steinberg_Vst_ProcessContext_StatesAndFlags_kContTimeValid;
+        };
+        const context = &self.context;
+        var state: u32 = flags.always;
+        if (transport.playing) state |= flags.playing;
+        if (transport.loop_beats > 0) state |= flags.cycle;
+        context.state = state;
+        context.sampleRate = self.sample_rate;
+        context.projectTimeSamples = @intCast(transport.frame);
+        context.continousTimeSamples = @intCast(transport.frame);
+        context.projectTimeMusic = transport.beats;
+        context.barPositionMusic = transport.bar_start;
+        context.cycleStartMusic = 0;
+        context.cycleEndMusic = transport.loop_beats;
+        context.tempo = transport.bpm;
+        context.timeSigNumerator = transport.bar_beats;
+        context.timeSigDenominator = 4;
+        return context;
+    }
+};
 
 test "loads a plugin, lists its parameters, runs audio through it and keeps its state" {
     // Only with a plugin to try: TOONBANK_TEST_VST3=/path/to/Effect.vst3.
@@ -1009,7 +997,7 @@ test "loads a plugin, lists its parameters, runs audio through it and keeps its 
             @memset(&left, 0);
             @memset(&right, 0);
         }
-        instance.process(&left, &right, if (class.kind == .instrument and block == 0) &play else &.{});
+        instance.process(&left, &right, if (class.kind == .instrument and block == 0) &play else &.{}, .{ .playing = true, .frame = block * max_block });
         for (left) |x| {
             try std.testing.expect(std.math.isFinite(x));
             energy += x * x;

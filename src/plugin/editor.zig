@@ -1,11 +1,14 @@
 //! A plugin's own window, as the VST 3 interfaces see it: the plugin's view, embedded in a
 //! window of ours by its X11 id; the frame it asks to resize through; and the run loop it hangs
-//! its timers and file descriptors on, which the UI thread turns every frame. No X11 here: the
+//! its timers and file descriptors on, which the UI thread turns every frame. A VST2 editor
+//! (`vst2.Editor`) embeds the same way and is idled every frame instead. No X11 here: the
 //! window itself is the UI's (`ui/plugin_window.zig`). UI thread only.
 
 const std = @import("std");
 const c = @import("vst3");
 const vst3 = @import("vst3.zig");
+const vst2 = @import("vst2.zig");
+const plugin = @import("plugin.zig");
 
 const ok = c.Steinberg_kResultOk;
 const max_handlers = 32;
@@ -172,31 +175,95 @@ const Frame = extern struct {
 
 pub const Size = struct { width: u32, height: u32 };
 
-pub const Editor = struct {
+/// A plugin's own editor, of either format.
+pub const Editor = union(plugin.Format) {
+    vst3: *View,
+    vst2: *vst2.Editor,
+
+    /// The plugin's editor, if it has one that embeds in an X11 window.
+    pub fn open(gpa: std.mem.Allocator, instance: plugin.Instance) !Editor {
+        return switch (instance) {
+            .vst3 => |i| .{ .vst3 = try View.open(gpa, i) },
+            .vst2 => |i| .{ .vst2 = try vst2.Editor.open(gpa, i) },
+        };
+    }
+
+    /// The size the editor wants now.
+    pub fn size(self: Editor) Size {
+        return switch (self) {
+            .vst3 => |e| e.size(),
+            .vst2 => |e| blk: {
+                const s = e.size();
+                break :blk .{ .width = s.width, .height = s.height };
+            },
+        };
+    }
+
+    /// Embeds the editor in the X11 window `window`.
+    pub fn attach(self: Editor, window: usize) !void {
+        return switch (self) {
+            inline else => |e| e.attach(window),
+        };
+    }
+
+    /// A size the plugin asked for since the last call, which the window should take.
+    pub fn takeResize(self: Editor) ?Size {
+        return switch (self) {
+            .vst3 => |e| e.takeResize(),
+            .vst2 => |e| if (e.takeResize()) |s| .{ .width = s.width, .height = s.height } else null,
+        };
+    }
+
+    /// Tells the editor the window now has `to`.
+    pub fn resized(self: Editor, to: Size) void {
+        switch (self) {
+            .vst3 => |e| e.resized(to),
+            .vst2 => |e| e.resized(.{ .width = to.width, .height = to.height }),
+        }
+    }
+
+    /// Every UI frame: a VST2 editor draws and runs its timers when the host says so.
+    pub fn idle(self: Editor) void {
+        switch (self) {
+            .vst3 => {},
+            .vst2 => |e| e.idle(),
+        }
+    }
+
+    /// Before the instance goes, and before the window does.
+    pub fn close(self: Editor, gpa: std.mem.Allocator) void {
+        switch (self) {
+            inline else => |e| e.close(gpa),
+        }
+    }
+};
+
+/// A VST 3 plugin's view.
+const View = struct {
     view: *c.struct_Steinberg_IPlugView,
     frame: Frame = .{},
     attached: bool = false,
 
     /// The plugin's view, if it has one that embeds in an X11 window.
-    pub fn open(gpa: std.mem.Allocator, instance: *vst3.Instance) !*Editor {
+    fn open(gpa: std.mem.Allocator, instance: *vst3.Instance) !*View {
         const controller = instance.controller orelse return error.NoEditor;
         const view = controller.*.lpVtbl.*.createView.?(controller, "editor") orelse return error.NoEditor;
         errdefer _ = view.*.lpVtbl.*.release.?(view);
         if (view.*.lpVtbl.*.isPlatformTypeSupported.?(view, c.Steinberg_kPlatformTypeX11EmbedWindowID) != ok) return error.NoX11Editor;
-        const self = try gpa.create(Editor);
+        const self = try gpa.create(View);
         self.* = .{ .view = view };
         return self;
     }
 
     /// The size the view wants now.
-    pub fn size(self: *Editor) Size {
+    fn size(self: *View) Size {
         var rect: c.struct_Steinberg_ViewRect = .{};
         if (self.view.*.lpVtbl.*.getSize.?(self.view, &rect) != ok) return .{ .width = 400, .height = 300 };
         return .{ .width = @intCast(@max(1, rect.right - rect.left)), .height = @intCast(@max(1, rect.bottom - rect.top)) };
     }
 
     /// Embeds the view in the X11 window `window`.
-    pub fn attach(self: *Editor, window: usize) !void {
+    fn attach(self: *View, window: usize) !void {
         _ = self.view.*.lpVtbl.*.setFrame.?(self.view, @ptrCast(&self.frame));
         if (self.view.*.lpVtbl.*.attached.?(self.view, @ptrFromInt(window), c.Steinberg_kPlatformTypeX11EmbedWindowID) != ok) {
             _ = self.view.*.lpVtbl.*.setFrame.?(self.view, null);
@@ -206,7 +273,7 @@ pub const Editor = struct {
     }
 
     /// A size the plugin asked for since the last call, which the window should take.
-    pub fn takeResize(self: *Editor) ?Size {
+    fn takeResize(self: *View) ?Size {
         if (!self.frame.asked) return null;
         self.frame.asked = false;
         const r = self.frame.wanted;
@@ -214,13 +281,13 @@ pub const Editor = struct {
     }
 
     /// Tells the view the window now has `to`.
-    pub fn resized(self: *Editor, to: Size) void {
+    fn resized(self: *View, to: Size) void {
         var rect: c.struct_Steinberg_ViewRect = .{ .right = @intCast(to.width), .bottom = @intCast(to.height) };
         _ = self.view.*.lpVtbl.*.onSize.?(self.view, &rect);
     }
 
     /// Before the instance goes, and before the window does.
-    pub fn close(self: *Editor, gpa: std.mem.Allocator) void {
+    fn close(self: *View, gpa: std.mem.Allocator) void {
         if (self.attached) _ = self.view.*.lpVtbl.*.removed.?(self.view);
         _ = self.view.*.lpVtbl.*.setFrame.?(self.view, null);
         _ = self.view.*.lpVtbl.*.release.?(self.view);

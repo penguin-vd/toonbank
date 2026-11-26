@@ -28,6 +28,7 @@ zig build run -- kick.wav snare.wav --bpm 140   # the app; each sample becomes a
 zig build run -- --library DIR                  # the browser's folders for this run (repeatable)
 zig build test                                  # headless tests: model, engine, DSP, decoding
 zig build test -Dtest-vst3=DIR/Fx.vst3          # ... and the VST 3 host against a real plugin
+zig build test -Dtest-vst2=DIR/Synth.so          # ... and the VST2 host against a real plugin
 zig build probe                                 # the UI in a hidden window, no audio device
 zig build probe -- --shot ui.png                # ... and keep a picture of it
 zig build probe -- --size 980x480               # ... at another window size (this is the smallest)

@@ -174,9 +174,9 @@ pub const Channels = struct {
             for (app.plugins.offers.items, 0..) |offer, k| {
                 if (offer.class.kind != .instrument or menu.count == dropdown.max_items) continue;
                 self.choices[menu.count] = k;
-                menu.add(offer.class.label(), .{ .hint = "VST 3" });
+                menu.add(offer.class.label(), .{ .hint = offer.format().label() });
             }
-            if (menu.count == 0) menu.add("No VST 3 instruments found", .{ .enabled = false });
+            if (menu.count == 0) menu.add("No plugin instruments found", .{ .enabled = false });
             app.openDropdown(menu);
         }
         const plus = paint.inset(bar.add, theme.space.s);
@@ -263,7 +263,11 @@ pub const Channels = struct {
         const top = row.name.y + (row.name.height - title_height - detail_height) / 2;
         ui.fonts.drawIn(.strong, item.name, .{ .x = row.name.x, .y = top, .width = row.name.width, .height = title_height }, theme.color.text, .left);
         const loaded = plugin.instance != null;
-        ui.fonts.drawIn(.caption, if (loaded) "VST 3 instrument" else "Plugin not found", .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, if (loaded) theme.color.soft else theme.color.alert, .left);
+        const kind = switch (core.plugin.Format.of(plugin.bundle)) {
+            .vst3 => "VST 3 instrument",
+            .vst2 => "VST 2 instrument",
+        };
+        ui.fonts.drawIn(.caption, if (loaded) kind else "Plugin not found", .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, if (loaded) theme.color.soft else theme.color.alert, .left);
         if (ui.over(row.name)) {
             if (loaded) ui.tooltip("Double-click for its parameters, Delete to remove", .{}) else ui.tooltip("Not found: {s}", .{plugin.bundle});
         }

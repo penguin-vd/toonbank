@@ -105,6 +105,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run the headless tests");
     const test_vst3 = b.option([]const u8, "test-vst3", "A .vst3 bundle for the plugin test to load (else it is skipped)");
+    const test_vst2 = b.option([]const u8, "test-vst2", "A VST2 .so for the plugin test to load (else it is skipped)");
     const render_tests = b.createModule(.{
         .root_source_file = b.path("tests/render_test.zig"),
         .target = target,
@@ -118,9 +119,15 @@ pub fn build(b: *std.Build) void {
             .use_lld = use_lld,
         });
         const run = b.addRunArtifact(tests);
-        // A plugin for the VST 3 test to load; without it that test is skipped.
+        // Plugins for the VST 3 and VST2 tests to load; without them those tests are skipped.
         if (test_vst3) |path| {
             run.setEnvironmentVariable("TOONBANK_TEST_VST3", path);
+            run.has_side_effects = true;
+        }
+        if (test_vst2) |path| {
+            run.setEnvironmentVariable("TOONBANK_TEST_VST2", path);
+            // As `main.zig` does: old plugins ask for an executable stack.
+            run.setEnvironmentVariable("GLIBC_TUNABLES", "glibc.rtld.execstack=2");
             run.has_side_effects = true;
         }
         test_step.dependOn(&run.step);

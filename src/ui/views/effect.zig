@@ -189,10 +189,10 @@ pub const Effect = struct {
         if (self.filter.frame(ui, .{ .kind = .search, .index = 1 }, layout.search(), "Find a parameter")) self.scroll = 0;
         const wanted = self.filter.text();
         var shown: usize = 0;
-        for (instance.params) |param| shown += @intFromBool(visible(param, wanted));
+        for (instance.params()) |param| shown += @intFromBool(visible(param, wanted));
         var over_slider = false;
         var n: usize = 0;
-        for (instance.params) |param| {
+        for (instance.params()) |param| {
             if (!visible(param, wanted)) continue;
             defer n += 1;
             over_slider = over_slider or ui.over(Layout.paramSlider(paramAt(layout, n, self.scroll, shift)));
@@ -204,7 +204,7 @@ pub const Effect = struct {
         ui.pushClip(list);
         defer ui.popClip();
         n = 0;
-        for (instance.params, 0..) |param, index| {
+        for (instance.params(), 0..) |param, index| {
             if (!visible(param, wanted)) continue;
             defer n += 1;
             const row = paramAt(layout, n, self.scroll, shift);
@@ -230,7 +230,7 @@ pub const Effect = struct {
         if (shown == 0) ui.fonts.drawIn(.body, if (wanted.len > 0) "No parameter by that name." else "This plugin shows no parameters.", list, theme.color.soft, .left);
     }
 
-    fn visible(param: core.vst3.Param, wanted: []const u8) bool {
+    fn visible(param: core.plugin.Param, wanted: []const u8) bool {
         return param.shown and (wanted.len == 0 or std.ascii.findIgnoreCase(param.label(), wanted) != null);
     }
 

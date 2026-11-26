@@ -6,6 +6,7 @@ const std = @import("std");
 const graph = @import("graph.zig");
 const gain_zig = @import("gain.zig");
 const effect = @import("effect.zig");
+const Transport = @import("../plugin/types.zig").Transport;
 
 const Gain = gain_zig.Gain;
 const InsertParams = graph.InsertParams;
@@ -78,12 +79,12 @@ pub const Mixer = struct {
 
     /// Runs every insert into those it sends to, each before its targets, and the master into
     /// `left` and `right`.
-    pub fn mix(self: *Mixer, left: []f32, right: []f32) void {
+    pub fn mix(self: *Mixer, left: []f32, right: []f32, transport: Transport) void {
         const frames = left.len;
         std.debug.assert(frames <= chunk and right.len == frames);
         const master = &self.buses[0];
         for (self.order) |i| {
-            self.run(i, frames);
+            self.run(i, frames, transport);
             for (self.routes[i].items(), 0..) |send, k| {
                 const gain = &self.sends[i][k];
                 const into = &self.buses[send.target];
@@ -95,15 +96,15 @@ pub const Mixer = struct {
             }
             for (&self.sends[i]) |*gain| gain.advance(frames);
         }
-        self.run(0, frames);
+        self.run(0, frames, transport);
         @memcpy(left, master[0][0..frames]);
         @memcpy(right, master[1][0..frames]);
     }
 
     /// Runs insert `i`'s effects on its bus, then its fader and pan, and meters it.
-    fn run(self: *Mixer, i: usize, frames: usize) void {
+    fn run(self: *Mixer, i: usize, frames: usize, transport: Transport) void {
         const bus = &self.buses[i];
-        for (&self.effects[i]) |*processor| processor.process(bus[0][0..frames], bus[1][0..frames]);
+        for (&self.effects[i]) |*processor| processor.process(bus[0][0..frames], bus[1][0..frames], transport);
         const gain = &self.gains[i];
         for (0..frames) |f| {
             const g = gain.at(gain.elapsed + f + 1);

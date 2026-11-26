@@ -432,6 +432,26 @@ test "status reports the playhead and the peak" {
     try testing.expectEqual([2]f32{ 0.999, 0.999 }, status.peak);
 }
 
+test "plugins are told the tempo and where the playhead is, whatever the block size" {
+    for ([_]usize{ 64, 1000 }) |block| {
+        var rig: Rig = try .init(120);
+        defer rig.deinit();
+        try rig.send(.{ .set_tempo = 120 });
+        _ = try rig.channel(try ramp(48000, 10), &.{0});
+        try rig.play();
+        // Five beats at 24000 frames each: once round the four-beat pattern, and one more.
+        var out = try rig.render(120_000, block);
+        defer out.deinit(gpa);
+        const transport = rig.engine.transportAt(true);
+        try testing.expectEqual(@as(f64, 120), transport.bpm);
+        try testing.expectEqual(@as(u64, 120_000), transport.frame);
+        try testing.expectApproxEqAbs(@as(f64, 1), transport.beats, 1e-9);
+        try testing.expectEqual(@as(f64, 0), transport.bar_start);
+        try testing.expectEqual(@as(f64, 4), transport.loop_beats);
+        try testing.expectEqual(@as(i32, 4), transport.bar_beats);
+    }
+}
+
 test "a channel plays through its insert and the master" {
     var rig: Rig = try .init(120);
     defer rig.deinit();

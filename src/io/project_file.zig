@@ -74,7 +74,7 @@ const File = struct {
     };
 
     const SavedPlugin = struct {
-        /// The `.vst3` bundle, as a sample's path is written.
+        /// The `.vst3` bundle or VST2 `.so`, as a sample's path is written.
         bundle: []const u8,
         /// The class, as 32 hex digits.
         class: []const u8,

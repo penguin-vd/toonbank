@@ -9,7 +9,8 @@ const graph_zig = @import("graph.zig");
 const Gain = @import("gain.zig").Gain;
 const TempoMap = @import("time.zig").TempoMap;
 const chunk = @import("mixer.zig").chunk;
-const vst3 = @import("../plugin/vst3.zig");
+const Note = @import("../plugin/types.zig").Note;
+const Transport = @import("../plugin/types.zig").Transport;
 
 const RenderGraph = graph_zig.RenderGraph;
 const slot_count = graph_zig.slot_count;
@@ -30,11 +31,11 @@ const Sounding = struct {
 pub const Instruments = struct {
     sounding: [max_notes]Sounding = undefined,
     count: usize = 0,
-    pending: [slot_count][max_pending]vst3.Note = undefined,
+    pending: [slot_count][max_pending]Note = undefined,
     pending_count: [slot_count]u8 = @splat(0),
     buffer: [2][chunk]f32 = undefined,
 
-    fn queue(self: *Instruments, slot: u8, note: vst3.Note) void {
+    fn queue(self: *Instruments, slot: u8, note: Note) void {
         const n = self.pending_count[slot];
         if (n == max_pending) return;
         self.pending[slot][n] = note;
@@ -117,6 +118,7 @@ pub const Instruments = struct {
         gains: *const [slot_count]Gain,
         routes: *const [slot_count]u8,
         frames: usize,
+        transport: Transport,
     ) void {
         for (graph.slots, 0..) |slot, s| {
             const plugin = slot.plugin orelse continue;
@@ -128,7 +130,7 @@ pub const Instruments = struct {
             const right = self.buffer[1][0..frames];
             @memset(left, 0);
             @memset(right, 0);
-            instance.process(left, right, self.pending[s][0..self.pending_count[s]]);
+            instance.process(left, right, self.pending[s][0..self.pending_count[s]], transport);
             self.pending_count[s] = 0;
             const bus = &buses[routes[s]];
             const gain = gains[s];

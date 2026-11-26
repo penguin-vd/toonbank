@@ -20,7 +20,7 @@ const usage =
     \\
     \\  --bpm <tempo>    tempo, 10 to 522 (default 120, or the project's)
     \\  --library <dir>  a folder for the browser, instead of the config file's; repeatable
-    \\  --plugins <dir>  a folder of VST 3 plugins, instead of the usual ones; repeatable
+    \\  --plugins <dir>  a folder of VST 3 and VST 2 plugins, instead of the usual ones; repeatable
     \\  --play           start playing right away
     \\  --no-connect     don't connect to the system playback ports
     \\  --help           print this
@@ -66,9 +66,26 @@ const Options = struct {
     }
 };
 
+/// `toonbank --describe-vst2 PATH`: says what the VST2 plugin at PATH is, for the plugin scan,
+/// which asks in a process of its own in case the plugin crashes. Ends the process.
+fn describeVst2(init: std.process.Init, arena: std.mem.Allocator) !void {
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len != 3 or !std.mem.eql(u8, args[1], "--describe-vst2")) return;
+    const path = args[2];
+    const module = core.vst2.Module.open(arena, path) catch std.process.exit(core.plugin.not_a_plugin);
+    const class = (module.describe(path) catch std.process.exit(core.plugin.not_a_plugin)) orelse std.process.exit(core.plugin.not_a_plugin);
+    var buffer: [256]u8 = undefined;
+    const line = try core.plugin.describeLine(&buffer, class);
+    try std.Io.File.stdout().writeStreamingAll(init.io, line);
+    // Not `module.close`: some plugins leave threads behind that a closed library would crash.
+    std.process.exit(0);
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
+    core.vst2.allowExecutableStacks(init, arena);
+    try describeVst2(init, arena);
 
     var args = try init.minimal.args.iterateAllocator(arena);
     _ = args.skip();
@@ -97,9 +114,11 @@ pub fn main(init: std.process.Init) !void {
         .projects = .{ .config = config },
         .state_path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(config) orelse ".", core.state.file_name }),
         .home = home,
-        .plugins = if (options.plugins.items.len > 0) options.plugins.items else try core.vst3.standardFolders(arena, home),
+        .plugins = if (options.plugins.items.len > 0) options.plugins.items else try core.plugin.standardFolders(arena, home),
     });
     defer app.deinit();
+    // VST2 plugins are scanned by this same program, in a process of its own.
+    app.plugins.describer = "/proc/self/exe";
 
     if (options.project) |path| {
         app.openProject(absolute(init.io, arena, path));

@@ -3,12 +3,13 @@
 //! the audio thread.
 //!
 //! The shape follows the processor interface in ARCHITECTURE.md (parameters by index, stereo
-//! in place); a VST 3 plugin is one more kind, whose parameters live in the plugin itself.
+//! in place); a plugin (VST 3 or VST2) is one more kind, whose parameters live in the plugin itself.
 
 const std = @import("std");
 const biquad = @import("../dsp/biquad.zig");
 const compressor_zig = @import("../dsp/compressor.zig");
 pub const Plugin = @import("../plugin/plugin.zig").Plugin;
+const Transport = @import("../plugin/types.zig").Transport;
 
 /// Effects per insert.
 pub const max_effects = 5;
@@ -142,14 +143,15 @@ pub const Processor = struct {
         }
     }
 
-    pub fn process(self: *Processor, left: []f32, right: []f32) void {
+    /// `transport` is for plugins that follow the song.
+    pub fn process(self: *Processor, left: []f32, right: []f32, transport: Transport) void {
         if (!self.settings.enabled) return;
         switch (self.settings.kind) {
             .none => {},
             .eq => self.eq.process(left, right),
             .compressor => self.compressor.process(left, right),
             // One that couldn't be made lets the sound through.
-            .plugin => if (self.settings.plugin.?.instance) |instance| instance.process(left, right, &.{}),
+            .plugin => if (self.settings.plugin.?.instance) |instance| instance.process(left, right, &.{}, transport),
         }
     }
 
@@ -194,13 +196,13 @@ test "an equalizer at rest and a disabled effect leave the sound alone" {
     processor.configure(.init(.eq), 48000);
     var left = [_]f32{ 0.5, -0.25, 0.125, 0 };
     var right = left;
-    processor.process(&left, &right);
+    processor.process(&left, &right, .{});
     for (left, [_]f32{ 0.5, -0.25, 0.125, 0 }) |got, was| try std.testing.expectApproxEqAbs(was, got, 1e-5);
 
     var off: Settings = .init(.compressor);
     off.values[4] = 12;
     off.enabled = false;
     processor.configure(off, 48000);
-    processor.process(&left, &right);
+    processor.process(&left, &right, .{});
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), left[0], 1e-5);
 }
