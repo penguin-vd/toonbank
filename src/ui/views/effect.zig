@@ -12,6 +12,7 @@ const knob = @import("../components/knob.zig");
 const slider = @import("../components/slider.zig").slider;
 const button = @import("../components/button.zig");
 const icons = @import("../icons.zig");
+const TextField = @import("../components/text_field.zig").TextField;
 const mixer = @import("mixer.zig");
 const ui_zig = @import("../ui.zig");
 const App = @import("../app.zig").App;
@@ -51,6 +52,14 @@ pub const Layout = struct {
         return .{ .x = self.content.x + self.content.width - metrics.window_button, .y = beside.y, .width = metrics.window_button, .height = beside.height };
     }
 
+    /// Filters a plugin's parameters by name: between the switch and the window button.
+    pub fn search(self: Layout) Rect {
+        const beside = self.power();
+        const x = beside.x + beside.width + metrics.gap;
+        const end = self.window().x - metrics.gap;
+        return .{ .x = x, .y = beside.y, .width = @max(0, end - x), .height = beside.height };
+    }
+
     /// Where a plugin's parameters are listed: below the switch.
     pub fn params(self: Layout) Rect {
         const top = self.power().y + metrics.power_height + metrics.gap;
@@ -88,6 +97,8 @@ pub const Effect = struct {
     instrument: ?u8 = null,
     /// How far a plugin's parameters are scrolled.
     scroll: f32 = 0,
+    /// Shows only the plugin parameters whose name holds it.
+    filter: TextField = .{},
 
     /// Whether the effect shown is still there.
     pub fn valid(self: Effect, app: *const App) ?Target {
@@ -175,12 +186,14 @@ pub const Effect = struct {
             ui.fonts.drawIn(.body, text.format(&buffer, "Not loaded: {s}", .{plugin.bundle}), list, theme.color.alert, .left);
             return;
         };
+        if (self.filter.frame(ui, .{ .kind = .search, .index = 1 }, layout.search(), "Find a parameter")) self.scroll = 0;
+        const wanted = self.filter.text();
         var shown: usize = 0;
-        for (instance.params) |param| shown += @intFromBool(param.shown);
+        for (instance.params) |param| shown += @intFromBool(visible(param, wanted));
         var over_slider = false;
         var n: usize = 0;
         for (instance.params) |param| {
-            if (!param.shown) continue;
+            if (!visible(param, wanted)) continue;
             defer n += 1;
             over_slider = over_slider or ui.over(Layout.paramSlider(paramAt(layout, n, self.scroll, shift)));
         }
@@ -192,7 +205,7 @@ pub const Effect = struct {
         defer ui.popClip();
         n = 0;
         for (instance.params, 0..) |param, index| {
-            if (!param.shown) continue;
+            if (!visible(param, wanted)) continue;
             defer n += 1;
             const row = paramAt(layout, n, self.scroll, shift);
             if (row.y + row.height < list.y or row.y > list.y + list.height) continue;
@@ -214,7 +227,11 @@ pub const Effect = struct {
             const written = instance.display(&value, param.id, instance.value(param.id));
             ui.fonts.drawIn(.label, written, .{ .x = row.x + row.width - metrics.param_value_width, .y = row.y, .width = metrics.param_value_width, .height = row.height }, theme.color.soft, .right);
         }
-        if (shown == 0) ui.fonts.drawIn(.body, "This plugin shows no parameters.", list, theme.color.soft, .left);
+        if (shown == 0) ui.fonts.drawIn(.body, if (wanted.len > 0) "No parameter by that name." else "This plugin shows no parameters.", list, theme.color.soft, .left);
+    }
+
+    fn visible(param: core.vst3.Param, wanted: []const u8) bool {
+        return param.shown and (wanted.len == 0 or std.ascii.findIgnoreCase(param.label(), wanted) != null);
     }
 
     /// "Window": opens the plugin's own editor, or closes it.

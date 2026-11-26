@@ -606,6 +606,14 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     p.frames(2);
     try expect(instance.value(first.id) != before, "a slider changes the plugin's parameter");
 
+    // A search narrows the list.
+    p.click(knobs.search());
+    p.typeText("zzzz");
+    try expect(p.app.effect.filter.len == 4, "the search takes what is typed");
+    p.frame(.{ .escape = true });
+    p.frame(.{ .escape = true });
+    try expect(p.app.effect.filter.len == 0, "and Escape clears it");
+
     // Its own window: made here without showing it, its editor embedded, its timers running.
     p.pause();
     p.app.message_len = 0;

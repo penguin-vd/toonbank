@@ -642,6 +642,7 @@ pub const App = struct {
         self.effect.target = .{ .insert = insert, .slot = slot };
         self.effect.instrument = null;
         self.effect.scroll = 0;
+        self.effect.filter.clear();
         if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
     }
 
@@ -822,6 +823,7 @@ pub const App = struct {
         self.effect.target = null;
         self.effect.instrument = self.project.channels.items[index].slot;
         self.effect.scroll = 0;
+        self.effect.filter.clear();
         if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
     }
 
