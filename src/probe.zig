@@ -956,6 +956,22 @@ fn pianoTools(p: *Probe, project: *core.project.Project) !void {
     p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), @backingInt(piano.EditItem.select_all)));
     p.frames(1);
     try expect(notes.count(project, .selected) == 8, "the menu does what the keys do");
+
+    // The tools: chop from the menu, glue with Ctrl+G, flip with Alt+F twice.
+    const before = notes.count(project, .all);
+    p.pause();
+    p.click(piano.Bar.init(p.rect(.piano)).edit);
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), @backingInt(piano.EditItem.chop)));
+    p.frames(1);
+    try expect(notes.count(project, .all) > before and notes.count(project, .selected) == notes.count(project, .all), "chop cuts the selection into steps");
+    p.frame(.{ .ctrl = true, .command = .glue });
+    try expect(notes.count(project, .all) <= before, "glue joins them again");
+    const first_tick = project.notes(0)[0].tick;
+    p.frame(.{ .alt = true, .alt_letter = 'f' });
+    try expect(project.notes(0)[0].tick != first_tick, "Alt+F flips the selection");
+    p.frame(.{ .alt = true, .alt_letter = 'f' });
+    try expect(project.notes(0)[0].tick == first_tick, "and back");
+    p.pause();
     p.frame(.{ .escape = true });
     p.typeText("p");
     p.click(p.roll().laneToggle());
@@ -1045,6 +1061,12 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.click(p.app.piano.snapButton(&p.app.ui, p.rect(.piano)));
     p.mouse = paint.middleOf(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 8));
     p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-snap.png", .{stem}, 0);
+    p.frame(.{});
+    p.frame(.{ .escape = true });
+    // And the edit menu.
+    p.click(piano.Bar.init(p.rect(.piano)).edit);
+    p.mouse = paint.middleOf(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), @backingInt(piano.EditItem.strum)));
+    p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-edit.png", .{stem}, 0);
     p.frame(.{});
     p.frame(.{ .escape = true });
     p.click(window.closeButton(p.rect(.piano)));

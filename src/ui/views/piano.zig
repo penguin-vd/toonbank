@@ -216,6 +216,14 @@ pub const EditItem = enum {
     duplicate,
     select_all,
     delete,
+    // The tools: on the selection, or on every note when none is selected.
+    quantize,
+    strum,
+    arpeggio,
+    chop,
+    glue,
+    flip,
+    randomize,
 
     fn label(self: EditItem) []const u8 {
         return switch (self) {
@@ -225,6 +233,13 @@ pub const EditItem = enum {
             .duplicate => "Duplicate",
             .select_all => "Select all",
             .delete => "Delete",
+            .quantize => "Quantize",
+            .strum => "Strum",
+            .arpeggio => "Arpeggio",
+            .chop => "Chop",
+            .glue => "Glue",
+            .flip => "Flip",
+            .randomize => "Randomize",
         };
     }
 
@@ -236,7 +251,31 @@ pub const EditItem = enum {
             .duplicate => "Ctrl+B",
             .select_all => "Ctrl+A",
             .delete => "Del",
+            .quantize => "Alt+Q",
+            .strum => "Alt+S",
+            .arpeggio => "Alt+A",
+            .chop => "Alt+U",
+            .glue => "Ctrl+G",
+            .flip => "Alt+F",
+            .randomize => "Alt+R",
         };
+    }
+
+    /// The letter that does it with Alt.
+    fn altLetter(self: EditItem) ?u8 {
+        return switch (self) {
+            .quantize => 'q',
+            .strum => 's',
+            .arpeggio => 'a',
+            .chop => 'u',
+            .flip => 'f',
+            .randomize => 'r',
+            else => null,
+        };
+    }
+
+    fn isTool(self: EditItem) bool {
+        return @backingInt(self) >= @backingInt(EditItem.quantize);
     }
 };
 
@@ -353,6 +392,12 @@ pub const Piano = struct {
         return snaps[self.snap_index].ticks;
     }
 
+    /// What chop and arpeggio cut by: the snap, or a step without one.
+    fn pieceTicks(self: *const Piano) u32 {
+        const step = self.snapTicks();
+        return if (step > 1) step else ppq / 4;
+    }
+
     pub fn noteRect(self: *const Piano, grid: Rect, note: Note) Rect {
         const x = self.xOf(grid, note.tick);
         return .{
@@ -427,11 +472,16 @@ pub const Piano = struct {
             const notes = app.project.notes(index);
             const selection = edits.anySelected(notes);
             var list: dropdown.List = .{ .owner = .piano_edit, .anchor = bar.edit, .width = theme.dropdown.wide };
-            for (std.enums.values(EditItem)) |item| list.add(item.label(), .{ .hint = item.keys(), .enabled = switch (item) {
-                .cut, .copy, .duplicate, .delete => selection,
-                .paste => self.clipboard.items.len > 0,
-                .select_all => notes.len > 0,
-            } });
+            for (std.enums.values(EditItem)) |item| list.add(item.label(), .{
+                .hint = item.keys(),
+                .divided = item == .quantize,
+                .enabled = switch (item) {
+                    .cut, .copy, .duplicate, .delete => selection,
+                    .paste => self.clipboard.items.len > 0,
+                    .select_all => notes.len > 0,
+                    else => notes.len > 0,
+                },
+            });
             app.openDropdown(list);
         }
         if (bar.pattern.width >= metrics.pattern_min) {
@@ -440,13 +490,17 @@ pub const Piano = struct {
         }
     }
 
-    /// The keys the piano roll takes while it is in front: the tools' letters, Escape to
-    /// deselect, Delete, and the arrows to move the selection (with Shift by bars or octaves).
+    /// The keys the piano roll takes while it is in front: the tools' letters, Alt with the Edit
+    /// menu's tools, Escape to deselect, Delete, and the arrows to move the selection (with Shift
+    /// by bars or octaves).
     pub fn keyboard(self: *Piano, app: *App) void {
         const in = app.ui.input;
         const index = app.pianoChannel() orelse return;
-        if (!in.ctrl) for (in.characters()) |c| for (tools) |tool| {
+        if (!in.ctrl and !in.alt) for (in.characters()) |c| for (tools) |tool| {
             if (c == tool.key() or c == std.ascii.toUpper(tool.key())) self.tool = tool;
+        };
+        if (in.alt_letter) |letter| if (self.drag == null) for (std.enums.values(EditItem)) |item| {
+            if (item.altLetter() == letter) self.editItem(app, item);
         };
         if (self.drag != null) return;
         const notes = app.project.notes(index);
@@ -472,6 +526,7 @@ pub const Piano = struct {
             .copy => .copy,
             .paste => .paste,
             .duplicate => .duplicate,
+            .glue => .glue,
             else => return,
         });
     }
@@ -501,8 +556,24 @@ pub const Piano = struct {
                 break :blk false;
             },
             .delete => edits.deleteSelected(app.project, index),
+            .quantize => edits.quantize(notes, self.snapTicks()),
+            .flip => edits.flip(notes),
+            .glue => edits.glue(app.project, index),
+            .randomize => blk: {
+                var prng: std.Random.DefaultPrng = .init(@bitCast(app.ui.input.time));
+                break :blk edits.randomize(notes, prng.random());
+            },
+            .strum, .chop, .arpeggio => (switch (item) {
+                .strum => edits.strum(app.project, index),
+                .chop => edits.chop(app.project, index, self.pieceTicks()),
+                else => edits.arpeggiate(app.project, index, self.pieceTicks()),
+            }) catch |err| blk: {
+                app.fail("Can't {s}: {s}", .{ item.label(), @errorName(err) });
+                break :blk false;
+            },
         };
         if (changed) app.dirty = true;
+        if (item.isTool() and !changed) app.notify("{s}: nothing to change", .{item.label()});
     }
 
     /// Pressing and dragging along the ruler moves the pattern's playhead.

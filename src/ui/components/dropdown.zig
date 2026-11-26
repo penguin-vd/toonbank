@@ -26,6 +26,8 @@ pub const Item = struct {
     /// A channel's colour, as a dot before the label.
     dot: ?rl.Color = null,
     enabled: bool = true,
+    /// A line above it, between groups.
+    divided: bool = false,
 
     pub fn label(self: *const Item) []const u8 {
         return self.label_buffer[0..self.label_len];
@@ -43,9 +45,9 @@ pub const List = struct {
     width: f32 = metrics.width,
 
     /// Adds an item; past `max_items` they are left out.
-    pub fn add(self: *List, label: []const u8, extra: struct { hint: [:0]const u8 = "", dot: ?rl.Color = null, enabled: bool = true }) void {
+    pub fn add(self: *List, label: []const u8, extra: struct { hint: [:0]const u8 = "", dot: ?rl.Color = null, enabled: bool = true, divided: bool = false }) void {
         if (self.count == max_items) return;
-        var item: Item = .{ .hint = extra.hint, .dot = extra.dot, .enabled = extra.enabled };
+        var item: Item = .{ .hint = extra.hint, .dot = extra.dot, .enabled = extra.enabled, .divided = extra.divided };
         item.label_len = @min(label.len, item.label_buffer.len);
         @memcpy(item.label_buffer[0..item.label_len], label[0..item.label_len]);
         self.items[self.count] = item;
@@ -84,6 +86,7 @@ pub const List = struct {
         var picked: ?usize = null;
         for (self.items[0..self.count], 0..) |*item, n| {
             const line = row(area, n);
+            if (item.divided) paint.fill(.{ .x = line.x + metrics.text_pad / 2, .y = line.y, .width = line.width - metrics.text_pad, .height = 1 }, theme.color.line);
             if (item.enabled and ui.over(line)) paint.rounded(line, theme.radius.small, theme.color.hover);
             var label = paint.inset(line, metrics.text_pad);
             if (item.dot) |color| {

@@ -37,6 +37,8 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - Piano roll, round 2: the lane sets velocity, pan or fine pitch, picked on its bar, and a right
   drag puts them back; the other channels' notes show faintly behind the channel's own; Ctrl and
   the wheel over the keys zoom their height.
+- Piano roll, round 3: quantize, strum, arpeggio, chop, glue, flip and randomize in the Edit
+  menu, with Alt+Q, S, A, U, F, R and Ctrl+G. They work on the selection, or on every note.
 - The browser is always open: no close button and no switch in the dock. The project last open
   opens again at the start, unless the command line names a project or samples.
 - A step in the channel rack is a note on C5 in the piano roll, editable like any other. Projects
@@ -58,6 +60,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - No scale highlighting or chord stamps in the piano roll: the owner doesn't use them.
 - A widget opens at its default size each time, rather than as it was last resized: simpler, and
   the owner didn't need it.
+- The Edit menu's tools act at once, measured by the snap (quantize, chop, arpeggio), rather than
+  through a dialog of settings as in FL Studio: with undo, trying one costs nothing. Randomize
+  loosens velocity and timing a little rather than making up notes.
 - The piano roll's lane has no Release yet, though the design shows one: the sampler has no
   release per note to set.
 - Widgets are refined one at a time, when they start to matter; the playlist's tools and colours

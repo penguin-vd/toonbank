@@ -509,7 +509,7 @@ pub const App = struct {
             .undo => self.undo(),
             .redo => self.redo(),
             // Editing belongs to the piano roll while it is in front.
-            .select_all, .cut, .copy, .paste, .duplicate => if (self.desktop.front() == .piano and self.ui.focus.kind == .none) {
+            .select_all, .cut, .copy, .paste, .duplicate, .glue => if (self.desktop.front() == .piano and self.ui.focus.kind == .none) {
                 self.piano.command(self, which);
             },
         }

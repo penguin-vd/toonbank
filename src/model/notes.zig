@@ -149,6 +149,197 @@ pub fn slice(project: *Project, index: usize, tick: u32, from: u8, to: u8) !bool
     return changed;
 }
 
+// The tools in the Edit menu. Each works on the selection, or on every note when none is
+// selected.
+
+/// How far apart a strum spreads a chord's notes: a 128th.
+pub const strum_step = ppq / 32;
+/// The shortest piece a chop or an arpeggio makes: a 64th.
+pub const min_piece = ppq / 16;
+
+fn takes(note: Note, all: bool) bool {
+    return all or note.selected;
+}
+
+/// Moves each note's start to the nearest multiple of `step`.
+pub fn quantize(notes: []Note, step: u32) bool {
+    if (step <= 1) return false;
+    const all = !anySelected(notes);
+    var changed = false;
+    for (notes) |*note| {
+        if (!takes(note.*, all)) continue;
+        const at = @min((note.tick + step / 2) / step * step, max_ticks - note.length);
+        if (at == note.tick) continue;
+        note.tick = at;
+        changed = true;
+    }
+    return changed;
+}
+
+/// Cuts each note into pieces `step` long.
+pub fn chop(project: *Project, index: usize, step: u32) !bool {
+    const piece = @max(step, min_piece);
+    const all = !anySelected(project.notes(index));
+    const count = project.notes(index).len;
+    var changed = false;
+    for (0..count) |i| {
+        const original = project.notes(index)[i];
+        if (!takes(original, all) or original.length <= piece) continue;
+        const end = original.tick + original.length;
+        project.notes(index)[i].length = piece;
+        project.notes(index)[i].one_shot = false;
+        var at = original.tick + piece;
+        while (at < end) : (at += piece) {
+            var next = original;
+            next.tick = at;
+            next.length = @min(piece, end - at);
+            next.one_shot = false;
+            _ = try project.addNote(index, next);
+        }
+        changed = true;
+    }
+    return changed;
+}
+
+/// Joins notes on the same key that touch or overlap into one.
+pub fn glue(project: *Project, index: usize) bool {
+    const all = !anySelected(project.notes(index));
+    var changed = false;
+    outer: while (true) {
+        const notes = project.notes(index);
+        for (notes, 0..) |*first, i| {
+            if (!takes(first.*, all)) continue;
+            for (notes, 0..) |next, j| {
+                if (j == i or !takes(next, all) or next.key != first.key) continue;
+                if (next.tick < first.tick or next.tick > first.tick + first.length) continue;
+                if (next.tick == first.tick and j < i) continue; // the earlier one takes the other
+                first.length = @max(first.tick + first.length, next.tick + next.length) - first.tick;
+                first.one_shot = false;
+                project.removeNote(index, j);
+                changed = true;
+                continue :outer;
+            }
+        }
+        return changed;
+    }
+}
+
+/// Takes the chords (notes starting together) out of the pattern, in order of start and key.
+fn takeChords(project: *Project, index: usize, out: *std.ArrayList(Note)) !void {
+    const all = !anySelected(project.notes(index));
+    var n = project.notes(index).len;
+    while (n > 0) {
+        n -= 1;
+        const notes = project.notes(index);
+        if (!takes(notes[n], all)) continue;
+        // A partner may already have been taken out.
+        const chord = for (notes, 0..) |other, i| {
+            if (i != n and takes(other, all) and other.tick == notes[n].tick) break true;
+        } else for (out.items) |taken| {
+            if (taken.tick == notes[n].tick) break true;
+        } else false;
+        if (!chord) continue;
+        try out.append(project.gpa, notes[n]);
+        project.removeNote(index, n);
+    }
+    std.mem.sort(Note, out.items, {}, struct {
+        fn lower(_: void, a: Note, b: Note) bool {
+            return if (a.tick != b.tick) a.tick < b.tick else a.key < b.key;
+        }
+    }.lower);
+}
+
+/// The notes of `sorted` from `start` that begin together.
+fn chordAt(sorted: []const Note, start: usize) []const Note {
+    var end = start + 1;
+    while (end < sorted.len and sorted[end].tick == sorted[start].tick) end += 1;
+    return sorted[start..end];
+}
+
+/// Spreads each chord upwards: every next key starts a 128th later, ending where it did.
+pub fn strum(project: *Project, index: usize) !bool {
+    var chords: std.ArrayList(Note) = .empty;
+    defer chords.deinit(project.gpa);
+    try takeChords(project, index, &chords);
+    var at: usize = 0;
+    while (at < chords.items.len) {
+        const chord = chordAt(chords.items, at);
+        for (chord, 0..) |note, k| {
+            var strummed = note;
+            const by = @min(@as(u32, @intCast(k)) * strum_step, note.length -| min_piece);
+            strummed.tick += by;
+            strummed.length -= by;
+            _ = try project.addNote(index, strummed);
+        }
+        at += chord.len;
+    }
+    return chords.items.len > 0;
+}
+
+/// Plays each chord as its keys one after another, upwards, `step` apart, for as long as it lasted.
+pub fn arpeggiate(project: *Project, index: usize, step: u32) !bool {
+    const piece = @max(step, min_piece);
+    var chords: std.ArrayList(Note) = .empty;
+    defer chords.deinit(project.gpa);
+    try takeChords(project, index, &chords);
+    var at: usize = 0;
+    while (at < chords.items.len) {
+        const chord = chordAt(chords.items, at);
+        var end: u32 = 0;
+        for (chord) |note| end = @max(end, note.tick + note.length);
+        var tick = chord[0].tick;
+        var k: usize = 0;
+        while (tick < end) : ({
+            tick += piece;
+            k += 1;
+        }) {
+            var played = chord[k % chord.len];
+            played.tick = tick;
+            played.length = @min(piece, end - tick);
+            played.one_shot = false;
+            _ = try project.addNote(index, played);
+        }
+        at += chord.len;
+    }
+    return chords.items.len > 0;
+}
+
+/// Mirrors the notes in time: the last plays first.
+pub fn flip(notes: []Note) bool {
+    const all = !anySelected(notes);
+    var bounds: Bounds = .{};
+    for (notes) |note| {
+        if (!takes(note, all)) continue;
+        bounds.first = @min(bounds.first, note.tick);
+        bounds.end = @max(bounds.end, note.tick + note.length);
+    }
+    if (bounds.empty()) return false;
+    var changed = false;
+    for (notes) |*note| {
+        if (!takes(note.*, all)) continue;
+        const at = bounds.first + bounds.end - (note.tick + note.length);
+        if (at != note.tick) changed = true;
+        note.tick = at;
+    }
+    return changed;
+}
+
+/// Loosens the notes a little, as played by hand: velocity by up to 15% and the start by up to
+/// a 192nd, either way.
+pub fn randomize(notes: []Note, random: std.Random) bool {
+    const all = !anySelected(notes);
+    const nudge = ppq / 48;
+    var changed = false;
+    for (notes) |*note| {
+        if (!takes(note.*, all)) continue;
+        note.velocity = std.math.clamp(note.velocity + (random.float(f32) * 2 - 1) * 0.15, 0.05, 1);
+        const by = random.intRangeAtMost(i64, -nudge, nudge);
+        note.tick = @intCast(std.math.clamp(@as(i64, note.tick) + by, 0, max_ticks - note.length));
+        changed = true;
+    }
+    return changed;
+}
+
 const testing = std.testing;
 
 fn testProject() !Project {
@@ -211,4 +402,78 @@ test "a slice cuts the notes it crosses in two" {
     try testing.expectEqual(3 * ppq / 4, notes[3].length);
     try testing.expect(!notes[1].one_shot and !notes[3].one_shot);
     try testing.expect(!try slice(&project, 0, 0, 60, 64)); // on an edge: nothing to cut
+}
+
+test "quantize moves starts to the grid, the selection's or else all" {
+    var project = try testProject();
+    defer project.deinit();
+    const notes = project.notes(0);
+    notes[0].tick = 200;
+    notes[1].tick = ppq + 300;
+    try testing.expect(quantize(notes, ppq / 4));
+    try testing.expectEqual(ppq / 4, notes[0].tick);
+    try testing.expectEqual(ppq + 300, notes[1].tick); // not selected
+    selectAll(notes, false);
+    try testing.expect(quantize(notes, ppq / 4));
+    try testing.expectEqual(ppq + ppq / 4, notes[1].tick);
+    try testing.expect(!quantize(notes, ppq / 4));
+}
+
+test "chop cuts notes into pieces, and glue joins them again" {
+    var project = try testProject();
+    defer project.deinit();
+    selectAll(project.notes(0), false);
+    project.notes(0)[0].selected = true; // a beat long
+    try testing.expect(try chop(&project, 0, ppq / 4));
+    try testing.expectEqual(6, project.notes(0).len);
+    try testing.expectEqual(ppq / 4, project.notes(0)[0].length);
+    try testing.expectEqual(3 * ppq / 4, project.notes(0)[5].tick);
+    try testing.expect(project.notes(0)[5].selected);
+    try testing.expect(glue(&project, 0));
+    try testing.expectEqual(3, project.notes(0).len);
+    try testing.expectEqual(ppq, project.notes(0)[0].length);
+    try testing.expect(!glue(&project, 0));
+}
+
+test "strum spreads a chord and arpeggio plays it in turn" {
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    _ = try project.addChannel("c", "", null);
+    for ([_]u8{ 67, 60, 64 }) |key| _ = try project.addNote(0, .{ .tick = 0, .length = ppq, .key = key });
+    _ = try project.addNote(0, .{ .tick = 2 * ppq, .length = ppq, .key = 72 }); // alone: left be
+    try testing.expect(try strum(&project, 0));
+    var notes = project.notes(0);
+    try testing.expectEqual(4, notes.len);
+    for (notes) |note| {
+        if (note.key == 60) try testing.expectEqual(0, note.tick);
+        if (note.key == 64) try testing.expectEqual(strum_step, note.tick);
+        if (note.key == 67) try testing.expect(note.tick == 2 * strum_step and note.tick + note.length == ppq);
+        if (note.key == 72) try testing.expectEqual(2 * ppq, note.tick);
+    }
+
+    for (project.notes(0)) |*note| if (note.key != 72) {
+        note.length = ppq;
+        note.tick = 0;
+    };
+    try testing.expect(try arpeggiate(&project, 0, ppq / 4));
+    notes = project.notes(0);
+    try testing.expectEqual(5, notes.len); // four pieces in the beat, and the lone note
+    var keys: [4]u8 = undefined;
+    for (notes) |note| if (note.key != 72) {
+        keys[note.tick / (ppq / 4)] = note.key;
+    };
+    try testing.expectEqualSlices(u8, &.{ 60, 64, 67, 60 }, &keys);
+}
+
+test "flip mirrors in time, randomize stays in bounds" {
+    var project = try testProject();
+    defer project.deinit();
+    const notes = project.notes(0);
+    // The selection: a beat from 0, half a beat from 2 beats.
+    try testing.expect(flip(notes));
+    try testing.expectEqual(3 * ppq / 2, notes[0].tick);
+    try testing.expectEqual(0, notes[2].tick);
+    var prng: std.Random.DefaultPrng = .init(7);
+    try testing.expect(randomize(notes, prng.random()));
+    for (notes) |note| try testing.expect(note.velocity >= 0.05 and note.velocity <= 1 and note.tick + note.length <= max_ticks);
 }

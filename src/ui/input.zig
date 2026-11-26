@@ -1,9 +1,10 @@
 //! What the UI reacts to, as plain data, so the probe can make it up.
 
+const std = @import("std");
 const rl = @import("raylib");
 
 /// A shortcut with Ctrl.
-pub const Command = enum { new, open, save, save_as, undo, redo, select_all, cut, copy, paste, duplicate };
+pub const Command = enum { new, open, save, save_as, undo, redo, select_all, cut, copy, paste, duplicate, glue };
 
 pub const Input = struct {
     mouse: rl.Vector2 = .{ .x = -1, .y = -1 },
@@ -17,6 +18,9 @@ pub const Input = struct {
     wheel_x: f32 = 0,
     ctrl: bool = false,
     shift: bool = false,
+    alt: bool = false,
+    /// A letter pressed with Alt, in lower case.
+    alt_letter: ?u8 = null,
     space: bool = false,
     home: bool = false,
     delete: bool = false,
@@ -46,6 +50,7 @@ pub const Input = struct {
             .wheel_x = rl.getMouseWheelMoveV().x,
             .ctrl = rl.isKeyDown(.left_control) or rl.isKeyDown(.right_control),
             .shift = rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift),
+            .alt = rl.isKeyDown(.left_alt) or rl.isKeyDown(.right_alt),
             .space = rl.isKeyPressed(.space),
             .home = rl.isKeyPressed(.home),
             .delete = rl.isKeyPressed(.delete),
@@ -57,6 +62,7 @@ pub const Input = struct {
             .dt = rl.getFrameTime(),
         };
         if (self.ctrl) self.command = shortcut(self.shift);
+        if (self.alt and !self.ctrl) self.alt_letter = readLetter();
         while (self.typed_len < self.typed.len) {
             const c = rl.getCharPressed();
             if (c <= 0) break;
@@ -74,6 +80,14 @@ pub const Input = struct {
         return null;
     }
 
+    fn readLetter() ?u8 {
+        var key: u8 = 'a';
+        while (key <= 'z') : (key += 1) {
+            if (rl.isKeyPressed(@fromBackingInt(@intCast(std.ascii.toUpper(key))))) return key;
+        }
+        return null;
+    }
+
     fn shortcut(shift: bool) ?Command {
         if (rl.isKeyPressed(.a)) return .select_all;
         if (rl.isKeyPressed(.x)) return .cut;
@@ -83,6 +97,7 @@ pub const Input = struct {
         if (rl.isKeyPressed(.s)) return if (shift) .save_as else .save;
         if (rl.isKeyPressed(.o)) return .open;
         if (rl.isKeyPressed(.n)) return .new;
+        if (rl.isKeyPressed(.g)) return .glue;
         if (rl.isKeyPressed(.y) or rl.isKeyPressedRepeat(.y)) return .redo;
         if (rl.isKeyPressed(.z) or rl.isKeyPressedRepeat(.z)) return if (shift) .redo else .undo;
         return null;
