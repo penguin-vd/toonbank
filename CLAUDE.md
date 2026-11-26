@@ -27,9 +27,11 @@ or impractical, say so before deviating.
 zig build run -- kick.wav snare.wav --bpm 140   # the app; each sample becomes a channel
 zig build run -- --library DIR                  # the browser's folders for this run (repeatable)
 zig build test                                  # headless tests: model, engine, DSP, decoding
+zig build test -Dtest-vst3=DIR/Fx.vst3          # ... and the VST 3 host against a real plugin
 zig build probe                                 # the UI in a hidden window, no audio device
 zig build probe -- --shot ui.png                # ... and keep a picture of it
 zig build probe -- --size 980x480               # ... at another window size (this is the smallest)
+zig build probe -- --plugins DIR                # ... and the plugin checks, with the VST 3s in DIR
 zig build -Doptimize=safe                       # the build to actually use: a plain one is debug
 scripts/setup.sh                                # once per clone: git's pre-commit (format, changelog, test, probe)
 ```

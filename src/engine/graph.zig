@@ -4,6 +4,7 @@
 const std = @import("std");
 const time = @import("time.zig");
 const Shared = @import("../io/sample.zig").Shared;
+const effect = @import("effect.zig");
 
 /// Channels in the rack. A channel keeps its slot for life, so voices and parameters follow it
 /// from one graph to the next.
@@ -125,14 +126,17 @@ pub const RenderGraph = struct {
     slots: [slot_count]Slot = @splat(.{}),
     inserts: [insert_count]InsertParams = @splat(.{}),
     routes: [insert_count]Route = default_routes,
+    /// Each insert's effects, in order, before its fader.
+    effects: [insert_count][effect.max_effects]effect.Settings = @splat(@splat(.{})),
     /// The inserts but the master, each before those it sends to.
     order: [insert_count - 1]u8 = default_order,
     /// Sorted by tick, all before `loop_ticks`. Owned.
     events: []const NoteEvent = &.{},
 
-    /// UI thread: frees the graph and drops its sample references.
+    /// UI thread: frees the graph and drops its sample and plugin references.
     pub fn destroy(self: *const RenderGraph, gpa: std.mem.Allocator) void {
         for (self.slots) |slot| if (slot.sample) |sample| sample.release(gpa);
+        for (self.effects) |slots| for (slots) |settings| if (settings.plugin) |plugin| plugin.release(gpa);
         gpa.free(self.events);
         gpa.destroy(self);
     }

@@ -20,6 +20,7 @@ const playlist = @import("ui/views/playlist.zig");
 const piano = @import("ui/views/piano.zig");
 const mixer = @import("ui/views/mixer.zig");
 const fader = @import("ui/components/fader.zig");
+const effect_view = @import("ui/views/effect.zig");
 const dialogs = @import("ui/dialogs.zig");
 const dropdown = @import("ui/components/dropdown.zig");
 
@@ -38,6 +39,8 @@ const settings: Settings = .{
     .state_path = state_path,
     .home = "/nonexistent",
 };
+/// With `--plugins DIR`, the plugin checks run with the plugins there.
+var plugin_folder: ?[]const u8 = null;
 var width: f32 = theme.window.width;
 var height: f32 = theme.window.height;
 
@@ -48,6 +51,8 @@ pub fn main(init: std.process.Init) !void {
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--shot")) {
             shot = args.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, arg, "--plugins")) {
+            plugin_folder = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--size")) {
             var parts = std.mem.splitScalar(u8, args.next() orelse return error.MissingValue, 'x');
             width = try std.fmt.parseFloat(f32, parts.first());
@@ -206,7 +211,7 @@ const Probe = struct {
         const x = margin + theme.browser.width + margin;
         const across = area.width - margin - x;
         const upper = @min(@round(tall * 0.5), tall - margin - theme.channels.min_height);
-        var windows: desktop.Desktop = .{ .order = .{ .browser, .mixer, .playlist, .piano, .channels } };
+        var windows: desktop.Desktop = .{ .order = .{ .browser, .effect, .mixer, .playlist, .piano, .channels } };
         windows.windows.set(.browser, .{ .open = true });
         windows.windows.set(.playlist, .{ .open = true, .placed = .{ .x = x, .y = margin, .width = across, .height = upper } });
         windows.windows.set(.channels, .{ .open = true, .placed = .{ .x = x, .y = margin + upper + margin, .width = across, .height = tall - upper - margin } });
@@ -256,7 +261,13 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     engine.* = .init(sample_rate);
     defer engine.releaseGraphs(gpa);
 
-    var probe: Probe = .{ .io = io, .app = try .init(gpa, io, engine, &project, settings) };
+    var with_plugins = settings;
+    var folders: [1][]const u8 = undefined;
+    if (plugin_folder) |plugin_dir| {
+        folders[0] = plugin_dir;
+        with_plugins.plugins = &folders;
+    }
+    var probe: Probe = .{ .io = io, .app = try .init(gpa, io, engine, &project, with_plugins) };
     defer probe.app.deinit();
     probe.app.ui.fonts = fonts;
     probe.app.audio = .{ .sample_rate = sample_rate, .buffer_size = 256, .xruns = 0, .dsp_load = 4, .gone = false };
@@ -441,6 +452,8 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try undoing(p, &project);
     try saving(p, &project, bar, shot);
     try remembering(gpa, p);
+    // Last: it opens a project of its own.
+    if (plugin_folder != null) try plugins(p, &project, bar, shot);
 }
 
 /// The channels' routing to the mixer, and the mixer's strips.
@@ -495,7 +508,7 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.pause();
     p.click(strip.name);
     try expect(p.app.mixer.selected == 2, "a strip's name chooses it");
-    const panel: mixer.Panel = .init(content);
+    const panel: mixer.Panel = .of(content, &p.app, 2);
     p.click(panel.send(1));
     try expect(p.app.dropdownOpen(.mixer_send), "the panel's last row offers to send somewhere else");
     // The list leaves out the master (sent to already) and the insert itself: 1, then 3.
@@ -514,10 +527,104 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     try expect(project.routes[2].count == 1 and project.routes[2].sends[0].target == 3, "and the cross takes one away");
     try expect(!project.canSend(3, 2), "no send goes round in a loop");
     project.routes = core.graph.default_routes;
+    p.frames(2);
+
+    // Effects: add a compressor, open it, turn a knob, bypass it, take it out.
+    p.click(mixer.Panel.of(content, &p.app, 2).effect(0));
+    try expect(p.app.dropdownOpen(.mixer_effect), "the effects' last row offers effects");
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 1));
+    p.frames(2);
+    try expect(project.effects[2][0].kind == .compressor, "a pick puts the effect in");
+    try expect(p.app.engine.mixer.effects[2][0].settings.kind == .compressor, "and the engine runs it");
+    var at: mixer.Panel = .of(content, &p.app, 2);
+    p.click(mixer.Panel.name(at.effect(0)));
+    p.frames(1);
+    try expect(p.app.desktop.isOpen(.effect) and p.app.desktop.front() == .effect, "its name opens its knobs in a widget of their own");
+    const knobs: effect_view.Layout = .init(p.content(.effect));
+    p.pause();
+    const dial = paint.middleOf(effect_view.Layout.dial(knobs.knob(0)));
+    p.drag(dial, .{ .x = dial.x, .y = dial.y + 40 }, .left);
+    try expect(project.effects[2][0].values[0] < -18, "a knob turns the threshold down");
+    try expect(p.app.engine.mixer.effects[2][0].settings.values[0] == project.effects[2][0].values[0], "without a new graph");
+    p.pause();
+    p.click(knobs.power());
+    try expect(!project.effects[2][0].enabled, "the switch bypasses it");
+    var heading: [64]u8 = undefined;
+    try expect(std.mem.eql(u8, p.app.effect.title(&p.app, &heading), "snare \u{b7} Compressor"), "the widget names the insert and the effect");
+    p.click(bar.switchOf(.mixer));
+    p.click(bar.switchOf(.mixer));
+    p.frames(1);
+    at = .of(content, &p.app, 2);
+    p.pause();
+    p.click(mixer.Panel.remove(at.effect(0)));
+    p.frames(2);
+    try expect(project.effects[2][0].kind == .none and p.app.engine.mixer.effects[2][0].settings.kind == .none, "the cross takes it out");
+    p.frames(1);
+    try expect(p.app.effect.valid(&p.app) == null, "and the widget has nothing left to show");
+    p.app.desktop.raise(.effect);
+    p.frames(1);
+    p.click(window.closeButton(p.rect(.effect)));
+    try expect(!p.app.desktop.isOpen(.effect), "its close button closes it");
     p.app.mixer.selected = 0;
     p.app.dirty = true;
     p.click(window.closeButton(p.rect(.mixer)));
     p.frames(2);
+}
+
+/// A VST 3 effect on an insert: added from the panel, its parameters in the effect widget, and
+/// back from a saved project with its state. Only with `--plugins DIR`.
+fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:0]const u8) !void {
+    p.click(bar.switchOf(.mixer));
+    p.frames(1);
+    const content = p.content(.mixer);
+    const strip: mixer.Strip = .init(content, 1, p.app.mixer.scroll);
+    p.click(strip.name);
+    p.click(mixer.Panel.of(content, &p.app, 1).effect(0));
+    try expect(p.app.plugins.offers.items.len > 0, "the plugin folder's plugins are found");
+    const list = p.app.dialog.dropdown;
+    try expect(list.count > 2, "and offered after the built-in effects");
+    p.click(dropdown.List.row(list.rect(width, height), 2));
+    p.frames(2);
+    const added = project.effects[1][0];
+    try expect(added.kind == .plugin and added.plugin.?.instance != null, "a pick starts the plugin on the insert");
+    try expect(p.app.engine.mixer.effects[1][0].settings.plugin == added.plugin, "and the engine runs it");
+    const instance = added.plugin.?.instance.?;
+
+    // Its parameters, in the effect widget.
+    p.click(mixer.Panel.name(mixer.Panel.of(content, &p.app, 1).effect(0)));
+    p.frames(1);
+    try expect(p.app.desktop.front() == .effect, "its name opens its parameters");
+    const knobs: effect_view.Layout = .init(p.content(.effect));
+    const first = for (instance.params) |param| {
+        if (param.shown) break param;
+    } else return error.NoShownParameter;
+    const before = instance.value(first.id);
+    p.pause();
+    const track = effect_view.Layout.paramSlider(knobs.param(0, 0));
+    p.clickAt(.{ .x = track.x + track.width * 0.9, .y = track.y + track.height / 2 });
+    p.frames(2);
+    try expect(instance.value(first.id) != before, "a slider changes the plugin's parameter");
+    p.click(bar.play);
+    p.frames(20);
+    try expect(p.app.playing, "and it plays");
+    if (shot) |path| {
+        var name: [512]u8 = undefined;
+        const stem = path[0 .. path.len - std.fs.path.extension(path).len];
+        p.picture = try std.fmt.bufPrintSentinel(&name, "{s}-plugin.png", .{stem}, 0);
+        p.frame(.{});
+    }
+    p.click(bar.stop);
+
+    // Saved and opened again, it comes back with its parameter where it was.
+    const changed = instance.value(first.id);
+    try expect(p.app.saveProject(projects_folder ++ "/plugin.toonbank"), "a project with a plugin saves");
+    p.app.openProject(projects_folder ++ "/plugin.toonbank");
+    try p.load();
+    const back = project.effects[1][0].plugin.?;
+    try expect(back.instance != null and back != added.plugin, "and opens with the plugin started again");
+    try expect(@abs(back.instance.?.value(first.id) - changed) < 1e-6, "in the state it was saved in");
+    p.app.desktop.close(.effect);
+    p.app.desktop.close(.mixer);
 }
 
 /// One gesture, one step to undo.
@@ -1160,6 +1267,11 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     project.inserts[3].pan = -0.4;
     _ = project.addSend(1, 3);
     project.routes[1].sends[1].level = 0.4;
+    _ = project.addEffect(1, .eq);
+    project.effects[1][0].values[1] = 4;
+    project.effects[1][0].values[3] = -3;
+    _ = project.addEffect(1, .compressor);
+    project.effects[1][1].values[0] = -24;
     p.app.selected = 1;
     p.app.channels.mode = .routing;
     p.app.dirty = true;
@@ -1172,10 +1284,16 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.frames(20);
     p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-mixer.png", .{stem}, 0);
     p.frame(.{});
+    p.app.openEffect(1, 0);
+    p.frames(2);
+    p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-effect.png", .{stem}, 0);
+    p.frame(.{});
+    p.click(window.closeButton(p.rect(.effect)));
     p.click(bar.stop);
     p.click(window.closeButton(p.rect(.mixer)));
     project.inserts = @splat(.{});
     project.routes = core.graph.default_routes;
+    project.effects = @splat(@splat(.{}));
     p.app.channels.mode = .steps;
     project.current = 0;
     p.app.dirty = true;

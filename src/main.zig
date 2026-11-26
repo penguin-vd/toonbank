@@ -20,6 +20,7 @@ const usage =
     \\
     \\  --bpm <tempo>    tempo, 10 to 522 (default 120, or the project's)
     \\  --library <dir>  a folder for the browser, instead of the config file's; repeatable
+    \\  --plugins <dir>  a folder of VST 3 plugins, instead of the usual ones; repeatable
     \\  --play           start playing right away
     \\  --no-connect     don't connect to the system playback ports
     \\  --help           print this
@@ -31,6 +32,7 @@ const Options = struct {
     samples: std.ArrayList([]const u8) = .empty,
     bpm: ?f64 = null,
     library: std.ArrayList([]const u8) = .empty,
+    plugins: std.ArrayList([]const u8) = .empty,
     play: bool = false,
     connect: bool = true,
     help: bool = false,
@@ -42,6 +44,8 @@ const Options = struct {
                 options.bpm = try std.fmt.parseFloat(f64, args.next() orelse return error.MissingValue);
             } else if (std.mem.eql(u8, arg, "--library")) {
                 try options.library.append(arena, args.next() orelse return error.MissingValue);
+            } else if (std.mem.eql(u8, arg, "--plugins")) {
+                try options.plugins.append(arena, args.next() orelse return error.MissingValue);
             } else if (std.mem.eql(u8, arg, "--play")) {
                 options.play = true;
             } else if (std.mem.eql(u8, arg, "--no-connect")) {
@@ -93,6 +97,7 @@ pub fn main(init: std.process.Init) !void {
         .projects = .{ .config = config },
         .state_path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(config) orelse ".", core.state.file_name }),
         .home = home,
+        .plugins = if (options.plugins.items.len > 0) options.plugins.items else try core.vst3.standardFolders(arena, home),
     });
     defer app.deinit();
 

@@ -19,6 +19,8 @@ pub const WindowId = enum {
     playlist,
     piano,
     mixer,
+    /// One mixer effect's knobs: opened from the mixer, not the dock, and not remembered.
+    effect,
 
     pub fn title(self: WindowId) [:0]const u8 {
         return switch (self) {
@@ -27,7 +29,13 @@ pub const WindowId = enum {
             .playlist => "Playlist",
             .piano => "Piano roll",
             .mixer => "Mixer",
+            .effect => "Effect",
         };
+    }
+
+    /// Whether it opens again at the next start if it was open.
+    pub fn remembered(self: WindowId) bool {
+        return self != .effect;
     }
 
     /// A fixed one stays in its place, under the floating ones, and is always open.
@@ -42,6 +50,7 @@ pub const WindowId = enum {
             .playlist => .{ .x = theme.playlist.default_width, .y = theme.playlist.default_height },
             .piano => .{ .x = theme.piano.default_width, .y = theme.piano.default_height },
             .mixer => .{ .x = theme.mixer.default_width, .y = theme.mixer.default_height },
+            .effect => .{ .x = theme.effect.default_width, .y = theme.effect.default_height },
         };
     }
 
@@ -52,6 +61,7 @@ pub const WindowId = enum {
             .playlist => .{ .x = theme.playlist.min_width, .y = theme.playlist.min_height },
             .piano => .{ .x = theme.piano.min_width, .y = theme.piano.min_height },
             .mixer => .{ .x = theme.mixer.min_width, .y = theme.mixer.min_height },
+            .effect => .{ .x = theme.effect.min_width, .y = theme.effect.min_height },
         };
     }
 
@@ -62,7 +72,7 @@ pub const WindowId = enum {
             .piano => rl.checkCollisionPointRec(point, piano.Bar.init(at).controls()) or
                 rl.checkCollisionPointRec(point, window.controls(at)),
             .channels => rl.checkCollisionPointRec(point, channels.Bar.init(at).controls()),
-            .browser, .mixer => false,
+            .browser, .mixer, .effect => false,
         };
     }
 };
@@ -94,9 +104,10 @@ pub const Desktop = struct {
         .playlist = .{},
         .piano = .{},
         .mixer = .{},
+        .effect = .{},
     }),
     /// Back to front.
-    order: [count]WindowId = .{ .browser, .mixer, .playlist, .piano, .channels },
+    order: [count]WindowId = .{ .browser, .effect, .mixer, .playlist, .piano, .channels },
     grab: ?Grab = null,
 
     /// Where `id` is, kept inside `area`.

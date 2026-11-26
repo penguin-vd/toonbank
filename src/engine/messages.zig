@@ -2,6 +2,7 @@
 
 const SpscQueue = @import("../util/spsc.zig").SpscQueue;
 const graph = @import("graph.zig");
+const effect = @import("effect.zig");
 
 /// UI → audio, applied in order at the start of a block.
 pub const Command = union(enum) {
@@ -17,6 +18,10 @@ pub const Command = union(enum) {
     set_insert: struct { index: u8, params: graph.InsertParams },
     /// A send's level; which sends there are comes with the graph.
     set_send: struct { insert: u8, send: u8, level: f32 },
+    /// An effect's knobs or its switch; which effects there are comes with the graph.
+    set_effect: struct { insert: u8, slot: u8, settings: effect.Settings },
+    /// A plugin parameter, 0 to 1.
+    set_plugin_param: struct { insert: u8, slot: u8, id: u32, value: f64 },
     /// Plays a slot's sample now at a key, in place of that slot's last audition.
     audition: struct { slot: u8, key: u8 = graph.root_key },
     /// Lets go of a slot's audition.

@@ -41,6 +41,7 @@ pub const Engine = struct {
         return .{
             .sample_rate = sample_rate,
             .tempo = .{ .frames_per_tick = time.framesPerTick(120, sample_rate) },
+            .mixer = .{ .sample_rate = @floatFromInt(sample_rate) },
         };
     }
 
@@ -63,6 +64,7 @@ pub const Engine = struct {
     pub fn setSampleRate(self: *Engine, sample_rate: u32) void {
         if (sample_rate == self.sample_rate) return;
         self.sample_rate = sample_rate;
+        self.mixer.setSampleRate(sample_rate);
         self.retime(self.bpm);
         self.sampler.silence();
     }
@@ -115,6 +117,8 @@ pub const Engine = struct {
                 .set_params => |c| self.sampler.setParams(c.slot, c.params, false),
                 .set_insert => |c| self.mixer.setParams(c.index, c.params, false),
                 .set_send => |c| self.mixer.setSend(c.insert, c.send, c.level),
+                .set_effect => |c| self.mixer.setEffect(c.insert, c.slot, c.settings),
+                .set_plugin_param => |c| self.mixer.effects[c.insert][c.slot].change(c.id, c.value),
                 .audition => |c| self.audition(c.slot, c.key),
                 .audition_end => |slot| self.sampler.releaseAuditions(slot),
             }
@@ -161,6 +165,7 @@ pub const Engine = struct {
         }
         for (new.inserts, 0..) |params, i| self.mixer.setParams(i, params, old == null);
         self.mixer.setRouting(new.routes, new.order);
+        self.mixer.setEffects(new.effects);
         if (new.bpm != self.bpm) self.retime(new.bpm);
         const previous = old orelse return;
         if (new.mode != previous.mode) {

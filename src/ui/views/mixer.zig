@@ -1,7 +1,7 @@
 //! The mixer widget: a strip for the master, then one for each insert, with its name, pan,
 //! meters, fader, level and mute. An insert is named and coloured after the first channel
-//! playing into it. The inserts scroll sideways; the master stays. Beside them, a panel shows
-//! where the chosen insert sends its sound, and how much.
+//! playing into it. The inserts scroll sideways; the master stays. Beside them, a panel lists
+//! the chosen insert's effects, which open in the effect widget, and where it sends its sound.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -33,33 +33,62 @@ pub fn list(content: Rect) Rect {
     };
 }
 
-/// The panel beside the strips; pure, so the probe can click it.
+/// The panel beside the strips; pure, so the probe can click it. It lists the chosen insert's
+/// effects, then its sends.
 pub const Panel = struct {
     area: Rect,
+    /// The effects' rows: one each, and one to add another while there is room.
+    effect_rows: usize,
 
-    pub fn init(content: Rect) Panel {
+    pub fn init(content: Rect, effect_rows: usize) Panel {
         const strips = list(content);
         const x = strips.x + strips.width + metrics.panel_gap;
-        return .{ .area = .{ .x = x, .y = strips.y + metrics.strip_pad, .width = metrics.panel_width, .height = strips.height - metrics.strip_pad } };
+        return .{
+            .area = .{ .x = x, .y = strips.y + metrics.strip_pad, .width = metrics.panel_width, .height = strips.height - metrics.strip_pad },
+            .effect_rows = effect_rows,
+        };
+    }
+
+    /// For insert `i` as the project has it.
+    pub fn of(content: Rect, app: *const App, i: usize) Panel {
+        const count = app.project.effectCount(i);
+        return .init(content, count + @intFromBool(count < core.effect.max_effects));
     }
 
     pub fn title(self: Panel) Rect {
         return .{ .x = self.area.x, .y = self.area.y, .width = self.area.width, .height = metrics.panel_title };
     }
 
-    pub fn label(self: Panel) Rect {
-        return .{ .x = self.area.x, .y = self.area.y + metrics.panel_title + metrics.part_gap, .width = self.area.width, .height = metrics.panel_label };
+    fn labelAt(self: Panel, y: f32) Rect {
+        return .{ .x = self.area.x, .y = y, .width = self.area.width, .height = metrics.panel_label };
     }
 
-    /// Send `k`'s row.
-    pub fn send(self: Panel, k: usize) Rect {
-        const under = self.label();
+    fn rowAt(self: Panel, top: Rect, k: usize) Rect {
         return .{
             .x = self.area.x,
-            .y = under.y + under.height + @as(f32, @floatFromInt(k)) * metrics.send_height,
+            .y = top.y + top.height + @as(f32, @floatFromInt(k)) * metrics.send_height,
             .width = self.area.width,
             .height = metrics.send_height,
         };
+    }
+
+    pub fn effectsLabel(self: Panel) Rect {
+        return self.labelAt(self.area.y + metrics.panel_title + metrics.part_gap);
+    }
+
+    /// Effect `k`'s row; the one after the last adds an effect.
+    pub fn effect(self: Panel, k: usize) Rect {
+        return self.rowAt(self.effectsLabel(), k);
+    }
+
+    pub fn sendsLabel(self: Panel) Rect {
+        const last = self.effect(self.effect_rows);
+        return self.labelAt(last.y + metrics.part_gap);
+    }
+
+    /// Send `k`'s row; the one after the last adds a send.
+    pub fn send(self: Panel, k: usize) Rect {
+        return self.rowAt(self.sendsLabel(), k);
     }
 
     /// Where a send's level is dragged: all of its row but the remove button.
@@ -69,6 +98,17 @@ pub const Panel = struct {
 
     pub fn remove(row: Rect) Rect {
         return .{ .x = row.x + row.width - metrics.send_remove, .y = @round(row.y + (row.height - metrics.send_remove) / 2), .width = metrics.send_remove, .height = metrics.send_remove };
+    }
+
+    /// An effect's on light, at the left of its row.
+    pub fn light(row: Rect) Rect {
+        return .{ .x = row.x, .y = @round(row.y + (row.height - metrics.light_area) / 2), .width = metrics.light_area, .height = metrics.light_area };
+    }
+
+    /// Opens the effect: its row between the light and the remove button.
+    pub fn name(row: Rect) Rect {
+        const x = row.x + metrics.light_area + theme.space.xs;
+        return .{ .x = x, .y = row.y, .width = remove(row).x - theme.space.xs - x, .height = row.height };
     }
 };
 
@@ -145,6 +185,9 @@ pub fn insertColor(app: *const App, index: usize) rl.Color {
     return theme.color.soft;
 }
 
+/// The effects every insert can have, before any plugin.
+const builtins = [_]core.effect.Kind{ .eq, .compressor };
+
 pub const Mixer = struct {
     scroll: f32 = 0,
     /// The strip last clicked.
@@ -152,6 +195,9 @@ pub const Mixer = struct {
     meters: [insert_count][2]Meter = @splat(.{ .{}, .{} }),
     /// The inserts the open "Send to" list offers, in its order.
     choices: [insert_count]u8 = undefined,
+    /// The plugins the open "Add effect" list offers after the built-in effects, as indices
+    /// into the plugin host's offers.
+    plugin_choices: [dropdown.max_items]usize = undefined,
 
     pub fn update(self: *Mixer, peaks: [insert_count][2]f32, dt: f32) void {
         for (&self.meters, peaks) |*pair, peak| {
@@ -174,7 +220,7 @@ pub const Mixer = struct {
         const width = @as(f32, insert_count - 1) * (metrics.strip_width + metrics.strip_gap) - metrics.strip_gap;
         self.scroll = std.math.clamp(self.scroll, 0, @max(0, width - inserts.width));
 
-        self.panel(app, Panel.init(content));
+        self.panel(app, content);
         ui.pushClip(list(content));
         self.drawStrip(app, Strip.init(content, 0, self.scroll), 0);
         ui.popClip();
@@ -187,19 +233,25 @@ pub const Mixer = struct {
         }
     }
 
-    /// The chosen insert's name and its sends: each a target and a level to drag, which a
-    /// double click puts back to 0 dB, and a button to take it away; then one to add a send.
-    fn panel(self: *Mixer, app: *App, at: Panel) void {
-        const ui = &app.ui;
-        if (app.takePick(.mixer_send)) |n| app.addSend(self.selected, self.choices[n]);
+    /// The chosen insert's effects and sends.
+    fn panel(self: *Mixer, app: *App, content: Rect) void {
         const i = self.selected;
+        if (app.takePick(.mixer_send)) |n| app.addSend(i, self.choices[n]);
+        if (app.takePick(.mixer_effect)) |n| {
+            if (n < builtins.len) app.addEffect(i, builtins[n]) else app.addPluginEffect(i, app.plugins.offers.items[self.plugin_choices[n - builtins.len]]);
+        }
+        const at: Panel = .of(content, app, i);
+
+        const ui = &app.ui;
         var buffer: [24]u8 = undefined;
         ui.fonts.drawIn(.strong, insertName(app, i, &buffer), at.title(), insertColor(app, i), .left);
+        self.effectList(app, at);
+
         if (i == core.graph.master) {
-            ui.fonts.drawIn(.label, "Plays out of the speakers.", at.label(), theme.color.soft, .left);
+            ui.fonts.drawIn(.label, "Plays out of the speakers.", at.sendsLabel(), theme.color.soft, .left);
             return;
         }
-        ui.fonts.drawIn(.label, "Sends", at.label(), theme.color.soft, .left);
+        ui.fonts.drawIn(.label, "Sends", at.sendsLabel(), theme.color.soft, .left);
         const route = app.project.routes[i];
         var removed: ?usize = null;
         for (route.items(), 0..) |send, k| {
@@ -235,7 +287,7 @@ pub const Mixer = struct {
         }
         if (route.count == core.graph.max_sends or count == 0) return;
         const add = at.send(route.count);
-        if (button.frame(ui, add, .ghost)) {
+        if (addRow(ui, add, "Send to\u{2026}")) {
             var menu: dropdown.List = .{ .owner = .mixer_send, .anchor = add };
             for (self.choices[0..count]) |target| {
                 var name: [24]u8 = undefined;
@@ -243,9 +295,61 @@ pub const Mixer = struct {
             }
             app.openDropdown(menu);
         }
-        const inner = paint.inset(add, theme.space.s);
-        icons.draw(.plus, .{ .x = inner.x, .y = add.y + (add.height - metrics.mute) / 2, .width = metrics.mute, .height = metrics.mute }, theme.color.soft);
-        ui.fonts.drawIn(.body, "Send to\u{2026}", .{ .x = inner.x + metrics.mute + theme.space.s, .y = inner.y, .width = inner.width, .height = inner.height }, theme.color.soft, .left);
+    }
+
+    /// The insert's effects in order: a light that switches each on and off, its name, which
+    /// opens its knobs, and a button to take it out; then a row to add one.
+    fn effectList(self: *Mixer, app: *App, at: Panel) void {
+        const ui = &app.ui;
+        const i = self.selected;
+        ui.fonts.drawIn(.label, "Effects", at.effectsLabel(), theme.color.soft, .left);
+        const count = app.project.effectCount(i);
+        var removed: ?usize = null;
+        for (app.project.effects[i][0..count], 0..) |settings, k| {
+            const row = at.effect(k);
+            const shown = if (app.effect.valid(app)) |open| open.insert == i and open.slot == k else false;
+            paint.rounded(row, theme.radius.control, if (shown or ui.over(Panel.name(row))) theme.color.hover else theme.color.raised);
+            const light = Panel.light(row);
+            if (ui.pressed(light)) {
+                var switched = settings;
+                switched.enabled = !settings.enabled;
+                app.setEffect(i, k, switched);
+            }
+            const on = app.project.effects[i][k].enabled;
+            paint.circle(light.x + light.width / 2 + theme.space.xs, light.y + light.height / 2, metrics.light / 2.0, if (on) theme.color.meter else theme.color.hover);
+            if (ui.over(light)) ui.tooltip("{s}", .{if (on) "On: click to bypass" else "Bypassed: click to turn on"});
+            const name = Panel.name(row);
+            ui.fonts.drawIn(.body, settings.label(), name, if (on) theme.color.text else theme.color.soft, .left);
+            if (ui.pressed(name)) app.openEffect(i, k);
+            if (ui.over(name)) ui.tooltip("Click for its knobs", .{});
+            if (button.icon(ui, Panel.remove(row), .ghost, .close, metrics.send_remove / 2)) removed = k;
+            if (ui.over(Panel.remove(row))) ui.tooltip("Take the effect out", .{});
+        }
+        if (removed) |k| app.removeEffect(i, k);
+        if (count == core.effect.max_effects) return;
+        const add = at.effect(count);
+        if (addRow(ui, add, "Add effect")) {
+            app.scanPlugins();
+            var menu: dropdown.List = .{ .owner = .mixer_effect, .anchor = add, .width = theme.dropdown.wide };
+            for (builtins) |kind| menu.add(kind.name(), .{ .hint = "built in" });
+            var n: usize = 0;
+            for (app.plugins.offers.items, 0..) |offer, k| {
+                if (offer.class.kind == .instrument or menu.count == dropdown.max_items) continue;
+                menu.add(offer.class.label(), .{ .hint = "VST 3", .divided = n == 0 });
+                self.plugin_choices[n] = k;
+                n += 1;
+            }
+            app.openDropdown(menu);
+        }
+    }
+
+    /// A ghost row with a plus and `label`; returns whether it was clicked.
+    fn addRow(ui: *ui_zig.Ui, area: Rect, label: []const u8) bool {
+        const clicked = button.frame(ui, area, .ghost);
+        const inner = paint.inset(area, theme.space.s);
+        icons.draw(.plus, .{ .x = inner.x, .y = area.y + (area.height - metrics.mute) / 2, .width = metrics.mute, .height = metrics.mute }, theme.color.soft);
+        ui.fonts.drawIn(.body, label, .{ .x = inner.x + metrics.mute + theme.space.s, .y = inner.y, .width = inner.width, .height = inner.height }, theme.color.soft, .left);
+        return clicked;
     }
 
     fn drawStrip(self: *Mixer, app: *App, at: Strip, i: usize) void {

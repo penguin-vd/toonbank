@@ -123,6 +123,10 @@ fn busyRender(block: usize) !core.offline.Buffer {
     try testing.expect(rig.project.addSend(2, 7));
     rig.project.routes[2].sends[1].level = 0.3;
     rig.project.inserts[7].pan = 0.9;
+    // With effects whose knobs turn mid-way.
+    _ = rig.project.addEffect(2, .eq);
+    rig.project.effects[2][0].values[3] = 9;
+    _ = rig.project.addEffect(0, .compressor);
     try rig.play();
 
     // Commands land on the same frames whatever the block size, so render in sections.
@@ -140,6 +144,9 @@ fn busyRender(block: usize) !core.offline.Buffer {
             3 => {
                 try rig.send(.{ .set_params = .{ .slot = 1, .params = .{ .muted = true } } });
                 try rig.send(.{ .set_send = .{ .insert = 2, .send = 1, .level = 0.9 } });
+                var louder = rig.project.effects[0][0];
+                louder.values[0] = -40;
+                try rig.send(.{ .set_effect = .{ .insert = 0, .slot = 0, .settings = louder } });
             },
             4 => try rig.send(.stop),
             else => {},
@@ -480,4 +487,28 @@ test "an insert sends into another before the master" {
     var quieter = try rig.render(1000, 1000);
     defer quieter.deinit(gpa);
     for (fade..999) |i| try testing.expectEqual(data.sample.left[i] * 0.25, quieter.left[i]);
+}
+
+test "an insert's compressor turns a loud sound down, and off it doesn't" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const index = try rig.channel(try ramp(48000, 20_000), &.{0});
+    const insert = rig.project.channels.items[index].insert;
+    try testing.expect(rig.project.addEffect(insert, .compressor));
+    rig.project.effects[insert][0].values[0] = -30; // threshold
+    try rig.play();
+    var out = try rig.render(20_000, 512);
+    defer out.deinit(gpa);
+    const data = try ramp(48000, 20_000);
+    defer data.release(gpa);
+    // Near the end the ramp is close to full scale: about 30 dB over, brought to 7.5 dB over.
+    try testing.expect(@abs(out.left[19_000]) < data.sample.left[19_000] * 0.1);
+
+    var off = rig.project.effects[insert][0];
+    off.enabled = false;
+    try rig.send(.{ .set_effect = .{ .insert = @intCast(insert), .slot = 0, .settings = off } });
+    try rig.send(.{ .seek = 0 });
+    var through = try rig.render(20_000, 512);
+    defer through.deinit(gpa);
+    try testing.expectEqual(data.sample.left[19_000], through.left[19_000]);
 }

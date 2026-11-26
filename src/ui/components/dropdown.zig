@@ -14,7 +14,7 @@ const Rect = rl.Rectangle;
 const metrics = theme.dropdown;
 
 /// Who opened the list, so the choice goes back to them.
-pub const Owner = enum { piano_snap, piano_channel, piano_edit, piano_lane, playlist_snap, mixer_send };
+pub const Owner = enum { piano_snap, piano_channel, piano_edit, piano_lane, playlist_snap, mixer_send, mixer_effect };
 
 pub const max_items = 64;
 

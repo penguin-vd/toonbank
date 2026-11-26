@@ -9,6 +9,7 @@ const std = @import("std");
 const time = @import("../engine/time.zig");
 const graph = @import("../engine/graph.zig");
 const model = @import("../model/project.zig");
+const effect = @import("../engine/effect.zig");
 
 const Project = model.Project;
 const Pattern = model.Pattern;
@@ -19,7 +20,9 @@ pub const extension = ".toonbank";
 /// 2: steps are one-shot notes; notes can be muted. Version 1's steps repeated every bar.
 /// 3: the mixer, and each channel's insert.
 /// 4: an insert's sends.
-const version = 4;
+/// 5: an insert's effects.
+/// 6: plugins among them.
+const version = 6;
 const max_bytes = 64 << 20;
 const max_clips = 10_000;
 
@@ -56,6 +59,26 @@ const File = struct {
         muted: bool = false,
         /// Null: as it starts, to the master.
         sends: ?[]const graph.Send = null,
+        effects: []const Effect = &.{},
+    };
+
+    const Effect = struct {
+        /// "eq", "compressor" or "plugin".
+        kind: []const u8,
+        enabled: bool = true,
+        /// In the order of the kind's parameters; missing ones take their default.
+        values: []const f32 = &.{},
+        plugin: ?SavedPlugin = null,
+    };
+
+    const SavedPlugin = struct {
+        /// The `.vst3` bundle, as a sample's path is written.
+        bundle: []const u8,
+        /// The class, as 32 hex digits.
+        class: []const u8,
+        name: []const u8,
+        /// The plugin's own state, in base64.
+        state: []const u8 = "",
     };
 
     const FilePattern = struct {
@@ -120,15 +143,35 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
     };
 
     var inserts: std.ArrayList(File.Insert) = .empty;
-    for (project.inserts, &project.routes, 0..) |params, *route, i| {
+    for (project.inserts, &project.routes, &project.effects, 0..) |params, *route, *slots, i| {
         const routed = !route.eql(graph.default_routes[i]);
-        if (std.meta.eql(params, graph.InsertParams{}) and !routed) continue;
+        const count = project.effectCount(i);
+        if (std.meta.eql(params, graph.InsertParams{}) and !routed and count == 0) continue;
+        const effects = try arena.alloc(File.Effect, count);
+        for (effects, slots[0..count]) |*out, *settings| {
+            out.* = .{
+                .kind = @tagName(settings.kind),
+                .enabled = settings.enabled,
+                .values = settings.values[0..settings.kind.params().len],
+            };
+            const plugin = settings.plugin orelse continue;
+            const state = try plugin.currentState(arena) orelse &.{};
+            const encoder = std.base64.standard.Encoder;
+            const text = try arena.alloc(u8, encoder.calcSize(state.len));
+            out.plugin = .{
+                .bundle = try shorten(arena, plugin.bundle, folder, home),
+                .class = try std.fmt.allocPrint(arena, "{x}", .{&plugin.cid}),
+                .name = plugin.name,
+                .state = encoder.encode(text, state),
+            };
+        }
         try inserts.append(arena, .{
             .index = @intCast(i),
             .volume = params.volume,
             .pan = params.pan,
             .muted = params.muted,
             .sends = if (routed) route.items() else null,
+            .effects = effects,
         });
     }
 
@@ -217,6 +260,18 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
             .pan = within(insert.pan, -1, 1),
             .muted = insert.muted,
         };
+        if (insert.effects.len > effect.max_effects) return error.BadProject;
+        for (insert.effects, 0..) |saved, k| {
+            const kind = std.meta.stringToEnum(effect.Kind, saved.kind) orelse return error.BadProject;
+            if (kind == .none or saved.values.len > effect.max_params) return error.BadProject;
+            var settings: effect.Settings = .init(kind);
+            settings.enabled = saved.enabled;
+            for (kind.params(), 0..) |param, v| {
+                if (v < saved.values.len) settings.values[v] = within(saved.values[v], param.min, param.max);
+            }
+            if (kind == .plugin) settings.plugin = try loadPlugin(gpa, arena, saved.plugin orelse return error.BadProject, folder, home);
+            project.effects[insert.index][k] = settings;
+        }
         const sends = insert.sends orelse continue;
         if (sends.len > graph.max_sends or (insert.index == graph.master and sends.len > 0)) return error.BadProject;
         var route: graph.Route = .{};
@@ -285,6 +340,21 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
     return project;
 }
 
+/// A plugin as saved, waiting to be made, with its state.
+fn loadPlugin(gpa: std.mem.Allocator, arena: std.mem.Allocator, saved: File.SavedPlugin, folder: []const u8, home: []const u8) !*effect.Plugin {
+    var cid: [16]u8 = undefined;
+    if (saved.class.len != 32) return error.BadProject;
+    _ = std.fmt.hexToBytes(&cid, saved.class) catch return error.BadProject;
+    const decoder = std.base64.standard.Decoder;
+    const size = decoder.calcSizeForSlice(saved.state) catch return error.BadProject;
+    const state = try gpa.alloc(u8, size);
+    errdefer gpa.free(state);
+    decoder.decode(state, saved.state) catch return error.BadProject;
+    const plugin = try effect.Plugin.create(gpa, try resolve(arena, saved.bundle, folder, home), cid, saved.name);
+    plugin.state = state;
+    return plugin;
+}
+
 /// NaN, which no range holds, becomes the low end.
 fn within(value: f32, low: f32, high: f32) f32 {
     return if (std.math.isNan(value)) low else std.math.clamp(value, low, high);
@@ -330,6 +400,13 @@ fn example() !Project {
     _ = project.addSend(4, 3);
     project.routes[4].sends[1].level = 0.25;
     project.removeSend(5, 0); // silent
+    _ = project.addEffect(3, .compressor);
+    _ = project.addEffect(3, .eq);
+    project.effects[3][1].values[3] = -4.5;
+    project.effects[3][0].enabled = false;
+    const fx = try effect.Plugin.create(gpa, "/home/someone/.vst3/Fx.vst3", @splat(0xab), "Fx");
+    fx.state = try gpa.dupe(u8, "the plugin's own bytes");
+    try testing.expect(project.addPlugin(6, fx));
     _ = project.setStep(0, 0, true);
     _ = project.setStep(0, 15, true);
     try project.addPattern();
@@ -352,6 +429,9 @@ test "a project comes back as it was saved" {
     var back = try decode(gpa, text, "/home/someone/music/song", "/home/someone");
     defer back.deinit();
     try testing.expect(project.sameContent(&back));
+    const plugin = back.effects[6][0].plugin.?;
+    try testing.expectEqualStrings("/home/someone/.vst3/Fx.vst3", plugin.bundle);
+    try testing.expectEqualStrings("the plugin's own bytes", plugin.state.?);
     try testing.expectEqual(1, back.current);
     try testing.expectEqual(.song, back.mode);
 
@@ -384,7 +464,8 @@ test "refuses what isn't a sound project" {
     const cases = [_]struct { []const u8, anyerror }{
         .{ "RIFF....", error.NotAProject },
         .{ "{\"bpm\": 120}", error.NotAProject },
-        .{ "{\"toonbank\": 5}", error.NewerVersion },
+        .{ "{\"toonbank\": 7}", error.NewerVersion },
+        .{ "{\"toonbank\": 5, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"effects\": [{\"kind\": \"fuzz\"}]}]}", error.BadProject },
         .{ "{\"toonbank\": 4, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"sends\": [{\"target\": 2}]}, {\"index\": 2, \"sends\": [{\"target\": 1}]}]}", error.BadProject }, // a loop
         .{ "{\"toonbank\": 3, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 33}]}", error.BadProject },
         .{ "{\"toonbank\": 1, \"bpm\": 120}", error.BadProject }, // no pattern

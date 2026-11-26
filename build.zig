@@ -23,6 +23,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     core.addImport("dr_wav", dr_wav.createModule());
+    // Steinberg's VST 3 interfaces as C: hosting plugins needs only these declarations.
+    const vst3 = b.addTranslateC(.{
+        .root_source_file = b.path("vendor/vst3_c_api/vst3_c_api.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    core.addImport("vst3", vst3.createModule());
     core.addCSourceFile(.{ .file = b.path("vendor/dr_libs/dr_wav.c") });
 
     // JACK (served by pipewire-jack).
@@ -87,6 +94,7 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run toonbank").dependOn(&run_cmd.step);
 
     const test_step = b.step("test", "Run the headless tests");
+    const test_vst3 = b.option([]const u8, "test-vst3", "A .vst3 bundle for the plugin test to load (else it is skipped)");
     const render_tests = b.createModule(.{
         .root_source_file = b.path("tests/render_test.zig"),
         .target = target,
@@ -99,7 +107,13 @@ pub fn build(b: *std.Build) void {
             .use_llvm = true,
             .use_lld = use_lld,
         });
-        test_step.dependOn(&b.addRunArtifact(tests).step);
+        const run = b.addRunArtifact(tests);
+        // A plugin for the VST 3 test to load; without it that test is skipped.
+        if (test_vst3) |path| {
+            run.setEnvironmentVariable("TOONBANK_TEST_VST3", path);
+            run.has_side_effects = true;
+        }
+        test_step.dependOn(&run.step);
     }
 }
 

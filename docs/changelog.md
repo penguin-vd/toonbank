@@ -42,6 +42,15 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   the channels widget's new Routing view: a cable from each channel to its insert; Steps shows
   the steps as before. A new channel gets the first insert no channel uses. An insert takes the name and colour of the first channel in it. Projects
   are saved as version 3.
+- Plugins, round 1: VST 3 effects. "Add effect" lists the VST 3 plugins in ~/.vst3,
+  /usr/lib/vst3 and /usr/local/lib/vst3 (or `--plugins DIR`) after the built-in effects; one
+  runs on its insert like they do, its parameters listed in the effect widget as sliders with
+  the plugin's own values. A saved project keeps the plugin's state; one that can't be found
+  stays silent, its state kept. Projects are saved as version 6.
+- Mixer, round 3: effects. Up to five per insert, before the fader: an Equalizer (low shelf,
+  mid peak, high shelf) and a Compressor, our own DSP. Each has a light to bypass it, its name
+  opens its knobs in a widget of their own, and a cross takes it out. Projects are saved as
+  version 5.
 - Mixer, round 2: sends. The panel beside the strips shows where the chosen insert sends its
   sound: each send a level to drag (double click for 0 dB) and a cross to take it away, and
   "Send to…" for another insert. The master is a send like any other. Projects are saved as
@@ -71,6 +80,15 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   the owner didn't need it.
 - The mixer is mixed in pieces of at most 256 frames, a bus per insert, so it needs no memory
   of its own on the audio thread and stays the same whatever the block size.
+- Plugins are VST 3 first, CLAP later: the VST 3 SDK is MIT since 3.8 (October 2025), and it is
+  what most Linux plugins and yabridge offer. We host it through Steinberg's C header alone
+  (`vendor/vst3_c_api`), no C++ SDK. Plugin parameters aren't in the undo history: the plugin
+  keeps them, as its state.
+- The built-in effects are a kind in a tagged union rather than behind a vtable: preallocated
+  and without pointers on the audio thread. Their shape (parameters by index, stereo in place)
+  follows the processor interface, so a CLAP plugin joins as another kind in milestone 7.
+- An effect's knobs take effect at the next block, without smoothing: the same in real time and
+  offline. Fast EQ sweeps may zipper; smoothing that counts frames can come later.
 - Sends come before the effect slots: without effects to put in them, slots would be a mock-up.
   A send that would make a loop isn't offered; the engine mixes each insert before those it
   sends to.

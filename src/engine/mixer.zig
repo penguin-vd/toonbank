@@ -5,6 +5,7 @@
 const std = @import("std");
 const graph = @import("graph.zig");
 const gain_zig = @import("gain.zig");
+const effect = @import("effect.zig");
 
 const Gain = gain_zig.Gain;
 const InsertParams = graph.InsertParams;
@@ -24,6 +25,8 @@ pub const Mixer = struct {
     order: [insert_count - 1]u8 = graph.default_order,
     /// Each send's level, the same left and right.
     sends: [insert_count][max_sends]Gain = @splat(@splat(.fixed(.{ 1, 1 }))),
+    effects: [insert_count][effect.max_effects]effect.Processor = @splat(@splat(.{})),
+    sample_rate: f32 = 48000,
     /// Highest absolute level after each insert's fader since the last status that got through.
     peaks: [insert_count][2]f32 = @splat(.{ 0, 0 }),
 
@@ -48,6 +51,20 @@ pub const Mixer = struct {
         if (send >= self.routes[insert].count) return;
         self.routes[insert].sends[send].level = level;
         self.sends[insert][send].set(.{ level, level }, false);
+    }
+
+    pub fn setEffect(self: *Mixer, insert: usize, slot: usize, settings: effect.Settings) void {
+        self.effects[insert][slot].configure(settings, self.sample_rate);
+    }
+
+    pub fn setEffects(self: *Mixer, all: [insert_count][effect.max_effects]effect.Settings) void {
+        for (all, 0..) |slots, i| for (slots, 0..) |settings, k| self.setEffect(i, k, settings);
+    }
+
+    /// Redesigns the filters for another rate.
+    pub fn setSampleRate(self: *Mixer, sample_rate: u32) void {
+        self.sample_rate = @floatFromInt(sample_rate);
+        for (&self.effects) |*slots| for (slots) |*processor| processor.configure(processor.settings, self.sample_rate);
     }
 
     /// Empties the buses for a piece of `frames`.
@@ -83,9 +100,10 @@ pub const Mixer = struct {
         @memcpy(right, master[1][0..frames]);
     }
 
-    /// Applies insert `i`'s fader and pan to its bus, and meters it.
+    /// Runs insert `i`'s effects on its bus, then its fader and pan, and meters it.
     fn run(self: *Mixer, i: usize, frames: usize) void {
         const bus = &self.buses[i];
+        for (&self.effects[i]) |*processor| processor.process(bus[0][0..frames], bus[1][0..frames]);
         const gain = &self.gains[i];
         for (0..frames) |f| {
             const g = gain.at(gain.elapsed + f + 1);

@@ -20,6 +20,7 @@ const channels_zig = @import("views/channels.zig");
 const Playlist = @import("views/playlist.zig").Playlist;
 const Piano = @import("views/piano.zig").Piano;
 const Mixer = @import("views/mixer.zig").Mixer;
+const Effect = @import("views/effect.zig").Effect;
 
 const Rect = rl.Rectangle;
 const Project = core.project.Project;
@@ -52,6 +53,8 @@ pub const Settings = struct {
     /// Where which widgets are open, and the project's file, are remembered; null forgets them.
     state_path: ?[]const u8 = null,
     home: []const u8,
+    /// Where VST 3 plugins are looked for.
+    plugins: []const []const u8 = &.{},
 };
 
 pub const App = struct {
@@ -70,6 +73,8 @@ pub const App = struct {
     playlist: Playlist = .{},
     piano: Piano = .{},
     mixer: Mixer = .{},
+    effect: Effect = .{},
+    plugins: core.plugin.Host,
     audio: ?Audio = null,
 
     history: History,
@@ -117,6 +122,7 @@ pub const App = struct {
             .history = try .init(gpa, project),
             .loader = .{ .gpa = gpa, .io = io },
             .browser = .init(gpa, io, settings.library),
+            .plugins = .{ .gpa = gpa },
         };
         self.recallWidgets();
         return self;
@@ -130,6 +136,7 @@ pub const App = struct {
         self.history.deinit();
         self.dialog.deinit(self.gpa);
         if (self.project_path) |path| self.gpa.free(path);
+        self.plugins.deinit();
         self.* = undefined;
     }
 
@@ -177,13 +184,19 @@ pub const App = struct {
             if (!self.desktop.isOpen(id)) continue;
             const rect = self.desktop.rect(id, area);
             ui.layer = .{ .window = id };
-            if (window.frame(ui, rect, id.title(), !id.fixed())) self.desktop.close(id);
+            var heading: [64]u8 = undefined;
+            const title = if (id == .effect) self.effect.title(self, &heading) else id.title();
+            if (window.frame(ui, rect, title, !id.fixed())) self.desktop.close(id);
             const content = window.content(rect);
             switch (id) {
-                .browser, .mixer => {
+                .browser, .mixer, .effect => {
                     ui.pushClip(content);
                     defer ui.popClip();
-                    if (id == .browser) action = self.browser.frame(ui, content) else self.mixer.frame(self, content);
+                    switch (id) {
+                        .browser => action = self.browser.frame(ui, content),
+                        .mixer => self.mixer.frame(self, content),
+                        else => self.effect.frame(self, content),
+                    }
                 },
                 // These put controls in their title bar too, and clip their own parts.
                 .channels => self.channels.frame(self, rect),
@@ -268,6 +281,7 @@ pub const App = struct {
             return self.fail("Can't open {s}: {s}", .{ std.fs.path.basename(path), @errorName(err) });
         };
         self.replaceProject(&loaded, path);
+        self.makePlugins();
         for (self.project.channels.items, 0..) |channel, i| {
             // One load serves every channel using the file.
             const asked = for (self.project.channels.items[0..i]) |earlier| {
@@ -524,7 +538,7 @@ pub const App = struct {
     fn openWidgets(self: *const App) u8 {
         var bits: u8 = 0;
         for (std.enums.values(WindowId)) |id| {
-            if (self.desktop.isOpen(id)) bits |= @as(u8, 1) << @backingInt(id);
+            if (id.remembered() and self.desktop.isOpen(id)) bits |= @as(u8, 1) << @backingInt(id);
         }
         return bits;
     }
@@ -537,7 +551,7 @@ pub const App = struct {
         defer arena.deinit();
         const state = core.state.load(arena.allocator(), self.io, path) orelse return;
         for (std.enums.values(WindowId)) |id| {
-            if (id.fixed()) continue;
+            if (id.fixed() or !id.remembered()) continue;
             const was = for (state.open) |name| {
                 if (std.mem.eql(u8, name, @tagName(id))) break true;
             } else false;
@@ -569,7 +583,7 @@ pub const App = struct {
         var names: [std.enums.values(WindowId).len][]const u8 = undefined;
         var count: usize = 0;
         for (std.enums.values(WindowId)) |id| {
-            if (!self.desktop.isOpen(id)) continue;
+            if (!id.remembered() or !self.desktop.isOpen(id)) continue;
             names[count] = @tagName(id);
             count += 1;
         }
@@ -598,6 +612,66 @@ pub const App = struct {
 
     pub fn removeSend(self: *App, insert: usize, which: usize) void {
         self.project.removeSend(insert, which);
+        self.dirty = true;
+    }
+
+    /// Changes an effect's knobs or switch without a new graph.
+    pub fn setEffect(self: *App, insert: usize, slot: usize, settings: core.effect.Settings) void {
+        self.project.effects[insert][slot] = settings;
+        self.touch();
+        self.sendOrRebuild(.{ .set_effect = .{ .insert = @intCast(insert), .slot = @intCast(slot), .settings = settings } });
+    }
+
+    /// Shows an effect's knobs in the effect widget, on top.
+    pub fn openEffect(self: *App, insert: usize, slot: usize) void {
+        self.effect.target = .{ .insert = insert, .slot = slot };
+        self.effect.scroll = 0;
+        if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
+    }
+
+    /// Lists the plugins in the plugin folders, the first time it is asked. Runs their code.
+    pub fn scanPlugins(self: *App) void {
+        if (!self.plugins.scanned) self.plugins.scan(self.io, self.settings.plugins);
+    }
+
+    /// Puts the plugin `offer` names in the insert's first empty slot.
+    pub fn addPluginEffect(self: *App, insert: usize, offer: core.plugin.Offer) void {
+        const plugin = core.plugin.Plugin.create(self.gpa, offer.bundle, offer.class.cid, offer.class.label()) catch |err| {
+            return self.fail("Can't add {s}: {s}", .{ offer.class.label(), @errorName(err) });
+        };
+        self.plugins.instantiate(plugin, @floatFromInt(self.engine.sample_rate)) catch |err| {
+            plugin.release(self.gpa);
+            return self.fail("Can't start {s}: {s}", .{ offer.class.label(), @errorName(err) });
+        };
+        if (self.project.addPlugin(insert, plugin)) self.dirty = true;
+    }
+
+    /// Starts the project's plugins that aren't running; one that can't stays silent.
+    fn makePlugins(self: *App) void {
+        for (self.project.effects) |slots| for (slots) |settings| {
+            const plugin = settings.plugin orelse continue;
+            if (plugin.instance != null) continue;
+            self.plugins.instantiate(plugin, @floatFromInt(self.engine.sample_rate)) catch |err| {
+                self.fail("Can't start {s}: {s}", .{ plugin.name, @errorName(err) });
+            };
+        };
+    }
+
+    /// Changes a plugin's parameter: its controller now, its processor at the next block. Not
+    /// part of the undo history: the plugin keeps it.
+    pub fn setPluginParam(self: *App, insert: usize, slot: usize, id: u32, value: f64) void {
+        const plugin = self.project.effects[insert][slot].plugin orelse return;
+        const instance = plugin.instance orelse return;
+        instance.setValue(id, value);
+        self.send(.{ .set_plugin_param = .{ .insert = @intCast(insert), .slot = @intCast(slot), .id = id, .value = value } });
+    }
+
+    pub fn addEffect(self: *App, insert: usize, kind: core.effect.Kind) void {
+        if (self.project.addEffect(insert, kind)) self.dirty = true;
+    }
+
+    pub fn removeEffect(self: *App, insert: usize, slot: usize) void {
+        self.project.removeEffect(insert, slot);
         self.dirty = true;
     }
 

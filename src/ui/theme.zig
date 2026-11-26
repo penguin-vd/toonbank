@@ -300,6 +300,30 @@ pub const mixer = struct {
     pub const send_remove = 18;
     /// A send's level per pixel dragged, as fader travel.
     pub const send_per_pixel = 0.005;
+    /// An effect's on light, and the room it is clicked in.
+    pub const light = 8;
+    pub const light_area = 18;
+};
+
+/// The effect widget.
+pub const effect = struct {
+    /// Room for seven knobs in a row: the equalizer's.
+    pub const default_width = 7 * cell_width + 2 * pad;
+    pub const default_height = 210;
+    pub const min_width = 260;
+    pub const min_height = 170;
+    pub const pad = space.m;
+    pub const power_width = 120;
+    pub const power_height = 24;
+    pub const gap = space.s;
+    pub const knob = 36;
+    pub const cell_width = 72;
+    pub const cell_height = 84;
+    pub const caption = 15;
+    /// A plugin's parameters, one row each: name, slider, value.
+    pub const param_height = 28;
+    pub const param_name_share = 0.4;
+    pub const param_value_width = 96;
 };
 
 pub const routing = struct {

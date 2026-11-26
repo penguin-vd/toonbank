@@ -10,6 +10,7 @@ const ChannelParams = graph_zig.ChannelParams;
 pub const InsertParams = graph_zig.InsertParams;
 pub const Route = graph_zig.Route;
 pub const Send = graph_zig.Send;
+pub const effect = @import("../engine/effect.zig");
 pub const insert_count = graph_zig.insert_count;
 const NoteEvent = graph_zig.NoteEvent;
 const max_channels = graph_zig.max_channels;
@@ -119,6 +120,8 @@ pub const Project = struct {
     /// The mixer's master and inserts, and where each sends its output.
     inserts: [insert_count]InsertParams = @splat(.{}),
     routes: [insert_count]Route = graph_zig.default_routes,
+    /// Each insert's effects, filled from the first slot on.
+    effects: [insert_count][effect.max_effects]effect.Settings = @splat(@splat(.{})),
     /// Whether the transport plays the current pattern or the playlist.
     mode: Mode = .pattern,
     /// The file being auditioned from the browser.
@@ -137,6 +140,7 @@ pub const Project = struct {
         self.patterns.deinit(self.gpa);
         self.clips.deinit(self.gpa);
         if (self.preview) |sample| sample.release(self.gpa);
+        for (self.effects) |slots| for (slots) |settings| if (settings.plugin) |plugin| plugin.release(self.gpa);
         self.* = undefined;
     }
 
@@ -219,6 +223,41 @@ pub const Project = struct {
         return order;
     }
 
+    /// Puts a `kind` of effect in the insert's first empty slot. Says whether there was one.
+    pub fn addEffect(self: *Project, insert: usize, kind: effect.Kind) bool {
+        for (&self.effects[insert]) |*slot| {
+            if (slot.kind != .none) continue;
+            slot.* = .init(kind);
+            return true;
+        }
+        return false;
+    }
+
+    /// Puts `plugin` (whose reference it takes over) in the insert's first empty slot.
+    pub fn addPlugin(self: *Project, insert: usize, plugin: *effect.Plugin) bool {
+        for (&self.effects[insert]) |*slot| {
+            if (slot.kind != .none) continue;
+            slot.* = .{ .kind = .plugin, .plugin = plugin };
+            return true;
+        }
+        plugin.release(self.gpa);
+        return false;
+    }
+
+    /// Takes the effect out; those after it move up.
+    pub fn removeEffect(self: *Project, insert: usize, slot: usize) void {
+        const slots = &self.effects[insert];
+        if (slots[slot].plugin) |plugin| plugin.release(self.gpa);
+        std.mem.copyForwards(effect.Settings, slots[slot .. slots.len - 1], slots[slot + 1 ..]);
+        slots[slots.len - 1] = .{};
+    }
+
+    /// How many effects the insert holds.
+    pub fn effectCount(self: *const Project, insert: usize) usize {
+        for (self.effects[insert], 0..) |slot, k| if (slot.kind == .none) return k;
+        return effect.max_effects;
+    }
+
     fn freeInsert(self: *const Project) u8 {
         var used: [insert_count]bool = @splat(false);
         for (self.channels.items) |channel| used[channel.insert] = true;
@@ -259,7 +298,12 @@ pub const Project = struct {
             .muted_tracks = self.muted_tracks,
             .inserts = self.inserts,
             .routes = self.routes,
+            .effects = self.effects,
             .mode = self.mode,
+        };
+        // Shared, not copied: the copy holds references of its own.
+        for (copy.effects) |slots| for (slots) |settings| if (settings.plugin) |plugin| {
+            _ = plugin.retain();
         };
         errdefer copy.deinit();
         try copy.clips.appendSlice(gpa, self.clips.items);
@@ -286,6 +330,7 @@ pub const Project = struct {
         if (a.clips.items.len != b.clips.items.len) return false;
         if (!std.meta.eql(a.inserts, b.inserts)) return false;
         for (a.routes, b.routes) |x, y| if (!x.eql(y)) return false;
+        for (a.effects, b.effects) |x, y| for (x, y) |l, r| if (!l.eql(r)) return false;
         for (a.clips.items, b.clips.items) |x, y| if (!std.meta.eql(x, y)) return false;
         for (a.channels.items, b.channels.items) |x, y| {
             if (x.slot != y.slot or x.insert != y.insert or !std.meta.eql(x.params, y.params)) return false;
@@ -440,10 +485,14 @@ pub const Project = struct {
             .loop_ticks = loop,
             .inserts = self.inserts,
             .routes = self.routes,
+            .effects = self.effects,
             .order = self.mixOrder() orelse return error.RoutingLoop,
             .events = try events.toOwnedSlice(gpa),
         };
         // Nothing can fail from here, so the references can't leak.
+        for (graph.effects) |slots| for (slots) |settings| if (settings.plugin) |plugin| {
+            _ = plugin.retain();
+        };
         for (self.channels.items) |channel| {
             graph.slots[channel.slot] = .{
                 .sample = if (channel.sample) |sample| sample.retain() else null,

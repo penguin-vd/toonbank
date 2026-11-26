@@ -2,6 +2,8 @@
 
 pub const SpscQueue = @import("util/spsc.zig").SpscQueue;
 pub const interpolate = @import("dsp/interpolate.zig");
+pub const biquad = @import("dsp/biquad.zig");
+pub const compressor = @import("dsp/compressor.zig");
 pub const sample = @import("io/sample.zig");
 pub const loader = @import("io/loader.zig");
 pub const config = @import("io/config.zig");
@@ -12,14 +14,19 @@ pub const time = @import("engine/time.zig");
 pub const messages = @import("engine/messages.zig");
 pub const graph = @import("engine/graph.zig");
 pub const sampler = @import("engine/sampler.zig");
+pub const effect = @import("engine/effect.zig");
 pub const Engine = @import("engine/engine.zig").Engine;
 pub const project = @import("model/project.zig");
 pub const notes = @import("model/notes.zig");
 pub const offline = @import("backend/offline.zig");
+pub const vst3 = @import("plugin/vst3.zig");
+pub const plugin = @import("plugin/plugin.zig");
 
 test {
     _ = @import("util/spsc.zig");
     _ = interpolate;
+    _ = biquad;
+    _ = compressor;
     _ = sample;
     _ = loader;
     _ = config;
@@ -28,7 +35,10 @@ test {
     _ = history;
     _ = time;
     _ = Engine;
+    _ = effect;
     _ = project;
     _ = notes;
     _ = offline;
+    _ = vst3;
+    _ = plugin;
 }
