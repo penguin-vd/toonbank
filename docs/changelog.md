@@ -50,6 +50,12 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   instruments for channels, with their parameters, their state in the project and their own
   window. The lists show which kind each plugin is. The scan looks into the plugin folders'
   folders too, which finds yabridge's VST 3 bridges in ~/.vst3/yabridge as well.
+- `"wine"` in config.json names the Wine that yabridge starts Windows plugins with, for
+  toonbank only: a build with 32-bit support (like Kron4ek's) runs 32-bit plugins such as
+  MeowSynth and CamelCrusher, which Arch's WoW64-only Wine can't.
+- The plugin tests give an instrument a few blocks before its first note, as the app does
+  (Ramzoid's 808 Cooker ignores notes in its first two), and keep yabridge's log out of the
+  test output. The probe's plugin checks work with a VST2 effect too.
 - A plugin's window keeps the size its editor asks for, so a tiling window manager lets it
   float rather than stretch it. `zig build probe -- --plugins DIR --shot X.png --plugin-shots`
   keeps pictures of the plugins' windows, which it shows for a moment.

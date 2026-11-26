@@ -84,7 +84,13 @@ fn describeVst2(init: std.process.Init, arena: std.mem.Allocator) !void {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
-    core.vst2.allowExecutableStacks(init, arena);
+    {
+        // Before anything else: it may start toonbank again.
+        const home = init.environ_map.get("HOME") orelse ".";
+        const path = try core.config.filePath(arena, init.environ_map.get("XDG_CONFIG_HOME"), home);
+        const wine = if (core.config.Config.load(arena, init.io, path, home)) |config| config.wine else |_| null;
+        core.vst2.prepareEnvironment(init, arena, wine);
+    }
     try describeVst2(init, arena);
 
     var args = try init.minimal.args.iterateAllocator(arena);

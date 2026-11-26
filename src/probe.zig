@@ -49,7 +49,7 @@ var width: f32 = theme.window.width;
 var height: f32 = theme.window.height;
 
 pub fn main(init: std.process.Init) !void {
-    core.vst2.allowExecutableStacks(init, init.arena.allocator());
+    core.vst2.prepareEnvironment(init, init.arena.allocator(), null);
     var args = try init.minimal.args.iterateAllocator(init.arena.allocator());
     _ = args.skip();
     var shot: ?[:0]const u8 = null;
@@ -649,9 +649,16 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     try expect(p.app.saveProject(projects_folder ++ "/plugin.toonbank") and !p.app.unsaved(), "saved, nothing is left to save");
     // As a plugin does: its controller takes the value, then tells the host.
     instance.setValue(first.id, 0.25);
-    _ = instance.vst3.handler.vtbl.performEdit.?(&instance.vst3.handler, first.id, 0.25);
+    switch (instance) {
+        .vst3 => |i| _ = i.handler.vtbl.performEdit.?(&i.handler, first.id, 0.25),
+        .vst2 => |i| i.recordEdit(first.id, 0.25),
+    }
     p.frames(1);
-    try expect(instance.vst3.handler.count == 0 and p.app.unsaved(), "an edit in its window reaches the processor and asks to be saved");
+    const left = switch (instance) {
+        .vst3 => |i| i.handler.count,
+        .vst2 => |i| i.edit_count,
+    };
+    try expect(left == 0 and p.app.unsaved(), "an edit in its window reaches the processor and asks to be saved");
 
     // Saved and opened again, it comes back with its parameter where it was.
     const changed = instance.value(first.id);

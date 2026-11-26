@@ -229,22 +229,36 @@ fn hostCallback(effect: ?*AEffect, opcode: i32, index: i32, value: isize, ptr: ?
     }
 }
 
-/// Old VST2 plugins ask for an executable stack, which glibc (since 2.41) only allows a program
-/// told so as it starts: toonbank starts itself again, once, with that said.
-pub fn allowExecutableStacks(init: std.process.Init, arena: std.mem.Allocator) void {
+/// Sets up the environment plugins need, starting toonbank again, once, if it has to change:
+/// glibc reads it only as a program starts. Old VST2 plugins ask for an executable stack, which
+/// glibc (since 2.41) only allows a program told so. `wine`, if given, is the Wine yabridge
+/// starts Windows plugins with (`WINELOADER`): Arch's is WoW64 only, which can't run yabridge's
+/// 32-bit host.
+pub fn prepareEnvironment(init: std.process.Init, arena: std.mem.Allocator, wine: ?[]const u8) void {
+    var changed = false;
     const key = "GLIBC_TUNABLES";
     const tunable = "glibc.rtld.execstack=2";
     const now = init.environ_map.get(key);
-    if (now) |value| if (std.mem.find(u8, value, "glibc.rtld.execstack") != null) return;
-    const value = if (now) |old| std.fmt.allocPrint(arena, "{s}:{s}", .{ old, tunable }) catch return else tunable;
-    init.environ_map.put(key, value) catch return;
+    if (now == null or std.mem.find(u8, now.?, "glibc.rtld.execstack") == null) {
+        const value = if (now) |old| std.fmt.allocPrint(arena, "{s}:{s}", .{ old, tunable }) catch return else tunable;
+        init.environ_map.put(key, value) catch return;
+        changed = true;
+    }
+    if (wine) |loader| {
+        const before = init.environ_map.get("WINELOADER");
+        if (before == null or !std.mem.eql(u8, before.?, loader)) {
+            init.environ_map.put("WINELOADER", loader) catch return;
+            changed = true;
+        }
+    }
+    if (!changed) return;
     const argv = init.minimal.args.toSlice(arena) catch return;
     const err = std.process.replace(init.io, .{
         .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = "/proc/self/exe" } },
         .argv = argv,
         .environ_map = init.environ_map,
     });
-    std.log.warn("can't allow old plugins their executable stack: {s}", .{@errorName(err)});
+    std.log.warn("can't set up the environment for plugins: {s}", .{@errorName(err)});
 }
 
 // Modules and the plugins in them.
@@ -406,7 +420,8 @@ pub const Instance = struct {
         gpa.destroy(self);
     }
 
-    fn recordEdit(self: *Instance, id: u32, value_now: f32) void {
+    /// An edit the plugin's window reports (`audioMasterAutomate`), for the host to take.
+    pub fn recordEdit(self: *Instance, id: u32, value_now: f32) void {
         for (self.edits[0..self.edit_count]) |*e| if (e.id == id) {
             e.value = value_now;
             return;
@@ -636,13 +651,14 @@ test "loads a plugin, lists its parameters, runs audio through it and keeps its 
             l.* = 0.5 * @sin(t * 0.05);
             r.* = l.*;
         }
-        // An instrument gets a note to play; an effect, the sine.
+        // An instrument gets a note to play, a few blocks in (some, like Ramzoid's 808 Cooker,
+        // ignore notes in their first blocks); an effect, the sine.
         const play = [_]Note{.{ .offset = 0, .key = 60, .velocity = 0.8, .on = true }};
         if (class.kind == .instrument) {
             @memset(&left, 0);
             @memset(&right, 0);
         }
-        instance.process(&left, &right, if (class.kind == .instrument and block == 0) &play else &.{}, .{ .playing = true, .frame = block * max_block });
+        instance.process(&left, &right, if (class.kind == .instrument and block == 4) &play else &.{}, .{ .playing = true, .frame = block * max_block });
         for (left) |x| {
             try std.testing.expect(std.math.isFinite(x));
             energy += x * x;

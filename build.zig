@@ -120,6 +120,11 @@ pub fn build(b: *std.Build) void {
         });
         const run = b.addRunArtifact(tests);
         // Plugins for the VST 3 and VST2 tests to load; without them those tests are skipped.
+        // yabridge's bridges (and Wine) talk on stderr, which fails a test step: into a file
+        // (relative to the build root, where the tests run).
+        if (test_vst3 != null or test_vst2 != null) {
+            run.setEnvironmentVariable("YABRIDGE_DEBUG_FILE", ".zig-cache/yabridge.log");
+        }
         if (test_vst3) |path| {
             run.setEnvironmentVariable("TOONBANK_TEST_VST3", path);
             run.has_side_effects = true;

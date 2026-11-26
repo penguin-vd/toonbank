@@ -24,12 +24,16 @@ const File = struct {
     library: []const []const u8 = &.{},
     /// Where projects are saved and opened.
     projects: []const u8 = "~/Documents/toonbank",
+    /// The Wine that yabridge starts Windows plugins with (`WINELOADER`); else the system's.
+    wine: ?[]const u8 = null,
 };
 
 pub const Config = struct {
     /// Absolute paths.
     library: []const []const u8,
     projects: []const u8,
+    /// An absolute path, if set.
+    wine: ?[]const u8,
     arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *Config) void {
@@ -61,7 +65,8 @@ pub const Config = struct {
         const library = try allocator.alloc([]const u8, file.library.len);
         for (library, file.library) |*out, entry| out.* = try expand(allocator, entry, home);
         const projects = try expand(allocator, file.projects, home);
-        return .{ .library = library, .projects = projects, .arena = arena };
+        const wine = if (file.wine) |loader| try expand(allocator, loader, home) else null;
+        return .{ .library = library, .projects = projects, .wine = wine, .arena = arena };
     }
 };
 
@@ -105,6 +110,12 @@ test "writes a default once, and expands the folders it reads" {
     try testing.expectEqualStrings("/home/someone/Samples", second.library[0]);
     try testing.expectEqualStrings("/srv/loops", second.library[1]);
     try testing.expectEqualStrings("/home/someone/Music", second.library[2]);
+    try testing.expect(first.wine == null);
+
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "{ \"wine\": \"~/wine/bin/wine\" }" });
+    var third = try Config.load(testing.allocator, testing.io, path, "/home/someone");
+    defer third.deinit();
+    try testing.expectEqualStrings("/home/someone/wine/bin/wine", third.wine.?);
 }
 
 test "leaves a broken file as it is" {

@@ -991,13 +991,14 @@ test "loads a plugin, lists its parameters, runs audio through it and keeps its 
             l.* = 0.5 * @sin(t * 0.05);
             r.* = l.*;
         }
-        // An instrument gets a note to play; an effect, the sine.
+        // An instrument gets a note to play, a few blocks in (some, like Ramzoid's 808 Cooker,
+        // ignore notes in their first blocks); an effect, the sine.
         const play = [_]Note{.{ .offset = 0, .key = 60, .velocity = 0.8, .on = true }};
         if (class.kind == .instrument) {
             @memset(&left, 0);
             @memset(&right, 0);
         }
-        instance.process(&left, &right, if (class.kind == .instrument and block == 0) &play else &.{}, .{ .playing = true, .frame = block * max_block });
+        instance.process(&left, &right, if (class.kind == .instrument and block == 4) &play else &.{}, .{ .playing = true, .frame = block * max_block });
         for (left) |x| {
             try std.testing.expect(std.math.isFinite(x));
             energy += x * x;

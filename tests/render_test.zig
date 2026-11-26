@@ -550,7 +550,12 @@ test "a channel played by a plugin instrument sounds its notes through its inser
     const index = try rig.project.addInstrument(plugin);
     rig.project.channels.items[index].params.gain = 1;
     _ = try rig.project.addNote(index, .{ .tick = 0, .length = 480, .key = 60 });
-    try rig.play();
+    // A few blocks before it plays, as in the app: some plugins (Ramzoid's 808 Cooker) ignore
+    // notes in their first blocks.
+    try rig.load();
+    var before = try rig.render(1024, 256);
+    before.deinit(gpa);
+    try rig.send(.play);
     var out = try rig.render(24_000, 256); // half a second: the note and its release
     defer out.deinit(gpa);
     var energy: f32 = 0;
