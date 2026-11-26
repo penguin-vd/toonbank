@@ -66,19 +66,12 @@ const Options = struct {
     }
 };
 
-/// `toonbank --describe-vst2 PATH`: says what the VST2 plugin at PATH is, for the plugin scan,
-/// which asks in a process of its own in case the plugin crashes. Ends the process.
-fn describeVst2(init: std.process.Init, arena: std.mem.Allocator) !void {
+/// `toonbank --describe PATH`: says what the plugins in the file at PATH are, for the plugin
+/// scan, which asks in a process of its own in case a plugin crashes. Ends the process.
+fn describePlugin(init: std.process.Init, arena: std.mem.Allocator) !void {
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 3 or !std.mem.eql(u8, args[1], "--describe-vst2")) return;
-    const path = args[2];
-    const module = core.vst2.Module.open(arena, path) catch std.process.exit(core.plugin.not_a_plugin);
-    const class = (module.describe(path) catch std.process.exit(core.plugin.not_a_plugin)) orelse std.process.exit(core.plugin.not_a_plugin);
-    var buffer: [256]u8 = undefined;
-    const line = try core.plugin.describeLine(&buffer, class);
-    try std.Io.File.stdout().writeStreamingAll(init.io, line);
-    // Not `module.close`: some plugins leave threads behind that a closed library would crash.
-    std.process.exit(0);
+    if (args.len != 3 or !std.mem.eql(u8, args[1], "--describe")) return;
+    std.process.exit(core.plugin.describe(arena, init.io, args[2]));
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -91,7 +84,7 @@ pub fn main(init: std.process.Init) !void {
         const wine = if (core.config.Config.load(arena, init.io, path, home)) |config| config.wine else |_| null;
         core.vst2.prepareEnvironment(init, arena, wine);
     }
-    try describeVst2(init, arena);
+    try describePlugin(init, arena);
 
     var args = try init.minimal.args.iterateAllocator(arena);
     _ = args.skip();
@@ -123,7 +116,7 @@ pub fn main(init: std.process.Init) !void {
         .plugins = if (options.plugins.items.len > 0) options.plugins.items else try core.plugin.standardFolders(arena, home),
     });
     defer app.deinit();
-    // VST2 plugins are scanned by this same program, in a process of its own.
+    // Plugins are scanned by this same program, in a process of its own.
     app.plugins.describer = "/proc/self/exe";
 
     if (options.project) |path| {

@@ -60,6 +60,12 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   float rather than stretch it. `zig build probe -- --plugins DIR --shot X.png --plugin-shots`
   keeps pictures of the plugins' windows, which it shows for a moment.
 - A search above a plugin's parameters finds them by name.
+- CLAP plugins, next to VST 3 and VST2: `.clap` files in ~/.clap, /usr/lib/clap and
+  /usr/local/lib/clap, as effects and instruments, with their parameters, their state in the
+  project, their own window, and the tempo and playhead. `zig build test -Dtest-clap=X.clap`
+  tries one. Milestone 5 (.flp import) is dropped.
+- The plugin scan runs in the background: the menus open at once and say when they are still
+  looking for plugins.
 - What is turned in a plugin's own window reaches its sound for every plugin, not only those
   that pass it on themselves, and a project with a plugin turned since saving asks to be saved.
 - Plugins, round 3: their own windows. "Window" in the effect widget opens the plugin's own
@@ -100,9 +106,14 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - toonbank starts itself again at once with `GLIBC_TUNABLES=glibc.rtld.execstack=2`: old VST2
   plugins (RaveGenerator2) ask for an executable stack, which glibc 2.41 and later refuses to
   load unless the program is told so at its start.
-- VST2 plugins are described for the lists by `toonbank --describe-vst2 PATH`, in a process
-  of its own: yabridge ends the whole process when its Wine host won't start, and a plugin
-  that crashes that way then only leaves the list.
+- Plugins are described for the lists by `toonbank --describe PATH`, in a process of its own
+  (VST2 since it came; VST 3 and CLAP too since the scan left the UI thread): yabridge ends the
+  whole process when its Wine host won't start, and a plugin that crashes then only leaves
+  the list. The scan is a thread of its own rather than the sample loader, so a slow plugin
+  never holds up a sample.
+- A CLAP plugin is named in a project by its file and the first 16 bytes of the SHA-256 of its
+  id, like a VST 3 class id, so projects need no new file version.
+- All of our own plugins are to be CLAP, the EQ and compressor too (owner, 2026-11-26).
 - Undo keeps copies of the model rather than a list of commands: every edit, present and future,
   is undoable without code of its own, and a drag or stroke is one step.
 - Saving and undo (milestone 6) came before the mixer and the .flp import.

@@ -339,6 +339,7 @@ pub const Mixer = struct {
                 self.plugin_choices[n] = k;
                 n += 1;
             }
+            if (app.plugins.scanning()) menu.add("Looking for plugins…", .{ .enabled = false, .divided = true });
             app.openDropdown(menu);
         }
     }

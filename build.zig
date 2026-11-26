@@ -30,6 +30,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     core.addImport("vst3", vst3.createModule());
+    // CLAP's headers (MIT), for hosting CLAP plugins.
+    const clap = b.addTranslateC(.{
+        .root_source_file = b.path("vendor/clap/include/clap/clap.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    core.addImport("clap", clap.createModule());
     core.addCSourceFile(.{ .file = b.path("vendor/dr_libs/dr_wav.c") });
 
     // JACK (served by pipewire-jack).
@@ -106,6 +113,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the headless tests");
     const test_vst3 = b.option([]const u8, "test-vst3", "A .vst3 bundle for the plugin test to load (else it is skipped)");
     const test_vst2 = b.option([]const u8, "test-vst2", "A VST2 .so for the plugin test to load (else it is skipped)");
+    const test_clap = b.option([]const u8, "test-clap", "A .clap for the plugin test to load (else it is skipped)");
     const render_tests = b.createModule(.{
         .root_source_file = b.path("tests/render_test.zig"),
         .target = target,
@@ -119,7 +127,7 @@ pub fn build(b: *std.Build) void {
             .use_lld = use_lld,
         });
         const run = b.addRunArtifact(tests);
-        // Plugins for the VST 3 and VST2 tests to load; without them those tests are skipped.
+        // Plugins for the VST 3, VST2 and CLAP tests to load; without them those tests are skipped.
         // yabridge's bridges (and Wine) talk on stderr, which fails a test step: into a file
         // (relative to the build root, where the tests run).
         if (test_vst3 != null or test_vst2 != null) {
@@ -127,6 +135,10 @@ pub fn build(b: *std.Build) void {
         }
         if (test_vst3) |path| {
             run.setEnvironmentVariable("TOONBANK_TEST_VST3", path);
+            run.has_side_effects = true;
+        }
+        if (test_clap) |path| {
+            run.setEnvironmentVariable("TOONBANK_TEST_CLAP", path);
             run.has_side_effects = true;
         }
         if (test_vst2) |path| {

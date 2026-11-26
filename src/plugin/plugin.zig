@@ -5,12 +5,17 @@
 //! project can find it again; until it is made (or if it can't be), it is silent and keeps the
 //! state it was saved with.
 //!
-//! VST 3 and VST2 plugins sit behind the same `Plugin`, told apart by their file: a `.vst3`
-//! bundle or a VST2 `.so`.
+//! VST 3, VST2 and CLAP plugins sit behind the same `Plugin`, told apart by their file: a
+//! `.vst3` bundle, a VST2 `.so` or a `.clap`.
+//!
+//! The scan asks what each file holds in a process of its own (`toonbank --describe PATH`),
+//! on a thread of its own: a plugin that crashes only leaves the list, and one that is slow
+//! never stops the UI.
 
 const std = @import("std");
 const vst3 = @import("vst3.zig");
 const vst2 = @import("vst2.zig");
+const clap = @import("clap.zig");
 const types = @import("types.zig");
 
 pub const Param = types.Param;
@@ -22,15 +27,25 @@ pub const Transport = types.Transport;
 pub const Format = enum {
     vst3,
     vst2,
+    clap,
 
     pub fn of(path: []const u8) Format {
-        return if (std.mem.endsWith(u8, std.mem.trimEnd(u8, path, "/"), ".vst3")) .vst3 else .vst2;
+        const trimmed = std.mem.trimEnd(u8, path, "/");
+        if (std.mem.endsWith(u8, trimmed, ".vst3")) return .vst3;
+        if (std.mem.endsWith(u8, trimmed, ".clap")) return .clap;
+        return .vst2;
+    }
+
+    /// Whether a file of this name may be a plugin.
+    fn candidate(name: []const u8) bool {
+        return std.mem.endsWith(u8, name, ".vst3") or std.mem.endsWith(u8, name, ".clap") or std.mem.endsWith(u8, name, ".so");
     }
 
     pub fn label(self: Format) [:0]const u8 {
         return switch (self) {
             .vst3 => "VST 3",
             .vst2 => "VST 2",
+            .clap => "CLAP",
         };
     }
 };
@@ -39,6 +54,7 @@ pub const Format = enum {
 pub const Instance = union(Format) {
     vst3: *vst3.Instance,
     vst2: *vst2.Instance,
+    clap: *clap.Instance,
 
     pub fn params(self: Instance) []const Param {
         return switch (self) {
@@ -49,6 +65,15 @@ pub const Instance = union(Format) {
     pub fn takeEdits(self: Instance) []const Edit {
         return switch (self) {
             inline else => |i| i.takeEdits(),
+        };
+    }
+
+    /// Whether the plugin's state changed inside it since the last call (CLAP says so). UI
+    /// thread.
+    pub fn takeDirty(self: Instance) bool {
+        return switch (self) {
+            .clap => |i| i.takeDirty(),
+            else => false,
         };
     }
 
@@ -99,8 +124,9 @@ pub const Instance = union(Format) {
 
 pub const Plugin = struct {
     refs: u32 = 1,
-    /// The `.vst3` folder or the VST2 `.so`. Owned.
+    /// The `.vst3` folder, the VST2 `.so` or the `.clap`. Owned.
     bundle: []u8,
+    /// VST 3: the class id; VST2: the unique id; CLAP: `clap.cidOf` the plugin's id.
     cid: [16]u8,
     /// Owned.
     name: []u8,
@@ -157,15 +183,21 @@ pub const Host = struct {
     gpa: std.mem.Allocator,
     modules: std.StringHashMapUnmanaged(*vst3.Module) = .empty,
     modules2: std.StringHashMapUnmanaged(*vst2.Module) = .empty,
-    /// Filled by `scan`. The bundles' paths are owned.
+    modules_clap: std.StringHashMapUnmanaged(*clap.Module) = .empty,
+    /// Filled by the scan. The bundles' paths are owned.
     offers: std.ArrayList(Offer) = .empty,
     scanned: bool = false,
-    /// A program that describes a VST2 plugin in a process of its own (`toonbank
-    /// --describe-vst2 PATH`), so one that crashes only leaves the list: yabridge ends the
-    /// whole process when its Wine host won't start. Null describes them here.
+    /// A program that describes a plugin file in a process of its own (`toonbank --describe
+    /// PATH`), so one that crashes only leaves the list: yabridge ends the whole process when
+    /// its Wine host won't start. With one, the scan runs on a thread of its own; without,
+    /// `startScan` describes them here, at once.
     describer: ?[]const u8 = null,
+    /// The scan running in the background.
+    scanner: ?*Scanner = null,
 
     pub fn deinit(self: *Host) void {
+        if (self.scanner) |scanner| scanner.stop();
+        self.scanner = null;
         var it = self.modules.iterator();
         while (it.next()) |entry| {
             // A module still playing closes with its last instance.
@@ -179,6 +211,12 @@ pub const Host = struct {
             self.gpa.free(entry.key_ptr.*);
         }
         self.modules2.deinit(self.gpa);
+        var it3 = self.modules_clap.iterator();
+        while (it3.next()) |entry| {
+            if (entry.value_ptr.*.users == 0) entry.value_ptr.*.close(self.gpa) else entry.value_ptr.*.orphaned = true;
+            self.gpa.free(entry.key_ptr.*);
+        }
+        self.modules_clap.deinit(self.gpa);
         for (self.offers.items) |item| self.gpa.free(item.bundle);
         self.offers.deinit(self.gpa);
     }
@@ -205,8 +243,48 @@ pub const Host = struct {
         return opened;
     }
 
-    /// Opens every `.vst3` bundle and VST2 `.so` in `folders` and their folders, and lists the
-    /// plugins inside. One that won't open is left out. Runs the plugins' code.
+    /// The CLAP module of `path`, loaded the first time.
+    pub fn moduleClap(self: *Host, path: []const u8) !*clap.Module {
+        if (self.modules_clap.get(path)) |found| return found;
+        const opened = try clap.Module.open(self.gpa, path);
+        errdefer opened.close(self.gpa);
+        const key = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(key);
+        try self.modules_clap.put(self.gpa, key, opened);
+        return opened;
+    }
+
+    /// Lists the plugins in `folders`, once: in the background with a `describer`, else here
+    /// and now. `poll` takes what the background scan found.
+    pub fn startScan(self: *Host, io: std.Io, folders: []const []const u8) void {
+        if (self.scanned or self.scanner != null) return;
+        const program = self.describer orelse return self.scan(io, folders);
+        self.scanner = Scanner.start(io, program, folders) catch |err| {
+            std.log.warn("can't scan for plugins: {s}", .{@errorName(err)});
+            self.scanned = true;
+            return;
+        };
+    }
+
+    /// Whether the background scan is still going.
+    pub fn scanning(self: *const Host) bool {
+        return self.scanner != null;
+    }
+
+    /// Takes the plugins the background scan found, once it is done. Every UI frame.
+    pub fn poll(self: *Host) void {
+        const scanner = self.scanner orelse return;
+        if (!scanner.done.load(.acquire)) return;
+        scanner.thread.join();
+        for (scanner.found.items) |item| if (!self.offered(item.bundle)) self.offer(item.bundle, item.class);
+        scanner.destroy();
+        self.scanner = null;
+        self.scanned = true;
+    }
+
+    /// Opens every `.vst3` bundle, VST2 `.so` and `.clap` in `folders` and their folders, here
+    /// and now, and lists the plugins inside. One that won't open is left out. Runs the
+    /// plugins' code in this process.
     pub fn scan(self: *Host, io: std.Io, folders: []const []const u8) void {
         self.scanned = true;
         for (folders) |folder| self.scanFolder(io, folder, 0);
@@ -219,10 +297,13 @@ pub const Host = struct {
         while (it.next(io) catch null) |entry| {
             const path = std.fs.path.join(self.gpa, &.{ folder, entry.name }) catch continue;
             defer self.gpa.free(path);
-            if (std.mem.endsWith(u8, entry.name, ".vst3")) {
-                self.offerVst3(path);
-            } else if (std.mem.endsWith(u8, entry.name, ".so")) {
-                self.offerVst2(io, path);
+            if (Format.candidate(entry.name)) {
+                if (self.offered(path)) continue;
+                switch (Format.of(path)) {
+                    .vst3 => self.offerVst3(path),
+                    .vst2 => self.offerVst2(path),
+                    .clap => self.offerClap(path),
+                }
             } else if (depth < max_depth and (entry.kind == .directory or entry.kind == .sym_link)) {
                 self.scanFolder(io, path, depth + 1);
             }
@@ -235,7 +316,6 @@ pub const Host = struct {
     }
 
     fn offerVst3(self: *Host, bundle: []const u8) void {
-        if (self.offered(bundle)) return;
         const opened = self.module(bundle) catch |err| {
             std.log.warn("can't open {s}: {s}", .{ bundle, @errorName(err) });
             return;
@@ -243,18 +323,22 @@ pub const Host = struct {
         for (opened.classes.items) |class| self.offer(bundle, class);
     }
 
-    fn offerVst2(self: *Host, io: std.Io, path: []const u8) void {
-        if (self.offered(path)) return;
-        const found = if (self.describer) |program| describeApart(self.gpa, io, program, path) else blk: {
-            // Not a plugin at all, mostly: a library beside one.
-            const opened = self.module2(path) catch return;
-            break :blk opened.describe(path);
-        };
-        const class = found catch |err| {
+    fn offerVst2(self: *Host, path: []const u8) void {
+        // Not a plugin at all, mostly: a library beside one.
+        const opened = self.module2(path) catch return;
+        const class = opened.describe(path) catch |err| {
             std.log.warn("can't open {s}: {s}", .{ path, @errorName(err) });
             return;
         } orelse return;
         self.offer(path, class);
+    }
+
+    fn offerClap(self: *Host, path: []const u8) void {
+        const opened = self.moduleClap(path) catch |err| {
+            std.log.warn("can't open {s}: {s}", .{ path, @errorName(err) });
+            return;
+        };
+        for (opened.classes.items) |class| self.offer(path, class);
     }
 
     fn offer(self: *Host, path: []const u8, class: Class) void {
@@ -274,6 +358,7 @@ pub const Host = struct {
                 break :blk .{ .vst3 = try vst3.Instance.create(self.gpa, opened, class, sample_rate) };
             },
             .vst2 => .{ .vst2 = try vst2.Instance.create(self.gpa, try self.module2(plugin.bundle), plugin.cid, sample_rate) },
+            .clap => .{ .clap = try clap.Instance.create(self.gpa, try self.moduleClap(plugin.bundle), plugin.cid, sample_rate) },
         };
         if (plugin.state) |state| instance.loadState(state) catch |err| {
             std.log.warn("{s} didn't take its saved state: {s}", .{ plugin.name, @errorName(err) });
@@ -292,32 +377,138 @@ pub const Host = struct {
     }
 };
 
-/// How long a plugin may take to describe itself: through yabridge, Wine starts first.
+/// The background scan: walks the folders and asks a process of its own what each plugin file
+/// holds. Its memory is the C allocator's, so it can be left behind if the program ends first.
+pub const Scanner = struct {
+    io: std.Io,
+    program: []u8,
+    folders: [][]u8,
+    /// The bundles' paths are owned.
+    found: std.ArrayList(Offer) = .empty,
+    done: std.atomic.Value(bool) = .init(false),
+    cancel: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+
+    const a = std.heap.c_allocator;
+
+    fn start(io: std.Io, program: []const u8, folders: []const []const u8) !*Scanner {
+        const self = try a.create(Scanner);
+        errdefer a.destroy(self);
+        self.* = .{ .io = io, .program = try a.dupe(u8, program), .folders = try a.alloc([]u8, folders.len) };
+        for (self.folders, folders) |*to, from| to.* = a.dupe(u8, from) catch &.{};
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
+            self.destroy();
+            return err;
+        };
+        return self;
+    }
+
+    fn run(self: *Scanner) void {
+        for (self.folders) |folder| self.walk(folder, 0);
+        self.done.store(true, .release);
+    }
+
+    fn walk(self: *Scanner, folder: []const u8, depth: u32) void {
+        var dir = std.Io.Dir.cwd().openDir(self.io, folder, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            if (self.cancel.load(.acquire)) return;
+            const path = std.fs.path.join(a, &.{ folder, entry.name }) catch continue;
+            defer a.free(path);
+            if (Format.candidate(entry.name)) {
+                describeApart(self.io, self.program, path, &self.found) catch |err| {
+                    std.log.warn("can't open {s}: {s}", .{ path, @errorName(err) });
+                };
+            } else if (depth < max_depth and (entry.kind == .directory or entry.kind == .sym_link)) {
+                self.walk(path, depth + 1);
+            }
+        }
+    }
+
+    /// When the host goes: waits for a scan that is done, else leaves it behind, told to stop.
+    fn stop(self: *Scanner) void {
+        self.cancel.store(true, .release);
+        if (!self.done.load(.acquire)) return self.thread.detach();
+        self.thread.join();
+        self.destroy();
+    }
+
+    fn destroy(self: *Scanner) void {
+        for (self.found.items) |item| a.free(item.bundle);
+        self.found.deinit(a);
+        for (self.folders) |folder| a.free(folder);
+        a.free(self.folders);
+        a.free(self.program);
+        a.destroy(self);
+    }
+};
+
+/// How long a plugin file may take to describe itself: through yabridge, Wine starts first.
 const describe_timeout: std.Io.Duration = .fromSeconds(60);
 
-/// Runs `program --describe-vst2 path` and reads what `describeLine` wrote. Null for a file
-/// that isn't a plugin to offer.
-fn describeApart(gpa: std.mem.Allocator, io: std.Io, program: []const u8, path: []const u8) !?Class {
-    const result = try std.process.run(gpa, io, .{
+/// Runs `program --describe path` and adds the plugins it names to `found`, with the C
+/// allocator. Nothing for a file that isn't a plugin to offer.
+fn describeApart(io: std.Io, program: []const u8, path: []const u8, found: *std.ArrayList(Offer)) !void {
+    const a = std.heap.c_allocator;
+    const result = try std.process.run(a, io, .{
         .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = program } },
-        .argv = &.{ program, "--describe-vst2", path },
-        .stdout_limit = .limited(64 << 10),
+        .argv = &.{ program, "--describe", path },
+        .stdout_limit = .limited(256 << 10),
         .stderr_limit = .limited(1 << 20),
         .timeout = .{ .duration = .{ .raw = describe_timeout, .clock = .awake } },
     });
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
-    if (!result.term.success()) return if (result.term == .exited and result.term.exited == not_a_plugin) null else error.PluginCrashed;
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    if (!result.term.success()) {
+        if (result.term == .exited and result.term.exited == not_a_plugin) return;
+        return error.PluginCrashed;
+    }
     var lines = std.mem.splitScalar(u8, result.stdout, '\n');
-    while (lines.next()) |line| if (parseLine(line)) |class| return class;
-    return error.NoDescription;
+    while (lines.next()) |line| {
+        const class = parseLine(line) orelse continue;
+        const owned = try a.dupe(u8, path);
+        found.append(a, .{ .bundle = owned, .class = class }) catch |err| {
+            a.free(owned);
+            return err;
+        };
+    }
 }
 
-/// The exit code of `--describe-vst2` for a file that isn't a plugin to offer.
+/// The exit code of `--describe` for a file that isn't a plugin to offer.
 pub const not_a_plugin = 3;
-const line_prefix = "toonbank-vst2 ";
+const line_prefix = "toonbank-plugin ";
 
-/// A line saying what `class` is, for `--describe-vst2`.
+/// `toonbank --describe PATH`: writes a line for each plugin in the file at `path` to stdout,
+/// and gives the exit code. Runs the plugin's code; never closes what it opened, since some
+/// plugins leave threads behind that a closed library would crash.
+pub fn describe(gpa: std.mem.Allocator, io: std.Io, path: []const u8) u8 {
+    var classes: std.ArrayList(Class) = .empty;
+    switch (Format.of(path)) {
+        .vst3 => {
+            const module = vst3.Module.open(gpa, path) catch return not_a_plugin;
+            classes.appendSlice(gpa, module.classes.items) catch return 1;
+        },
+        .vst2 => {
+            const module = vst2.Module.open(gpa, path) catch return not_a_plugin;
+            const class = (module.describe(path) catch return not_a_plugin) orelse return not_a_plugin;
+            classes.append(gpa, class) catch return 1;
+        },
+        .clap => {
+            const module = clap.Module.open(gpa, path) catch return not_a_plugin;
+            classes.appendSlice(gpa, module.classes.items) catch return 1;
+        },
+    }
+    if (classes.items.len == 0) return not_a_plugin;
+    for (classes.items) |class| {
+        var buffer: [256]u8 = undefined;
+        const line = describeLine(&buffer, class) catch continue;
+        std.Io.File.stdout().writeStreamingAll(io, line) catch return 1;
+    }
+    return 0;
+}
+
+/// A line saying what `class` is, for `--describe`.
 pub fn describeLine(buffer: []u8, class: Class) ![]const u8 {
     return std.fmt.bufPrint(buffer, line_prefix ++ "{s} {x} {s}\n", .{ @tagName(class.kind), &class.cid, class.label() });
 }
@@ -347,12 +538,15 @@ test "a plugin's description passes between processes" {
 /// The folders plugins are installed in on Linux. The scan goes into their folders too, so
 /// yabridge's bridges (`~/.vst3/yabridge`, `~/.vst/yabridge`) are found with them.
 pub fn standardFolders(gpa: std.mem.Allocator, home: []const u8) ![]const []const u8 {
-    const folders = try gpa.alloc([]const u8, 6);
+    const folders = try gpa.alloc([]const u8, 9);
     folders[0] = try std.fs.path.join(gpa, &.{ home, ".vst3" });
     folders[1] = try gpa.dupe(u8, "/usr/lib/vst3");
     folders[2] = try gpa.dupe(u8, "/usr/local/lib/vst3");
     folders[3] = try std.fs.path.join(gpa, &.{ home, ".vst" });
     folders[4] = try gpa.dupe(u8, "/usr/lib/vst");
     folders[5] = try gpa.dupe(u8, "/usr/local/lib/vst");
+    folders[6] = try std.fs.path.join(gpa, &.{ home, ".clap" });
+    folders[7] = try gpa.dupe(u8, "/usr/lib/clap");
+    folders[8] = try gpa.dupe(u8, "/usr/local/lib/clap");
     return folders;
 }

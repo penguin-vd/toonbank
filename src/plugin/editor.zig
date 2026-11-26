@@ -1,13 +1,15 @@
 //! A plugin's own window, as the VST 3 interfaces see it: the plugin's view, embedded in a
 //! window of ours by its X11 id; the frame it asks to resize through; and the run loop it hangs
 //! its timers and file descriptors on, which the UI thread turns every frame. A VST2 editor
-//! (`vst2.Editor`) embeds the same way and is idled every frame instead. No X11 here: the
+//! (`vst2.Editor`) embeds the same way and is idled every frame instead; a CLAP one
+//! (`clap.Editor`) too, its timers and descriptors turned with VST 3's. No X11 here: the
 //! window itself is the UI's (`ui/plugin_window.zig`). UI thread only.
 
 const std = @import("std");
 const c = @import("vst3");
 const vst3 = @import("vst3.zig");
 const vst2 = @import("vst2.zig");
+const clap = @import("clap.zig");
 const plugin = @import("plugin.zig");
 
 const ok = c.Steinberg_kResultOk;
@@ -135,6 +137,7 @@ var run_loop: RunLoop = .{};
 /// Fires the plugins' timers and file handlers. Call every frame on the UI thread.
 pub fn turnRunLoop() void {
     run_loop.turn();
+    clap.turn();
 }
 
 /// What the view sees of the window it lives in: it asks for a size, and finds the run loop.
@@ -179,12 +182,14 @@ pub const Size = struct { width: u32, height: u32 };
 pub const Editor = union(plugin.Format) {
     vst3: *View,
     vst2: *vst2.Editor,
+    clap: *clap.Editor,
 
     /// The plugin's editor, if it has one that embeds in an X11 window.
     pub fn open(gpa: std.mem.Allocator, instance: plugin.Instance) !Editor {
         return switch (instance) {
             .vst3 => |i| .{ .vst3 = try View.open(gpa, i) },
             .vst2 => |i| .{ .vst2 = try vst2.Editor.open(gpa, i) },
+            .clap => |i| .{ .clap = try clap.Editor.open(gpa, i) },
         };
     }
 
@@ -192,7 +197,7 @@ pub const Editor = union(plugin.Format) {
     pub fn size(self: Editor) Size {
         return switch (self) {
             .vst3 => |e| e.size(),
-            .vst2 => |e| blk: {
+            inline .vst2, .clap => |e| blk: {
                 const s = e.size();
                 break :blk .{ .width = s.width, .height = s.height };
             },
@@ -210,7 +215,7 @@ pub const Editor = union(plugin.Format) {
     pub fn takeResize(self: Editor) ?Size {
         return switch (self) {
             .vst3 => |e| e.takeResize(),
-            .vst2 => |e| if (e.takeResize()) |s| .{ .width = s.width, .height = s.height } else null,
+            inline .vst2, .clap => |e| if (e.takeResize()) |s| .{ .width = s.width, .height = s.height } else null,
         };
     }
 
@@ -218,14 +223,14 @@ pub const Editor = union(plugin.Format) {
     pub fn resized(self: Editor, to: Size) void {
         switch (self) {
             .vst3 => |e| e.resized(to),
-            .vst2 => |e| e.resized(.{ .width = to.width, .height = to.height }),
+            inline .vst2, .clap => |e| e.resized(.{ .width = to.width, .height = to.height }),
         }
     }
 
     /// Every UI frame: a VST2 editor draws and runs its timers when the host says so.
     pub fn idle(self: Editor) void {
         switch (self) {
-            .vst3 => {},
+            .vst3, .clap => {},
             .vst2 => |e| e.idle(),
         }
     }

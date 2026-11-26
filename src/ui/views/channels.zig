@@ -176,7 +176,7 @@ pub const Channels = struct {
                 self.choices[menu.count] = k;
                 menu.add(offer.class.label(), .{ .hint = offer.format().label() });
             }
-            if (menu.count == 0) menu.add("No plugin instruments found", .{ .enabled = false });
+            if (menu.count == 0) menu.add(if (app.plugins.scanning()) "Looking for plugins…" else "No plugin instruments found", .{ .enabled = false });
             app.openDropdown(menu);
         }
         const plus = paint.inset(bar.add, theme.space.s);
@@ -266,6 +266,7 @@ pub const Channels = struct {
         const kind = switch (core.plugin.Format.of(plugin.bundle)) {
             .vst3 => "VST 3 instrument",
             .vst2 => "VST 2 instrument",
+            .clap => "CLAP instrument",
         };
         ui.fonts.drawIn(.caption, if (loaded) kind else "Plugin not found", .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, if (loaded) theme.color.soft else theme.color.alert, .left);
         if (ui.over(row.name)) {

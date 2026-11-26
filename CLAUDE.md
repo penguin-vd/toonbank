@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 **toonbank**: a personal, FL Studio-style DAW for Linux in Zig: raylib UI, JACK audio through PipeWire, own DSP,
-later CLAP plugins and `.flp` import. `ARCHITECTURE.md` is the source of truth (stack, threads, data
+VST 3, VST2 and CLAP plugins, our own plugins as CLAP. `ARCHITECTURE.md` is the source of truth (stack, threads, data
 model, milestones); read it before changing anything structural. If something in it turns out wrong
 or impractical, say so before deviating.
 

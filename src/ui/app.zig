@@ -228,6 +228,7 @@ pub const App = struct {
         self.settle();
         self.flush();
         self.plugin_windows.update(self);
+        self.plugins.poll();
         self.passPluginEdits();
         self.rememberWidgets();
         ui.end();
@@ -646,9 +647,10 @@ pub const App = struct {
         if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
     }
 
-    /// Lists the plugins in the plugin folders, the first time it is asked. Runs their code.
+    /// Lists the plugins in the plugin folders, the first time it is asked: in the background,
+    /// each described in a process of its own (see `core.plugin.Host.describer`).
     pub fn scanPlugins(self: *App) void {
-        if (!self.plugins.scanned) self.plugins.scan(self.io, self.settings.plugins);
+        self.plugins.startScan(self.io, self.settings.plugins);
     }
 
     /// Puts the plugin `offer` names in the insert's first empty slot.
@@ -667,6 +669,7 @@ pub const App = struct {
     fn passPluginEdits(self: *App) void {
         for (self.project.channels.items) |channel| {
             const instance = (channel.plugin orelse continue).instance orelse continue;
+            if (instance.takeDirty()) self.plugins_edited = true;
             for (instance.takeEdits()) |e| {
                 self.send(.{ .set_instrument_param = .{ .slot = channel.slot, .id = e.id, .value = e.value } });
                 self.plugins_edited = true;
@@ -674,6 +677,7 @@ pub const App = struct {
         }
         for (self.project.effects, 0..) |slots, i| for (slots, 0..) |settings, k| {
             const instance = (settings.plugin orelse continue).instance orelse continue;
+            if (instance.takeDirty()) self.plugins_edited = true;
             for (instance.takeEdits()) |e| {
                 self.send(.{ .set_plugin_param = .{ .insert = @intCast(i), .slot = @intCast(k), .id = e.id, .value = e.value } });
                 self.plugins_edited = true;

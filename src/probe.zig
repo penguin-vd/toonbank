@@ -50,6 +50,9 @@ var height: f32 = theme.window.height;
 
 pub fn main(init: std.process.Init) !void {
     core.vst2.prepareEnvironment(init, init.arena.allocator(), null);
+    // The plugin scan asks this same program what a plugin file holds, as the app does.
+    const all = try init.minimal.args.toSlice(init.arena.allocator());
+    if (all.len == 3 and std.mem.eql(u8, all[1], "--describe")) std.process.exit(core.plugin.describe(init.arena.allocator(), init.io, all[2]));
     var args = try init.minimal.args.iterateAllocator(init.arena.allocator());
     _ = args.skip();
     var shot: ?[:0]const u8 = null;
@@ -276,6 +279,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     }
     var probe: Probe = .{ .io = io, .app = try .init(gpa, io, engine, &project, with_plugins) };
     defer probe.app.deinit();
+    probe.app.plugins.describer = "/proc/self/exe";
     probe.app.ui.fonts = fonts;
     probe.app.audio = .{ .sample_rate = sample_rate, .buffer_size = 256, .xruns = 0, .dsp_load = 4, .gone = false };
     const p = &probe;
@@ -539,6 +543,8 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     // Effects: add a compressor, open it, turn a knob, bypass it, take it out.
     p.click(mixer.Panel.of(content, &p.app, 2).effect(0));
     try expect(p.app.dropdownOpen(.mixer_effect), "the effects' last row offers effects");
+    // The first menu with plugins starts the scan, in the background; the menu doesn't wait.
+    try expect(plugin_folder == null or p.app.plugins.scanning(), "the plugin scan runs in the background");
     p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 1));
     p.frames(2);
     try expect(project.effects[2][0].kind == .compressor, "a pick puts the effect in");
@@ -586,6 +592,15 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     const content = p.content(.mixer);
     const strip: mixer.Strip = .init(content, 1, p.app.mixer.scroll);
     p.click(strip.name);
+
+    // The scan (started by the first "Add effect") describes each plugin in a process of its
+    // own; bounded, as a plugin may take up to a minute.
+    var waited: usize = 0;
+    while (p.app.plugins.scanning() and waited < 120 * 60) : (waited += 1) {
+        p.frames(1);
+        std.Io.sleep(p.io, .fromMilliseconds(16), .awake) catch {};
+    }
+    try expect(!p.app.plugins.scanning(), "and ends");
     p.click(mixer.Panel.of(content, &p.app, 1).effect(0));
     try expect(p.app.plugins.offers.items.len > 0, "the plugin folder's plugins are found");
     const list = p.app.dialog.dropdown;
@@ -652,11 +667,14 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     switch (instance) {
         .vst3 => |i| _ = i.handler.vtbl.performEdit.?(&i.handler, first.id, 0.25),
         .vst2 => |i| i.recordEdit(first.id, 0.25),
+        // A CLAP plugin says so in its next block.
+        .clap => |i| _ = i.edit_queue.push(.{ .id = first.id, .value = 0.25 }),
     }
     p.frames(1);
     const left = switch (instance) {
         .vst3 => |i| i.handler.count,
         .vst2 => |i| i.edit_count,
+        .clap => |i| @as(u32, @intFromBool(i.edit_queue.peek() != null)),
     };
     try expect(left == 0 and p.app.unsaved(), "an edit in its window reaches the processor and asks to be saved");
 
