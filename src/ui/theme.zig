@@ -320,6 +320,8 @@ pub const effect = struct {
     pub const cell_width = 72;
     pub const cell_height = 84;
     pub const caption = 15;
+    /// The button that opens a plugin's own window.
+    pub const window_button = 84;
     /// A plugin's parameters, one row each: name, slider, value.
     pub const param_height = 28;
     pub const param_name_share = 0.4;

@@ -47,6 +47,14 @@ pub fn build(b: *std.Build) void {
     });
     hoistSystemLibs(b, raylib_dep.artifact("raylib"), raylib_dep.module("raylib"));
 
+    // Xlib, for the windows plugins draw their own editors in.
+    const x11 = b.addTranslateC(.{
+        .root_source_file = b.path("src/ui/x11_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const x11_mod = x11.createModule();
+
     const root = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -56,6 +64,7 @@ pub fn build(b: *std.Build) void {
     addFonts(b, root);
     root.addImport("jack", jack.createModule());
     root.addImport("raylib", raylib_dep.module("raylib"));
+    root.addImport("x11", x11_mod);
     root.linkLibrary(raylib_dep.artifact("raylib"));
 
     const exe = b.addExecutable(.{
@@ -75,6 +84,7 @@ pub fn build(b: *std.Build) void {
     probe_mod.addImport("core", core);
     addFonts(b, probe_mod);
     probe_mod.addImport("raylib", raylib_dep.module("raylib"));
+    probe_mod.addImport("x11", x11_mod);
     probe_mod.linkLibrary(raylib_dep.artifact("raylib"));
     const probe = b.addExecutable(.{
         .name = "probe",

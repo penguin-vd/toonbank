@@ -21,6 +21,7 @@ pub const notes = @import("model/notes.zig");
 pub const offline = @import("backend/offline.zig");
 pub const vst3 = @import("plugin/vst3.zig");
 pub const plugin = @import("plugin/plugin.zig");
+pub const editor = @import("plugin/editor.zig");
 
 test {
     _ = @import("util/spsc.zig");
@@ -41,4 +42,5 @@ test {
     _ = offline;
     _ = vst3;
     _ = plugin;
+    _ = editor;
 }

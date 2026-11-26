@@ -38,6 +38,7 @@ const settings: Settings = .{
     .projects = .{ .folder = projects_folder },
     .state_path = state_path,
     .home = "/nonexistent",
+    .hidden_plugin_windows = true,
 };
 /// With `--plugins DIR`, the plugin checks run with the plugins there.
 var plugin_folder: ?[]const u8 = null;
@@ -604,6 +605,21 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     p.clickAt(.{ .x = track.x + track.width * 0.9, .y = track.y + track.height / 2 });
     p.frames(2);
     try expect(instance.value(first.id) != before, "a slider changes the plugin's parameter");
+
+    // Its own window: made here without showing it, its editor embedded, its timers running.
+    p.pause();
+    p.app.message_len = 0;
+    p.click(knobs.window());
+    p.frames(30);
+    try expect(p.app.plugin_windows.isOpen(added.plugin.?) and p.app.message_len == 0, "the Window button opens the plugin's own editor");
+    const size = p.app.plugin_windows.open.items[0].editor.size();
+    try expect(size.width >= 100 and size.height >= 100, "at the size the plugin asks");
+    p.pause();
+    p.click(knobs.window());
+    p.frames(2);
+    try expect(!p.app.plugin_windows.isOpen(added.plugin.?), "and closes it again");
+    p.click(knobs.window());
+    p.frames(2);
     p.click(bar.play);
     p.frames(20);
     try expect(p.app.playing, "and it plays");
@@ -622,6 +638,7 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     try p.load();
     const back = project.effects[1][0].plugin.?;
     try expect(back.instance != null and back != added.plugin, "and opens with the plugin started again");
+    try expect(p.app.plugin_windows.open.items.len == 0, "the old plugin's window closed with its project");
     try expect(@abs(back.instance.?.value(first.id) - changed) < 1e-6, "in the state it was saved in");
     p.app.desktop.close(.effect);
     p.app.desktop.close(.mixer);
@@ -670,6 +687,10 @@ fn instruments(p: *Probe, project: *core.project.Project, shot: ?[:0]const u8) !
     p.click(p.row(index).name);
     p.frames(1);
     try expect(p.app.desktop.front() == .effect and p.app.effect.channel(&p.app) != null, "a double click on its name opens its parameters");
+    p.app.message_len = 0;
+    p.click(effect_view.Layout.init(p.content(.effect)).window());
+    p.frames(30);
+    try expect(p.app.plugin_windows.isOpen(project.channels.items[index].plugin.?) and p.app.message_len == 0, "and its Window button its own editor");
     if (shot) |path| {
         var name: [512]u8 = undefined;
         const stem = path[0 .. path.len - std.fs.path.extension(path).len];

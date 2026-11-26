@@ -21,6 +21,7 @@ const Playlist = @import("views/playlist.zig").Playlist;
 const Piano = @import("views/piano.zig").Piano;
 const Mixer = @import("views/mixer.zig").Mixer;
 const Effect = @import("views/effect.zig").Effect;
+const plugin_window = @import("plugin_window.zig");
 
 const Rect = rl.Rectangle;
 const Project = core.project.Project;
@@ -55,6 +56,8 @@ pub const Settings = struct {
     home: []const u8,
     /// Where VST 3 plugins are looked for.
     plugins: []const []const u8 = &.{},
+    /// Make plugins' own windows without showing them: for the probe.
+    hidden_plugin_windows: bool = false,
 };
 
 pub const App = struct {
@@ -75,6 +78,7 @@ pub const App = struct {
     mixer: Mixer = .{},
     effect: Effect = .{},
     plugins: core.plugin.Host,
+    plugin_windows: plugin_window.Windows,
     audio: ?Audio = null,
 
     history: History,
@@ -123,6 +127,7 @@ pub const App = struct {
             .loader = .{ .gpa = gpa, .io = io },
             .browser = .init(gpa, io, settings.library),
             .plugins = .{ .gpa = gpa },
+            .plugin_windows = .{ .gpa = gpa, .hidden = settings.hidden_plugin_windows },
         };
         self.recallWidgets();
         return self;
@@ -136,6 +141,8 @@ pub const App = struct {
         self.history.deinit();
         self.dialog.deinit(self.gpa);
         if (self.project_path) |path| self.gpa.free(path);
+        // The windows first: their editors go before their plugins can.
+        self.plugin_windows.deinit();
         self.plugins.deinit();
         self.* = undefined;
     }
@@ -217,6 +224,7 @@ pub const App = struct {
 
         self.settle();
         self.flush();
+        self.plugin_windows.update(self);
         self.rememberWidgets();
         ui.end();
     }
@@ -646,6 +654,20 @@ pub const App = struct {
             return self.fail("Can't start {s}: {s}", .{ offer.class.label(), @errorName(err) });
         };
         if (self.project.addPlugin(insert, plugin)) self.dirty = true;
+    }
+
+    /// Whether `plugin` plays in the project: a plugin's window closes once it doesn't.
+    pub fn has(self: *const App, plugin: *const core.plugin.Plugin) bool {
+        for (self.project.channels.items) |channel| if (channel.plugin == plugin) return true;
+        for (self.project.effects) |slots| for (slots) |settings| if (settings.plugin == plugin) return true;
+        return false;
+    }
+
+    /// Opens the plugin's own window, or closes it.
+    pub fn togglePluginWindow(self: *App, plugin: *core.plugin.Plugin, title: []const u8) void {
+        self.plugin_windows.toggle(plugin, title) catch |err| {
+            self.fail("Can't open {s}'s window: {s}", .{ plugin.name, @errorName(err) });
+        };
     }
 
     /// Starts the project's plugins that aren't running; one that can't stays silent.

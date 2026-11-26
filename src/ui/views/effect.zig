@@ -10,6 +10,8 @@ const paint = @import("../paint.zig");
 const text = @import("../text.zig");
 const knob = @import("../components/knob.zig");
 const slider = @import("../components/slider.zig").slider;
+const button = @import("../components/button.zig");
+const icons = @import("../icons.zig");
 const mixer = @import("mixer.zig");
 const ui_zig = @import("../ui.zig");
 const App = @import("../app.zig").App;
@@ -41,6 +43,12 @@ pub const Layout = struct {
             .width = metrics.cell_width,
             .height = metrics.cell_height,
         };
+    }
+
+    /// Opens the plugin's own window: at the right, beside the switch.
+    pub fn window(self: Layout) Rect {
+        const beside = self.power();
+        return .{ .x = self.content.x + self.content.width - metrics.window_button, .y = beside.y, .width = metrics.window_button, .height = beside.height };
     }
 
     /// Where a plugin's parameters are listed: below the switch.
@@ -109,9 +117,8 @@ pub const Effect = struct {
         const ui = &app.ui;
         if (self.channel(app)) |item| {
             const layout: Layout = .init(content);
-            const top = layout.power().y;
-            const list: Rect = .{ .x = layout.content.x, .y = top, .width = layout.content.width, .height = layout.content.y + layout.content.height - top };
-            return self.pluginParams(app, layout, list, .{ .channel = item.slot }, item.plugin.?);
+            windowButton(app, layout, item.plugin.?);
+            return self.pluginParams(app, layout, layout.params(), .{ .channel = item.slot }, item.plugin.?);
         }
         const at = self.valid(app) orelse {
             ui.fonts.drawIn(.body, "Open an effect from the mixer.", content, theme.color.soft, .centre);
@@ -134,6 +141,7 @@ pub const Effect = struct {
 
         if (settings.kind == .plugin) {
             if (!settings.eql(app.project.effects[at.insert][at.slot])) app.setEffect(at.insert, at.slot, settings);
+            windowButton(app, layout, settings.plugin.?);
             return self.pluginParams(app, layout, layout.params(), .{ .effect = at }, settings.plugin.?);
         }
         for (settings.kind.params(), 0..) |param, n| {
@@ -207,6 +215,17 @@ pub const Effect = struct {
             ui.fonts.drawIn(.label, written, .{ .x = row.x + row.width - metrics.param_value_width, .y = row.y, .width = metrics.param_value_width, .height = row.height }, theme.color.soft, .right);
         }
         if (shown == 0) ui.fonts.drawIn(.body, "This plugin shows no parameters.", list, theme.color.soft, .left);
+    }
+
+    /// "Window": opens the plugin's own editor, or closes it.
+    fn windowButton(app: *App, layout: Layout, plugin: *effect.Plugin) void {
+        const ui = &app.ui;
+        if (plugin.instance == null) return;
+        const area = layout.window();
+        const open = app.plugin_windows.isOpen(plugin);
+        if (button.frame(ui, area, if (open) .raised else .ghost)) app.togglePluginWindow(plugin, plugin.name);
+        ui.fonts.drawIn(.strong, if (open) "Close window" else "Window", area, theme.color.text, .centre);
+        if (ui.over(area)) ui.tooltip("{s}", .{if (open) "Close the plugin's own window" else "Open the plugin's own window"});
     }
 
     fn paramAt(layout: Layout, n: usize, scroll: f32, shift: f32) Rect {

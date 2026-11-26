@@ -42,6 +42,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   the channels widget's new Routing view: a cable from each channel to its insert; Steps shows
   the steps as before. A new channel gets the first insert no channel uses. An insert takes the name and colour of the first channel in it. Projects
   are saved as version 3.
+- Plugins, round 3: their own windows. "Window" in the effect widget opens the plugin's own
+  editor in a window beside toonbank's; the window manager's close button, the same button,
+  or taking the plugin out closes it.
 - Plugins, round 2: VST 3 instruments. "+ Add" in the channels' title bar lists them; a
   channel played by one has a plug for its icon, its notes and steps go to the plugin as
   events (with the channel's pitch), and its sound goes through the channel's volume and pan
@@ -85,6 +88,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   the owner didn't need it.
 - The mixer is mixed in pieces of at most 256 frames, a bus per insert, so it needs no memory
   of its own on the audio thread and stays the same whatever the block size.
+- A plugin's editor gets a plain X11 window of its own (through XWayland on Wayland), on a
+  display connection beside raylib's; toonbank turns the plugins' timers and file handlers
+  every frame. The probe makes these windows without showing them.
 - A plugin's note always ends: a step on a plugin channel lasts its step, where a sample's
   plays whole. Clicking a plugin channel's name selects it without a sound, as a note held by
   hand would play on.
