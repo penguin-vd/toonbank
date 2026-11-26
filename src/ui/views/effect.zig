@@ -1,4 +1,4 @@
-//! The effect widget: one mixer effect's knobs and its switch, opened from the mixer's panel,
+//! The effect widget: one mixer effect's parameters and its switch, opened from the mixer's panel,
 //! or a plugin instrument's parameters, opened from its channel. It names what it shows in its
 //! title.
 
@@ -8,7 +8,6 @@ const core = @import("core");
 const theme = @import("../theme.zig");
 const paint = @import("../paint.zig");
 const text = @import("../text.zig");
-const knob = @import("../components/knob.zig");
 const slider = @import("../components/slider.zig").slider;
 const button = @import("../components/button.zig");
 const icons = @import("../icons.zig");
@@ -32,18 +31,6 @@ pub const Layout = struct {
     /// The switch: a light and On or Bypassed.
     pub fn power(self: Layout) Rect {
         return .{ .x = self.content.x, .y = self.content.y, .width = metrics.power_width, .height = metrics.power_height };
-    }
-
-    /// Knob `n`'s cell, as many across as fit.
-    pub fn knob(self: Layout, n: usize) Rect {
-        const columns: usize = @max(1, @as(usize, @intFromFloat(self.content.width / metrics.cell_width)));
-        const top = self.power().y + metrics.power_height + metrics.gap;
-        return .{
-            .x = self.content.x + @as(f32, @floatFromInt(n % columns)) * metrics.cell_width,
-            .y = top + @as(f32, @floatFromInt(n / columns)) * metrics.cell_height,
-            .width = metrics.cell_width,
-            .height = metrics.cell_height,
-        };
     }
 
     /// Opens the plugin's own window: at the right, beside the switch.
@@ -77,11 +64,6 @@ pub const Layout = struct {
         const x = row.x + @round(row.width * metrics.param_name_share);
         const w = row.width - (x - row.x) - metrics.param_value_width - theme.space.s;
         return .{ .x = x, .y = @round(row.y + (row.height - theme.slider.height) / 2), .width = @max(0, w), .height = theme.slider.height };
-    }
-
-    /// The knob itself within its cell.
-    pub fn dial(cell: Rect) Rect {
-        return .{ .x = @round(cell.x + (cell.width - metrics.knob) / 2), .y = cell.y, .width = metrics.knob, .height = metrics.knob };
     }
 };
 
@@ -150,30 +132,10 @@ pub const Effect = struct {
         }, if (settings.enabled) theme.color.text else theme.color.soft, .left);
         if (ui.over(power)) ui.tooltip("{s}", .{if (settings.enabled) "Click to bypass" else "Click to turn on"});
 
-        if (settings.kind == .plugin) {
-            if (!settings.eql(app.project.effects[at.insert][at.slot])) app.setEffect(at.insert, at.slot, settings);
-            windowButton(app, layout, settings.plugin.?);
-            return self.pluginParams(app, layout, layout.params(), .{ .effect = at }, settings.plugin.?);
-        }
-        for (settings.kind.params(), 0..) |param, n| {
-            const cell = layout.knob(n);
-            const dial = Layout.dial(cell);
-            const id: ui_zig.Id = .{ .kind = .effect_param, .index = @intCast(n) };
-            if (knob.knob(ui, id, dial, param.position(settings.values[n]), .{
-                .min = 0,
-                .max = 1,
-                .default = param.position(param.default),
-                .per_pixel = theme.feel.knob_per_pixel,
-                .per_notch = theme.feel.knob_per_notch,
-            })) |position| settings.values[n] = param.valueAt(@floatCast(position));
-            const caption: Rect = .{ .x = cell.x, .y = dial.y + dial.height + metrics.gap, .width = cell.width, .height = metrics.caption };
-            ui.fonts.drawIn(.label, param.name, caption, theme.color.soft, .centre);
-            var value: [24]u8 = undefined;
-            const shown = formatValue(&value, param, settings.values[n]);
-            ui.fonts.drawIn(.label, shown, .{ .x = caption.x, .y = caption.y + caption.height, .width = caption.width, .height = caption.height }, theme.color.text, .centre);
-            if (ui.engaged(id, dial)) ui.tooltip("{s}: {s}", .{ param.name, shown });
-        }
         if (!settings.eql(app.project.effects[at.insert][at.slot])) app.setEffect(at.insert, at.slot, settings);
+        const plugin = settings.plugin orelse return;
+        windowButton(app, layout, plugin);
+        return self.pluginParams(app, layout, layout.params(), .{ .effect = at }, plugin);
     }
 
     /// A plugin's parameters as rows: name, a slider of its value from 0 to 1, and the value as
@@ -251,15 +213,5 @@ pub const Effect = struct {
         var row = layout.param(n, scroll);
         row.y += shift;
         return row;
-    }
-
-    fn formatValue(buffer: []u8, param: effect.Param, value: f32) []const u8 {
-        return switch (param.unit) {
-            .hertz => if (value >= 1000) text.format(buffer, "{d:.1} kHz", .{value / 1000}) else text.format(buffer, "{d:.0} Hz", .{value}),
-            .decibels => text.format(buffer, "{s}{d:.1} dB", .{ if (value > 0.05) "+" else "", value }),
-            .ratio => text.format(buffer, "{d:.1}:1", .{value}),
-            .milliseconds => if (value < 10) text.format(buffer, "{d:.1} ms", .{value}) else text.format(buffer, "{d:.0} ms", .{value}),
-            .width => text.format(buffer, "{d:.2}", .{value}),
-        };
     }
 };

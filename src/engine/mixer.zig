@@ -55,17 +55,15 @@ pub const Mixer = struct {
     }
 
     pub fn setEffect(self: *Mixer, insert: usize, slot: usize, settings: effect.Settings) void {
-        self.effects[insert][slot].configure(settings, self.sample_rate);
+        self.effects[insert][slot].configure(settings);
     }
 
     pub fn setEffects(self: *Mixer, all: [insert_count][effect.max_effects]effect.Settings) void {
         for (all, 0..) |slots, i| for (slots, 0..) |settings, k| self.setEffect(i, k, settings);
     }
 
-    /// Redesigns the filters for another rate.
     pub fn setSampleRate(self: *Mixer, sample_rate: u32) void {
         self.sample_rate = @floatFromInt(sample_rate);
-        for (&self.effects) |*slots| for (slots) |*processor| processor.configure(processor.settings, self.sample_rate);
     }
 
     /// Empties the buses for a piece of `frames`.

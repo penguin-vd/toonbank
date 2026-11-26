@@ -105,9 +105,19 @@ test "steps start on their exact frames, loop after loop" {
     for (out.left, out.right) |l, r| try testing.expectEqual(-l, r);
 }
 
+/// Our own plugin `n` (in "Add effect"'s order: EQ, Comp, Reverb) on `insert`, with parameter
+/// `id` set to `normalized` (0 to 1) from its first block.
+fn ownEffect(host: *core.plugin.Host, rig: *Rig, insert: usize, n: usize, set: ?struct { id: u32, normalized: f64 }) !void {
+    const own = host.ownOffers()[n];
+    const plugin = try core.plugin.Plugin.create(gpa, own.bundle, own.class.cid, own.class.label());
+    try host.instantiate(plugin, 48000);
+    if (set) |s| plugin.instance.?.queueChange(s.id, s.normalized);
+    try testing.expect(rig.project.addPlugin(insert, plugin));
+}
+
 /// Four channels with different rates, pitches and overlapping tails, and knobs turned mid-way.
 fn busyRender(block: usize) !core.offline.Buffer {
-    // Outlives the project: the reverb's module stays open until its instance goes.
+    // Outlives the project: our plugins' module stays open until their instances go.
     var host: core.plugin.Host = .{ .gpa = gpa };
     defer host.deinit();
     var rig: Rig = try .init(174.5);
@@ -126,15 +136,11 @@ fn busyRender(block: usize) !core.offline.Buffer {
     try testing.expect(rig.project.addSend(2, 7));
     rig.project.routes[2].sends[1].level = 0.3;
     rig.project.inserts[7].pan = 0.9;
-    // With effects whose knobs turn mid-way.
-    _ = rig.project.addEffect(2, .eq);
-    rig.project.effects[2][0].values[3] = 9;
-    _ = rig.project.addEffect(0, .compressor);
-    // And our own reverb, a CLAP plugin, on the insert the send goes to.
-    const own = host.ownOffers()[0];
-    const reverb = try core.plugin.Plugin.create(gpa, own.bundle, own.class.cid, own.class.label());
-    try host.instantiate(reverb, 48000);
-    try testing.expect(rig.project.addPlugin(7, reverb));
+    // With our own effects, whose knobs turn mid-way: Toony EQ's mid up 9 dB, Toony Comp on
+    // the master, and Toony Reverb on the insert the send goes to.
+    try ownEffect(&host, &rig, 2, 0, .{ .id = 3, .normalized = 0.75 });
+    try ownEffect(&host, &rig, 0, 1, null);
+    try ownEffect(&host, &rig, 7, 2, null);
     try rig.play();
 
     // Commands land on the same frames whatever the block size, so render in sections.
@@ -152,9 +158,8 @@ fn busyRender(block: usize) !core.offline.Buffer {
             3 => {
                 try rig.send(.{ .set_params = .{ .slot = 1, .params = .{ .muted = true } } });
                 try rig.send(.{ .set_send = .{ .insert = 2, .send = 1, .level = 0.9 } });
-                var louder = rig.project.effects[0][0];
-                louder.values[0] = -40;
-                try rig.send(.{ .set_effect = .{ .insert = 0, .slot = 0, .settings = louder } });
+                // The master's threshold down to -40 dB.
+                try rig.send(.{ .set_plugin_param = .{ .insert = 0, .slot = 0, .id = 0, .value = 1.0 / 3.0 } });
             },
             4 => try rig.send(.stop),
             else => {},
@@ -518,12 +523,14 @@ test "an insert sends into another before the master" {
 }
 
 test "an insert's compressor turns a loud sound down, and off it doesn't" {
+    var host: core.plugin.Host = .{ .gpa = gpa };
+    defer host.deinit();
     var rig: Rig = try .init(120);
     defer rig.deinit();
     const index = try rig.channel(try ramp(48000, 20_000), &.{0});
     const insert = rig.project.channels.items[index].insert;
-    try testing.expect(rig.project.addEffect(insert, .compressor));
-    rig.project.effects[insert][0].values[0] = -30; // threshold
+    // Toony Comp with its threshold at -30 dB.
+    try ownEffect(&host, &rig, insert, 1, .{ .id = 0, .normalized = 0.5 });
     try rig.play();
     var out = try rig.render(20_000, 512);
     defer out.deinit(gpa);

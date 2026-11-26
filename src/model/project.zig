@@ -226,15 +226,6 @@ pub const Project = struct {
     }
 
     /// Puts a `kind` of effect in the insert's first empty slot. Says whether there was one.
-    pub fn addEffect(self: *Project, insert: usize, kind: effect.Kind) bool {
-        for (&self.effects[insert]) |*slot| {
-            if (slot.kind != .none) continue;
-            slot.* = .init(kind);
-            return true;
-        }
-        return false;
-    }
-
     /// Puts `plugin` (whose reference it takes over) in the insert's first empty slot.
     pub fn addPlugin(self: *Project, insert: usize, plugin: *effect.Plugin) bool {
         for (&self.effects[insert]) |*slot| {

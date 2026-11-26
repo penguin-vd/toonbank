@@ -4,10 +4,37 @@
 const framework = @import("framework.zig");
 
 pub const reverb = @import("reverb.zig");
+pub const eq = @import("eq.zig");
+pub const comp = @import("comp.zig");
 
-/// The `clap_entry` of all of them, as one file holds it.
+/// The `clap_entry` of all of them, as one file holds it. In the order "Add effect" lists them.
 pub const entry = &Entry.entry;
-const Entry = framework.Entry(&.{reverb});
+const Entry = framework.Entry(&.{ eq, comp, reverb });
+
+/// What an effect that was built into toonbank before (a project file's "eq" or "compressor",
+/// with its values in its parameters' order) is now: one of ours, by name, and its state.
+pub const Builtin = struct {
+    id: []const u8,
+    name: []const u8,
+    /// Owned.
+    state: []u8,
+};
+
+pub fn fromBuiltin(gpa: std.mem.Allocator, kind: []const u8, saved: []const f32) !?Builtin {
+    inline for (.{ .{ "eq", eq }, .{ "compressor", comp } }) |pair| {
+        if (std.mem.eql(u8, kind, pair[0])) {
+            const P = pair[1];
+            var values: [P.params.len]f64 = undefined;
+            for (&values, P.params, 0..) |*v, param, i| {
+                const old: f64 = if (i < saved.len and !std.math.isNan(saved[i])) saved[i] else param.default;
+                v.* = std.math.clamp(old, param.min, param.max);
+            }
+            const bytes = framework.stateOf(P, values);
+            return .{ .id = P.info.id, .name = P.info.name, .state = try gpa.dupe(u8, &bytes) };
+        }
+    }
+    return null;
+}
 
 test {
     _ = framework;
@@ -21,8 +48,8 @@ test "our reverb through our CLAP host: parameters, text, state, and a tail" {
     const gpa = std.testing.allocator;
     const module = try clap.Module.openLinked(gpa, entry, "toonbank:own.clap");
     defer module.close(gpa);
-    try std.testing.expectEqual(@as(usize, 1), module.classes.items.len);
-    const class = module.classes.items[0];
+    try std.testing.expectEqual(@as(usize, 3), module.classes.items.len);
+    const class = module.classes.items[2];
     try std.testing.expectEqualStrings("Toony Reverb", class.label());
     try std.testing.expect(class.kind == .effect);
 
@@ -106,7 +133,7 @@ test "a knob turned in the window reaches the sound and the host, as any plugin'
     const gpa = std.testing.allocator;
     const module = try clap.Module.openLinked(gpa, entry, "toonbank:own.clap");
     defer module.close(gpa);
-    const instance = try clap.Instance.create(gpa, module, module.classes.items[0].cid, 48000);
+    const instance = try clap.Instance.create(gpa, module, module.classes.items[2].cid, 48000);
     defer instance.destroy(gpa);
     try std.testing.expect(instance.hasEditor());
 

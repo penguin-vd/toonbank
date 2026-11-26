@@ -540,30 +540,33 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     project.routes = core.graph.default_routes;
     p.frames(2);
 
-    // Effects: add a compressor, open it, turn a knob, bypass it, take it out.
+    // Effects: add Toony Comp, open it, move a parameter, bypass it, take it out.
     p.click(mixer.Panel.of(content, &p.app, 2).effect(0));
     try expect(p.app.dropdownOpen(.mixer_effect), "the effects' last row offers effects");
     // The first menu with plugins starts the scan, in the background; the menu doesn't wait.
     try expect(plugin_folder == null or p.app.plugins.scanning(), "the plugin scan runs in the background");
     p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 1));
     p.frames(2);
-    try expect(project.effects[2][0].kind == .compressor, "a pick puts the effect in");
-    try expect(p.app.engine.mixer.effects[2][0].settings.kind == .compressor, "and the engine runs it");
+    const comp = project.effects[2][0].plugin;
+    try expect(comp != null and comp.?.instance != null and std.mem.eql(u8, comp.?.name, "Toony Comp"), "a pick puts Toony Comp in");
+    try expect(p.app.engine.mixer.effects[2][0].settings.plugin == comp, "and the engine runs it");
     var at: mixer.Panel = .of(content, &p.app, 2);
     p.click(mixer.Panel.name(at.effect(0)));
     p.frames(1);
-    try expect(p.app.desktop.isOpen(.effect) and p.app.desktop.front() == .effect, "its name opens its knobs in a widget of their own");
+    try expect(p.app.desktop.isOpen(.effect) and p.app.desktop.front() == .effect, "its name opens its parameters in a widget of their own");
     const knobs: effect_view.Layout = .init(p.content(.effect));
+    const threshold = comp.?.instance.?.value(0);
     p.pause();
-    const dial = paint.middleOf(effect_view.Layout.dial(knobs.knob(0)));
-    p.drag(dial, .{ .x = dial.x, .y = dial.y + 40 }, .left);
-    try expect(project.effects[2][0].values[0] < -18, "a knob turns the threshold down");
-    try expect(p.app.engine.mixer.effects[2][0].settings.values[0] == project.effects[2][0].values[0], "without a new graph");
+    const slider = effect_view.Layout.paramSlider(knobs.param(0, 0));
+    p.clickAt(.{ .x = slider.x + slider.width * 0.2, .y = slider.y + slider.height / 2 });
+    p.frames(2);
+    try expect(comp.?.instance.?.value(0) < threshold, "a slider turns the threshold down");
+    try expect(p.app.engine.mixer.effects[2][0].settings.plugin == comp, "without a new graph");
     p.pause();
     p.click(knobs.power());
     try expect(!project.effects[2][0].enabled, "the switch bypasses it");
     var heading: [64]u8 = undefined;
-    try expect(std.mem.eql(u8, p.app.effect.title(&p.app, &heading), "snare \u{b7} Compressor"), "the widget names the insert and the effect");
+    try expect(std.mem.eql(u8, p.app.effect.title(&p.app, &heading), "snare \u{b7} Toony Comp"), "the widget names the insert and the effect");
     p.click(bar.switchOf(.mixer));
     p.click(bar.switchOf(.mixer));
     p.frames(1);
@@ -644,9 +647,9 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     p.click(mixer.Panel.of(content, &p.app, 1).effect(0));
     try expect(p.app.plugins.offers.items.len > 0, "the plugin folder's plugins are found");
     const list = p.app.dialog.dropdown;
-    try expect(list.count > 2, "and offered after the built-in effects");
-    // After the built-in effects and our own plugins.
-    p.click(dropdown.List.row(list.rect(width, height), 2 + p.app.plugins.ownOffers().len));
+    try expect(list.count > p.app.plugins.ownOffers().len, "and offered after our own");
+    // After our own plugins.
+    p.click(dropdown.List.row(list.rect(width, height), p.app.plugins.ownOffers().len));
     p.frames(2);
     const added = project.effects[1][0];
     try expect(added.kind == .plugin and added.plugin.?.instance != null, "a pick starts the plugin on the insert");
@@ -1463,11 +1466,8 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     project.inserts[3].pan = -0.4;
     _ = project.addSend(1, 3);
     project.routes[1].sends[1].level = 0.4;
-    _ = project.addEffect(1, .eq);
-    project.effects[1][0].values[1] = 4;
-    project.effects[1][0].values[3] = -3;
-    _ = project.addEffect(1, .compressor);
-    project.effects[1][1].values[0] = -24;
+    p.app.addPluginEffect(1, p.app.plugins.ownOffers()[0]);
+    p.app.addPluginEffect(1, p.app.plugins.ownOffers()[1]);
     p.app.selected = 1;
     p.app.channels.mode = .routing;
     p.app.dirty = true;

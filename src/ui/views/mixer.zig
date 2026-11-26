@@ -185,9 +185,6 @@ pub fn insertColor(app: *const App, index: usize) rl.Color {
     return theme.color.soft;
 }
 
-/// The effects every insert can have, before any plugin.
-const builtins = [_]core.effect.Kind{ .eq, .compressor };
-
 pub const Mixer = struct {
     scroll: f32 = 0,
     /// The strip last clicked.
@@ -195,8 +192,8 @@ pub const Mixer = struct {
     meters: [insert_count][2]Meter = @splat(.{ .{}, .{} }),
     /// The inserts the open "Send to" list offers, in its order.
     choices: [insert_count]u8 = undefined,
-    /// The plugins the open "Add effect" list offers after the built-in effects and our own
-    /// plugins, as indices into the plugin host's offers.
+    /// The plugins the open "Add effect" list offers after our own, as indices into the
+    /// plugin host's offers.
     plugin_choices: [dropdown.max_items]usize = undefined,
 
     pub fn update(self: *Mixer, peaks: [insert_count][2]f32, dt: f32) void {
@@ -238,12 +235,9 @@ pub const Mixer = struct {
         const i = self.selected;
         if (app.takePick(.mixer_send)) |n| app.addSend(i, self.choices[n]);
         if (app.takePick(.mixer_effect)) |n| {
+            // Our own come first, then the plugins found.
             const own = app.plugins.ownOffers();
-            if (n < builtins.len) {
-                app.addEffect(i, builtins[n]);
-            } else if (n < builtins.len + own.len) {
-                app.addPluginEffect(i, own[n - builtins.len]);
-            } else app.addPluginEffect(i, app.plugins.offers.items[self.plugin_choices[n - builtins.len - own.len]]);
+            if (n < own.len) app.addPluginEffect(i, own[n]) else app.addPluginEffect(i, app.plugins.offers.items[self.plugin_choices[n - own.len]]);
         }
         const at: Panel = .of(content, app, i);
 
@@ -336,8 +330,7 @@ pub const Mixer = struct {
         if (addRow(ui, add, "Add effect")) {
             app.scanPlugins();
             var menu: dropdown.List = .{ .owner = .mixer_effect, .anchor = add, .width = theme.dropdown.wide };
-            for (builtins) |kind| menu.add(kind.name(), .{ .hint = "built in" });
-            // Our own CLAP plugins, linked in: built in too, to the user.
+            // Our own CLAP plugins, linked in: built in, to the user.
             for (app.plugins.ownOffers()) |offer| menu.add(offer.class.label(), .{ .hint = "built in" });
             var n: usize = 0;
             for (app.plugins.offers.items, 0..) |offer, k| {

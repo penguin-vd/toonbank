@@ -35,7 +35,18 @@ pub const Info = struct {
     features: []const [*:0]const u8,
 };
 
-pub const Unit = enum { none, percent, seconds, ms, hertz, db };
+pub const Unit = enum {
+    none,
+    percent,
+    seconds,
+    ms,
+    hertz,
+    db,
+    /// Decibels up or down: a plus sign when up.
+    gain,
+    /// A compressor's ratio: "4.0:1".
+    ratio,
+};
 
 /// A parameter, in its own units (seconds, Hz, a share from 0 to 1 shown as a percentage).
 pub const Param = struct {
@@ -90,12 +101,17 @@ pub const Param = struct {
                 std.fmt.bufPrint(buffer, "{d:.0} ms", .{value * 1000})
             else
                 std.fmt.bufPrint(buffer, "{d:.2} s", .{value}),
-            .ms => std.fmt.bufPrint(buffer, "{d:.0} ms", .{value}),
+            .ms => if (value < 10)
+                std.fmt.bufPrint(buffer, "{d:.1} ms", .{value})
+            else
+                std.fmt.bufPrint(buffer, "{d:.0} ms", .{value}),
             .hertz => if (value < 1000)
                 std.fmt.bufPrint(buffer, "{d:.0} Hz", .{value})
             else
                 std.fmt.bufPrint(buffer, "{d:.1} kHz", .{value / 1000}),
             .db => std.fmt.bufPrint(buffer, "{d:.1} dB", .{value}),
+            .gain => std.fmt.bufPrint(buffer, "{s}{d:.1} dB", .{ if (value > 0.05) "+" else "", value }),
+            .ratio => std.fmt.bufPrint(buffer, "{d:.1}:1", .{value}),
         } catch buffer[0..0];
     }
 
@@ -140,6 +156,21 @@ fn Descriptor(comptime P: type) type {
             .features = @ptrCast(&features),
         };
     };
+}
+
+/// A plugin's state with these values, in the order of `P.params`: what it saves, and what an
+/// old project's built-in effect becomes.
+pub fn stateOf(comptime P: type, values: [P.params.len]f64) [12 + P.params.len * 12]u8 {
+    var bytes: [12 + P.params.len * 12]u8 = undefined;
+    @memcpy(bytes[0..4], state_magic);
+    std.mem.writeInt(u32, bytes[4..8], state_version, .little);
+    std.mem.writeInt(u32, bytes[8..12], P.params.len, .little);
+    for (P.params, values, 0..) |param, v, i| {
+        const at = 12 + i * 12;
+        std.mem.writeInt(u32, bytes[at..][0..4], param.id, .little);
+        std.mem.writeInt(u64, bytes[at + 4 ..][0..8], @bitCast(v), .little);
+    }
+    return bytes;
 }
 
 /// A knob moved in a plugin's window, on its way to the audio thread and the host.
@@ -627,15 +658,7 @@ pub fn Plugin(comptime P: type) type {
             .save = struct {
                 fn f(plugin: [*c]const c.clap_plugin_t, stream: [*c]const c.clap_ostream_t) callconv(.c) bool {
                     const self = of(plugin);
-                    var bytes: [12 + count * 12]u8 = undefined;
-                    @memcpy(bytes[0..4], state_magic);
-                    std.mem.writeInt(u32, bytes[4..8], state_version, .little);
-                    std.mem.writeInt(u32, bytes[8..12], count, .little);
-                    for (P.params, 0..) |param, i| {
-                        const at = 12 + i * 12;
-                        std.mem.writeInt(u32, bytes[at..][0..4], param.id, .little);
-                        std.mem.writeInt(u64, bytes[at + 4 ..][0..8], @bitCast(self.value(i)), .little);
-                    }
+                    const bytes = stateOf(P, self.currentValues());
                     var done: usize = 0;
                     while (done < bytes.len) {
                         const n = stream.*.write.?(stream, &bytes[done], bytes.len - done);

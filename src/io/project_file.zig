@@ -10,6 +10,9 @@ const time = @import("../engine/time.zig");
 const graph = @import("../engine/graph.zig");
 const model = @import("../model/project.zig");
 const effect = @import("../engine/effect.zig");
+const plugin_zig = @import("../plugin/plugin.zig");
+const clap = @import("../plugin/clap.zig");
+const own_plugins = @import("../plugins/plugins.zig");
 
 const Project = model.Project;
 const Pattern = model.Pattern;
@@ -22,7 +25,7 @@ pub const extension = ".toonbank";
 /// 4: an insert's sends.
 /// 5: an insert's effects.
 /// 6: plugins among them.
-const version = 6;
+const version = 7;
 const max_bytes = 64 << 20;
 const max_clips = 10_000;
 
@@ -65,10 +68,11 @@ const File = struct {
     };
 
     const Effect = struct {
-        /// "eq", "compressor" or "plugin".
+        /// "plugin"; before version 7 also "eq" or "compressor", the built-in effects that are
+        /// Toony EQ and Toony Comp now.
         kind: []const u8,
         enabled: bool = true,
-        /// In the order of the kind's parameters; missing ones take their default.
+        /// Before version 7: a built-in's values, in the order of its parameters.
         values: []const f32 = &.{},
         plugin: ?SavedPlugin = null,
     };
@@ -156,7 +160,6 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
             out.* = .{
                 .kind = @tagName(settings.kind),
                 .enabled = settings.enabled,
-                .values = settings.values[0..settings.kind.params().len],
             };
             if (settings.plugin) |plugin| out.plugin = try savePlugin(arena, plugin, folder, home);
         }
@@ -258,14 +261,18 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
         };
         if (insert.effects.len > effect.max_effects) return error.BadProject;
         for (insert.effects, 0..) |saved, k| {
-            const kind = std.meta.stringToEnum(effect.Kind, saved.kind) orelse return error.BadProject;
-            if (kind == .none or saved.values.len > effect.max_params) return error.BadProject;
-            var settings: effect.Settings = .init(kind);
-            settings.enabled = saved.enabled;
-            for (kind.params(), 0..) |param, v| {
-                if (v < saved.values.len) settings.values[v] = within(saved.values[v], param.min, param.max);
+            var settings: effect.Settings = .{ .kind = .plugin, .enabled = saved.enabled };
+            if (try own_plugins.fromBuiltin(gpa, saved.kind, saved.values)) |builtin| {
+                // A built-in effect of before version 7: one of our own plugins now.
+                errdefer gpa.free(builtin.state);
+                const plugin = try effect.Plugin.create(gpa, plugin_zig.own_bundle, clap.cidOf(builtin.id), builtin.name);
+                plugin.state = builtin.state;
+                settings.plugin = plugin;
+            } else {
+                const kind = std.meta.stringToEnum(effect.Kind, saved.kind) orelse return error.BadProject;
+                if (kind != .plugin) return error.BadProject;
+                settings.plugin = try loadPlugin(gpa, arena, saved.plugin orelse return error.BadProject, folder, home);
             }
-            if (kind == .plugin) settings.plugin = try loadPlugin(gpa, arena, saved.plugin orelse return error.BadProject, folder, home);
             project.effects[insert.index][k] = settings;
         }
         const sends = insert.sends orelse continue;
@@ -411,9 +418,8 @@ fn example() !Project {
     _ = project.addSend(4, 3);
     project.routes[4].sends[1].level = 0.25;
     project.removeSend(5, 0); // silent
-    _ = project.addEffect(3, .compressor);
-    _ = project.addEffect(3, .eq);
-    project.effects[3][1].values[3] = -4.5;
+    const comp = try effect.Plugin.create(gpa, plugin_zig.own_bundle, clap.cidOf(own_plugins.comp.info.id), own_plugins.comp.info.name);
+    try testing.expect(project.addPlugin(3, comp));
     project.effects[3][0].enabled = false;
     const fx = try effect.Plugin.create(gpa, "/home/someone/.vst3/Fx.vst3", @splat(0xab), "Fx");
     fx.state = try gpa.dupe(u8, "the plugin's own bytes");
@@ -481,7 +487,7 @@ test "refuses what isn't a sound project" {
     const cases = [_]struct { []const u8, anyerror }{
         .{ "RIFF....", error.NotAProject },
         .{ "{\"bpm\": 120}", error.NotAProject },
-        .{ "{\"toonbank\": 7}", error.NewerVersion },
+        .{ "{\"toonbank\": 8}", error.NewerVersion },
         .{ "{\"toonbank\": 5, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"effects\": [{\"kind\": \"fuzz\"}]}]}", error.BadProject },
         .{ "{\"toonbank\": 4, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"sends\": [{\"target\": 2}]}, {\"index\": 2, \"sends\": [{\"target\": 1}]}]}", error.BadProject }, // a loop
         .{ "{\"toonbank\": 3, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 33}]}", error.BadProject },
@@ -505,6 +511,30 @@ test "reads version 1's steps as one-shot notes in every bar" {
     try testing.expectEqual(5, notes.len); // the note, and two steps in each of its two bars
     try testing.expect(!notes[0].one_shot and notes[1].one_shot and notes[1].key == graph.root_key);
     try testing.expectEqual(bar_ticks + 8 * graph.step_ticks, notes[4].tick);
+}
+
+test "reads version 6's built-in equalizer and compressor as Toony EQ and Toony Comp" {
+    const gpa = testing.allocator;
+    var project = try decode(gpa,
+        \\{"toonbank": 6, "bpm": 120, "patterns": [{}],
+        \\ "mixer": [{"index": 3, "effects": [
+        \\   {"kind": "eq", "values": [100, 0, 1000, -4.5, 1, 8000, 0]},
+        \\   {"kind": "compressor", "enabled": false, "values": [-30]}]}]}
+    , "/songs", "/home/someone");
+    defer project.deinit();
+    const eq = project.effects[3][0].plugin.?;
+    try testing.expectEqualStrings(plugin_zig.own_bundle, eq.bundle);
+    try testing.expectEqualStrings("Toony EQ", eq.name);
+    try testing.expectEqualSlices(u8, &clap.cidOf(own_plugins.eq.info.id), &eq.cid);
+    // Its mid gain (id 3) as it was.
+    const at = 12 + 3 * 12;
+    try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, eq.state.?[at..][0..4], .little));
+    try testing.expectEqual(@as(f64, -4.5), @as(f64, @bitCast(std.mem.readInt(u64, eq.state.?[at + 4 ..][0..8], .little))));
+    const comp = project.effects[3][1];
+    try testing.expect(!comp.enabled and std.mem.eql(u8, comp.plugin.?.name, "Toony Comp"));
+    // The values it didn't have take their defaults: a ratio of 4.
+    const ratio = 12 + 1 * 12;
+    try testing.expectEqual(@as(f64, 4), @as(f64, @bitCast(std.mem.readInt(u64, comp.plugin.?.state.?[ratio + 4 ..][0..8], .little))));
 }
 
 test "pulls knob values into their range" {

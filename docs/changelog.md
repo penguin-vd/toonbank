@@ -66,6 +66,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   tries one. Milestone 5 (.flp import) is dropped.
 - The plugin scan runs in the background: the menus open at once and say when they are still
   looking for plugins.
+- The equalizer and compressor are our own CLAP plugins now, Toony EQ and Toony Comp, beside
+  Toony Reverb under "Add effect" (built in). They sound as before; old projects open with
+  them in place of the built-ins, their settings kept (file version 7).
 - Toony Reverb gets its own window (Window button), as designed: the room from above with
   its first reflections and tail, the echoes over time, and nine knobs (drag, Shift for fine,
   the wheel, double-click for the default). Its sound is new: reflections from a modelled
@@ -132,6 +135,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   Dragonfly Hall: as dense, less ringing (Householder mixing and shorter lines rang, and the
   reflections fed into the tail coloured it like a comb). Every knob glides per sample, so it
   renders the same whatever the block size.
+- With the EQ and compressor moved onto the plugin framework, `engine/effect.zig` knows only
+  plugins; an old project's "eq" or "compressor" becomes the plugin's state (`stateOf`) as it
+  is read.
 - Our plugins draw their own windows in software (`src/plugins/gui`: shapes from distance
   fields, Geist through stb_truetype) and show them in X11, loading libX11 only when a window
   opens: the same window in toonbank and in other hosts, so ours get nothing external plugins

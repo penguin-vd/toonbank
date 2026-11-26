@@ -727,10 +727,6 @@ pub const App = struct {
         self.send(.{ .set_plugin_param = .{ .insert = @intCast(insert), .slot = @intCast(slot), .id = id, .value = value } });
     }
 
-    pub fn addEffect(self: *App, insert: usize, kind: core.effect.Kind) void {
-        if (self.project.addEffect(insert, kind)) self.dirty = true;
-    }
-
     pub fn removeEffect(self: *App, insert: usize, slot: usize) void {
         self.project.removeEffect(insert, slot);
         self.dirty = true;
