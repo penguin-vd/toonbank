@@ -9,10 +9,14 @@
 //! - `pub fn init(gpa, sample_rate, values) !P` and `pub fn deinit(*P, gpa)`, on activation
 //! - `pub fn set(*P, index, value)`: a parameter in its own units, never mid-block
 //! - `pub fn reset(*P)` and `pub fn process(*P, left, right)`, in place, never allocating
-//! - optionally `pub const View`, its window: `width`, `height`, `accent` and
-//!   `draw(*gui.Ui, values)`; the framework opens it in the host's window (CLAP's gui
-//!   extension, X11), turns it on the host's timer, and sends its knobs' moves to the host as
-//!   parameter events with gestures, as any plugin's own window does
+//! - optionally `pub const View`, its window: `width`, `height`, `accent`, a `State` it keeps,
+//!   and `draw(*gui.Ui, values, *State, meters)`; the framework opens it in the host's window
+//!   (CLAP's gui extension, X11), turns it on the host's timer, and sends its knobs' moves to
+//!   the host as parameter events with gestures, as any plugin's own window does
+//! - optionally `pub const meter_count` and `pub fn readMeters(*P) [meter_count]f32`: levels
+//!   for its window (peaks, gain reduction), each the highest since the last read, 0 or more;
+//!   the framework reads them after every block and hands the window the highest since its
+//!   last frame, without a lock
 //!
 //! The same code runs linked into toonbank (through its CLAP host, without `dlopen`) and as a
 //! `.clap` file for other hosts (`src/clap_export.zig`).
@@ -199,6 +203,7 @@ fn Gui(comptime P: type) type {
         timer: ?c.clap_id = null,
         /// The values last drawn, to draw again when the host changes one.
         drawn: [P.params.len]f64 = @splat(std.math.nan(f64)),
+        state: View.State = .{},
 
         fn create() !*Self {
             const self = try a.create(Self);
@@ -211,6 +216,7 @@ fn Gui(comptime P: type) type {
             self.window = null;
             self.timer = null;
             self.drawn = @splat(std.math.nan(f64));
+            self.state = .{};
             return self;
         }
 
@@ -226,9 +232,11 @@ fn Gui(comptime P: type) type {
             const w = &(self.window orelse return);
             w.poll();
             const changed = !std.mem.eql(u8, std.mem.asBytes(&values), std.mem.asBytes(&self.drawn));
-            if (!w.damaged and !changed) return;
+            const meters = plugin.takeMeters();
+            // A window with meters moves every frame.
+            if (!w.damaged and !changed and meters.len == 0) return;
             self.ui.input = w.input;
-            View.draw(&self.ui, &values);
+            View.draw(&self.ui, &values, &self.state, &meters);
             self.drawn = values;
             w.present();
             w.input.settle();
@@ -242,6 +250,7 @@ fn Gui(comptime P: type) type {
 pub fn Plugin(comptime P: type) type {
     const count = P.params.len;
     const has_view = @hasDecl(P, "View");
+    const meter_count = if (@hasDecl(P, "meter_count")) P.meter_count else 0;
     return struct {
         const Self = @This();
         const a = std.heap.c_allocator;
@@ -257,6 +266,9 @@ pub fn Plugin(comptime P: type) type {
         /// Knob moves in its window, for the audio thread to apply and tell the host.
         gui_edits: SpscQueue(GuiEdit, 256) = .{},
         window: if (has_view) ?*Gui(P) else void = if (has_view) null else {},
+        /// The plugin's levels for its window, as f32 bits: raised by the audio thread, taken
+        /// by the window.
+        meters: [meter_count]std.atomic.Value(u32) = @splat(.init(0)),
         host_timers: ?*const c.clap_host_timer_support_t = null,
         host_params: ?*const c.clap_host_params_t = null,
 
@@ -401,6 +413,9 @@ pub fn Plugin(comptime P: type) type {
                 self.apply(event);
             }
             if (at < frames) dsp.process(left[at..], right[at..]);
+            if (meter_count > 0) {
+                for (dsp.readMeters(), &self.meters) |level, *m| _ = m.fetchMax(@bitCast(@max(level, 0)), .acq_rel);
+            }
             return c.CLAP_PROCESS_CONTINUE;
         }
 
@@ -437,6 +452,13 @@ pub fn Plugin(comptime P: type) type {
                     _ = out.*.try_push.?(out, &end.header);
                 }
             }
+        }
+
+        /// The levels since the last call, for the window. Main thread.
+        pub fn takeMeters(self: *Self) [meter_count]f32 {
+            var out: [meter_count]f32 = undefined;
+            for (&out, &self.meters) |*o, *m| o.* = @bitCast(m.swap(0, .acq_rel));
+            return out;
         }
 
         /// A knob moved in the window: shown at once, heard from the next block. Main thread.

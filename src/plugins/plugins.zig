@@ -88,6 +88,75 @@ test "our reverb through our CLAP host: parameters, text, state, and a tail" {
     try std.testing.expectApproxEqAbs(@as(f64, 1), other.value(5), 1e-9);
 }
 
+/// Draws `P`'s window with its defaults and `meters` to .zig-cache/`name`.ppm, for looking at.
+fn picture(comptime P: type, name: []const u8, meters: []const f32) !void {
+    const gpa = std.testing.allocator;
+    const View = P.View;
+    const gui_font = @import("gui/font.zig");
+    const widgets = @import("gui/widgets.zig");
+    var fonts: gui_font.Fonts = try .init(gpa);
+    defer fonts.deinit(gpa);
+    const pixels = try gpa.alloc(u32, View.width * View.height);
+    defer gpa.free(pixels);
+    var canvas: widgets.Canvas = .{ .width = View.width, .height = View.height, .pixels = pixels, .fonts = &fonts };
+    var ui: widgets.Ui = .{ .canvas = &canvas, .input = .{}, .accent = View.accent };
+    var values: [P.params.len]f64 = undefined;
+    for (&values, P.params) |*v, p| v.* = p.default;
+    var state: View.State = .{};
+    for (0..120) |_| View.draw(&ui, &values, &state, meters);
+    try std.testing.expectEqual(@as(usize, 0), ui.takeEdits().len);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    var header: [32]u8 = undefined;
+    try bytes.appendSlice(gpa, try std.fmt.bufPrint(&header, "P6\n{d} {d}\n255\n", .{ View.width, View.height }));
+    for (pixels) |p| try bytes.appendSlice(gpa, &.{ @truncate(p >> 16), @truncate(p >> 8), @truncate(p) });
+    var path: [64]u8 = undefined;
+    std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fmt.bufPrint(&path, ".zig-cache/{s}.ppm", .{name}), .data = bytes.items }) catch {};
+}
+
+test "Toony EQ's and Toony Comp's windows draw" {
+    try picture(eq, "toony-eq", &.{});
+    // A loud input, brought down by 6 dB.
+    try picture(comp, "toony-comp", &.{ 0.7, 6, 0.35 });
+}
+
+test "a point dragged on Toony EQ's curve moves its band's frequency and gain together" {
+    const gpa = std.testing.allocator;
+    const View = eq.View;
+    const gui_font = @import("gui/font.zig");
+    const widgets = @import("gui/widgets.zig");
+    var fonts: gui_font.Fonts = try .init(gpa);
+    defer fonts.deinit(gpa);
+    const pixels = try gpa.alloc(u32, View.width * View.height);
+    defer gpa.free(pixels);
+    var canvas: widgets.Canvas = .{ .width = View.width, .height = View.height, .pixels = pixels, .fonts = &fonts };
+    var ui: widgets.Ui = .{ .canvas = &canvas, .input = .{}, .accent = View.accent };
+    var values: [eq.params.len]f64 = undefined;
+    for (&values, eq.params) |*v, p| v.* = p.default;
+    var state: View.State = .{};
+    // The mid point sits at 1 kHz, 0 dB: in the panel, 44 px in, 3 of 3 decades... found by
+    // drawing the curve's own mapping.
+    const panel_x: f32 = 12;
+    const plot_x0 = panel_x + 44;
+    const plot_x1 = panel_x + 656 - 12;
+    const x = plot_x0 + (plot_x1 - plot_x0) * @log10(@as(f32, 1000) / 20) / 3;
+    const y: f32 = 44 + (34 + 236) / 2;
+    ui.input = .{ .x = x, .y = y, .down = true, .pressed = true };
+    View.draw(&ui, &values, &state, &.{});
+    ui.input = .{ .x = x + 60, .y = y - 30, .down = true };
+    View.draw(&ui, &values, &state, &.{});
+    ui.input = .{ .x = x + 60, .y = y - 30, .released = true };
+    View.draw(&ui, &values, &state, &.{});
+    const edits = ui.takeEdits();
+    var freq_moved = false;
+    var gain_up = false;
+    for (edits) |e| {
+        if (e.index == 2 and e.kind == .end) freq_moved = e.value > eq.params[2].position(1000);
+        if (e.index == 3 and e.kind == .end) gain_up = e.value > 0.5;
+    }
+    try std.testing.expect(freq_moved and gain_up);
+}
+
 test "Toony Reverb's window draws, and its knobs turn" {
     const gpa = std.testing.allocator;
     const view = @import("reverb_view.zig");
@@ -101,7 +170,8 @@ test "Toony Reverb's window draws, and its knobs turn" {
     var ui: widgets.Ui = .{ .canvas = &canvas, .input = .{}, .accent = view.accent };
     var values: [reverb.params.len]f64 = undefined;
     for (&values, reverb.params) |*v, p| v.* = p.default;
-    view.draw(&ui, &values);
+    var state: view.State = .{};
+    view.draw(&ui, &values, &state, &.{});
     try std.testing.expectEqual(@as(usize, 0), ui.takeEdits().len);
 
     // A picture of it, for looking at: .zig-cache/toony-reverb.ppm.
@@ -120,11 +190,11 @@ test "Toony Reverb's window draws, and its knobs turn" {
     const kx = 12 + around / 2 + k.width / 2;
     const ky: f32 = view.height - 128 + 10 + 20 + k.size / 2;
     ui.input = .{ .x = kx, .y = ky, .down = true, .pressed = true };
-    view.draw(&ui, &values);
+    view.draw(&ui, &values, &state, &.{});
     ui.input = .{ .x = kx, .y = ky - 40, .down = true };
-    view.draw(&ui, &values);
+    view.draw(&ui, &values, &state, &.{});
     ui.input = .{ .x = kx, .y = ky - 40, .down = false, .released = true };
-    view.draw(&ui, &values);
+    view.draw(&ui, &values, &state, &.{});
     _ = ui.takeEdits();
     try std.testing.expect(ui.active == null);
 }

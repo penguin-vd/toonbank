@@ -31,6 +31,9 @@ pub const Input = struct {
     }
 };
 
+/// A drag of a point of a view's own, from where it started.
+pub const Drag = struct { dx: f32, dy: f32, first: bool, last: bool };
+
 /// A parameter change made in the window: the start of a drag, a value, or its end.
 pub const Edit = struct {
     index: u32,
@@ -49,12 +52,14 @@ pub const Ui = struct {
     accent: Color,
     /// The parameter a drag holds, from its press to its release.
     active: ?u32 = null,
+    drag_x: f32 = 0,
     drag_y: f32 = 0,
     drag_from: f32 = 0,
     edits: [max_edits]Edit = undefined,
     edit_count: usize = 0,
 
-    fn edit(self: *Ui, e: Edit) void {
+    /// A change for the host, from a control of the view's own.
+    pub fn edit(self: *Ui, e: Edit) void {
         if (self.edit_count == max_edits) return;
         self.edits[self.edit_count] = e;
         self.edit_count += 1;
@@ -115,6 +120,27 @@ pub const Ui = struct {
         self.canvas.textIn(.label, .{ .x = x, .y = dial.y + k.size + 3, .width = k.width, .height = 14 }, name, style.color.text, .centre);
         self.canvas.textIn(.small, .{ .x = x, .y = dial.y + k.size + 18, .width = k.width, .height = 13 }, shown, style.color.soft, .centre);
         return moved;
+    }
+
+    /// A point the mouse can take and move, `id` its own (above every parameter index). Gives
+    /// where the drag started and how far it went, each frame it is held.
+    pub fn drag(self: *Ui, id: u32, area: Rect) ?Drag {
+        if (self.active == null and self.input.pressed and area.contains(self.input.x, self.input.y)) {
+            self.active = id;
+            self.drag_x = self.input.x;
+            self.drag_y = self.input.y;
+            return .{ .dx = 0, .dy = 0, .first = true, .last = false };
+        }
+        if (self.active != id) return null;
+        const last = !self.input.down or self.input.released;
+        if (last) self.active = null;
+        return .{ .dx = self.input.x - self.drag_x, .dy = self.input.y - self.drag_y, .first = false, .last = last };
+    }
+
+    /// Notches of the wheel over `area`, when nothing is held.
+    pub fn wheelOver(self: *Ui, area: Rect) f32 {
+        if (self.active != null or !area.contains(self.input.x, self.input.y)) return 0;
+        return self.input.wheel;
     }
 
     /// A panel: a raised, rounded area with a caption in its corner.

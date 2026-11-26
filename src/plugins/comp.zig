@@ -23,9 +23,17 @@ pub const params = [_]framework.Param{
     .{ .id = 4, .name = "Makeup", .min = 0, .max = 24, .default = 0, .unit = .db },
 };
 
+/// Its window: `comp_view.zig`.
+pub const View = @import("comp_view.zig");
+
+/// For its window: the peak in, the gain reduction in dB, the peak out.
+pub const meter_count = 3;
+
 sample_rate: f32,
 values: [params.len]f64,
 compressor: dsp.Compressor = .{},
+/// The highest of each meter since the window last read them. Audio thread.
+meters: [meter_count]f32 = @splat(0),
 
 const Self = @This();
 
@@ -58,5 +66,20 @@ pub fn reset(self: *Self) void {
 }
 
 pub fn process(self: *Self, left: []f32, right: []f32) void {
+    self.meters[0] = @max(self.meters[0], peak(left, right));
     self.compressor.process(left, right);
+    self.meters[1] = @max(self.meters[1], self.compressor.reduction);
+    self.meters[2] = @max(self.meters[2], peak(left, right));
+}
+
+fn peak(left: []const f32, right: []const f32) f32 {
+    var most: f32 = 0;
+    for (left, right) |l, r| most = @max(most, @max(@abs(l), @abs(r)));
+    return most;
+}
+
+/// The meters since the last read, then from zero again. Audio thread.
+pub fn readMeters(self: *Self) [meter_count]f32 {
+    defer self.meters = @splat(0);
+    return self.meters;
 }

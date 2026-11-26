@@ -7,6 +7,7 @@ const framework = @import("framework.zig");
 const widgets = @import("gui/widgets.zig");
 const style = @import("gui/style.zig");
 const reverb = @import("reverb.zig");
+const view = @import("view.zig");
 
 const Ui = widgets.Ui;
 const Rect = widgets.Rect;
@@ -17,8 +18,10 @@ pub const width = 680;
 pub const height = 440;
 pub const accent: Color = .hex(0x82c2ac);
 
-const knob_area = 128;
 const echoes_width = 248;
+
+/// Nothing to keep between frames.
+pub const State = struct {};
 
 /// Where each parameter sits in `params`, by name, so the drawing reads plainly.
 const Index = enum(u32) { size, decay, predelay, early, damping, lowcut, motion, width, mix };
@@ -32,40 +35,41 @@ fn position(values: []const f64, which: Index) f64 {
 }
 
 /// The knob groups, as the design has them.
-const groups = [_]struct { name: []const u8, grow: f32, knobs: []const Index }{
-    .{ .name = "Room", .grow = 4, .knobs = &.{ .size, .decay, .predelay, .early } },
-    .{ .name = "Tone", .grow = 3, .knobs = &.{ .damping, .lowcut, .motion } },
-    .{ .name = "Output", .grow = 2, .knobs = &.{ .width, .mix } },
+pub const groups = [_]view.Group{
+    .{ .name = "Room", .grow = 4, .knobs = &.{ knobOf(.size), knobOf(.decay), knobOf(.predelay), knobOf(.early) } },
+    .{ .name = "Tone", .grow = 3, .knobs = &.{ knobOf(.damping), knobOf(.lowcut), knobOf(.motion) } },
+    .{ .name = "Output", .grow = 2, .knobs = &.{ knobOf(.width), knobOf(.mix) } },
 };
+
+fn knobOf(which: Index) view.Knob {
+    return .{ .index = @backingInt(which) };
+}
 
 /// Draws the window for `values` (each parameter in its own units). Knob moves land in
 /// `ui`'s edits as positions.
-pub fn draw(ui: *Ui, values: []const f64) void {
+pub fn draw(ui: *Ui, values: []const f64, _: *State, _: []const f32) void {
     const canvas = ui.canvas;
     canvas.clear(style.color.widget);
     header(ui, values);
 
-    const top = style.header_height;
-    const panels_height = height - top - knob_area;
-    const room_rect: Rect = .{ .x = style.pad, .y = top, .width = width - 2 * style.pad - style.gap - echoes_width, .height = panels_height };
-    const echoes_rect: Rect = .{ .x = room_rect.x + room_rect.width + style.gap, .y = top, .width = echoes_width, .height = panels_height };
+    const area = view.panels(width, height);
+    const room_rect: Rect = .{ .x = area.x, .y = area.y, .width = area.width - style.gap - echoes_width, .height = area.height };
+    const echoes_rect: Rect = .{ .x = room_rect.x + room_rect.width + style.gap, .y = area.y, .width = echoes_width, .height = area.height };
     room(ui, room_rect, values);
     echoes(ui, echoes_rect, values);
-    knobs(ui, .{ .x = style.pad, .y = height - knob_area + 10, .width = width - 2 * style.pad, .height = knob_area - 22 }, values);
+    view.knobRow(ui, width, height, &params, values, &groups);
 }
 
 fn header(ui: *Ui, values: []const f64) void {
     const canvas = ui.canvas;
-    const cy = style.header_height / 2;
     // The mark: a source and its rings.
-    canvas.ring(25, cy, 7.2, 1.6, ui.accent, 1);
-    canvas.ring(25, cy, 3.6, 1.6, ui.accent, 0.6);
-    canvas.circle(25, cy, 1.2, ui.accent, 1);
-    canvas.textIn(.title, .{ .x = 44, .y = 0, .width = 200, .height = style.header_height }, reverb.info.name, style.color.text, .left);
+    canvas.ring(view.mark_x, view.mark_y, 7.2, 1.6, ui.accent, 1);
+    canvas.ring(view.mark_x, view.mark_y, 3.6, 1.6, ui.accent, 0.6);
+    canvas.circle(view.mark_x, view.mark_y, 1.2, ui.accent, 1);
     var decay: [32]u8 = undefined;
     var summary: [64]u8 = undefined;
     const text = std.fmt.bufPrint(&summary, "{s} \u{b7} {d:.0} % wet", .{ params[@backingInt(Index.decay)].format(&decay, value(values, .decay)), value(values, .mix) * 100 }) catch "";
-    canvas.textIn(.caption, .{ .x = width - 16 - 300, .y = 0, .width = 300, .height = style.header_height }, text, style.color.soft, .right);
+    view.header(ui, width, reverb.info.name, text);
 }
 
 /// A point in the room's drawing.
@@ -195,29 +199,4 @@ fn spanText(buffer: []u8, seconds: f32) []const u8 {
         std.fmt.bufPrint(buffer, "{d:.0} ms", .{seconds * 1000})
     else
         std.fmt.bufPrint(buffer, "{d:.1} s", .{seconds})) catch "";
-}
-
-fn knobs(ui: *Ui, rect: Rect, values: []const f64) void {
-    var total: f32 = 0;
-    for (groups) |g| total += g.grow;
-    const usable = rect.width - style.gap * @as(f32, @floatFromInt(groups.len - 1));
-    var x = rect.x;
-    for (groups) |g| {
-        const w = usable * g.grow / total;
-        ui.canvas.textIn(.caption, .{ .x = x + 4, .y = rect.y, .width = w, .height = 14 }, g.name, style.color.soft, .left);
-        // Spread like the design's space-around.
-        const count: f32 = @floatFromInt(g.knobs.len);
-        const room_left = w - count * style.knob.width;
-        const around = room_left / count;
-        for (g.knobs, 0..) |which, k| {
-            const i = @backingInt(which);
-            const param = params[i];
-            var shown: [32]u8 = undefined;
-            const kx = x + around / 2 + @as(f32, @floatFromInt(k)) * (style.knob.width + around);
-            const now: f32 = @floatCast(param.position(values[i]));
-            const default: f32 = @floatCast(param.position(param.default));
-            _ = ui.knob(i, kx, rect.y + 20, param.name, param.format(&shown, values[i]), now, default);
-        }
-        x += w + style.gap;
-    }
 }

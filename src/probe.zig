@@ -562,6 +562,18 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     p.frames(2);
     try expect(comp.?.instance.?.value(0) < threshold, "a slider turns the threshold down");
     try expect(p.app.engine.mixer.effects[2][0].settings.plugin == comp, "without a new graph");
+    // Its own window, drawn by the plugin, meters and all.
+    try expect(comp.?.instance.?.hasEditor(), "Toony Comp has a window of its own");
+    p.pause();
+    p.click(knobs.window());
+    p.frames(10);
+    try expect(p.app.plugin_windows.isOpen(comp.?) and p.app.message_len == 0, "which the Window button opens");
+    const comp_size = p.app.plugin_windows.open.items[0].editor.size();
+    try expect(comp_size.width == 680 and comp_size.height == 440, "at its designed size");
+    p.pause();
+    p.click(knobs.window());
+    p.frames(2);
+    try expect(!p.app.plugin_windows.isOpen(comp.?), "and closes");
     p.pause();
     p.click(knobs.power());
     try expect(!project.effects[2][0].enabled, "the switch bypasses it");

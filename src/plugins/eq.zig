@@ -25,6 +25,9 @@ pub const params = [_]framework.Param{
     .{ .id = 6, .name = "High gain", .min = -18, .max = 18, .default = 0, .unit = .gain },
 };
 
+/// Its window: `eq_view.zig`.
+pub const View = @import("eq_view.zig");
+
 sample_rate: f32,
 values: [params.len]f64,
 bands: [3]biquad.Coefficients = @splat(.{}),

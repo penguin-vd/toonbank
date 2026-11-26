@@ -51,6 +51,31 @@ pub const Coefficients = struct {
     }
 };
 
+/// How loud the filter makes a steady sine at `hertz`, in dB, from its coefficients: for
+/// drawing its curve.
+pub fn gainDb(c: Coefficients, sample_rate: f32, hertz: f32) f32 {
+    const w = 2 * std.math.pi * hertz / sample_rate;
+    const c1 = @cos(w);
+    const s1 = @sin(w);
+    const c2 = @cos(2 * w);
+    const s2 = @sin(2 * w);
+    const num_re = c.b0 + c.b1 * c1 + c.b2 * c2;
+    const num_im = -(c.b1 * s1 + c.b2 * s2);
+    const den_re = 1 + c.a1 * c1 + c.a2 * c2;
+    const den_im = -(c.a1 * s1 + c.a2 * s2);
+    const power = (num_re * num_re + num_im * num_im) / @max(den_re * den_re + den_im * den_im, 1e-20);
+    return 10 * std.math.log10(@max(power, 1e-20));
+}
+
+test "the drawn curve agrees with the sound" {
+    const peak: Coefficients = .design(.peak, 48000, 1000, 6, 1);
+    try std.testing.expectApproxEqAbs(@as(f32, 6), gainDb(peak, 48000, 1000), 0.01);
+    try std.testing.expectApproxEqAbs(response(peak, 48000, 300), gainDb(peak, 48000, 300), 0.05);
+    const shelf: Coefficients = .design(.low_shelf, 48000, 100, -9, 1);
+    try std.testing.expectApproxEqAbs(@as(f32, -9), gainDb(shelf, 48000, 20), 0.3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), gainDb(shelf, 48000, 10000), 0.05);
+}
+
 /// One channel's memory, in transposed direct form II.
 pub const Filter = struct {
     z1: f32 = 0,

@@ -15,6 +15,17 @@ pub const Color = struct {
         return .{ .r = @truncate(value >> 16), .g = @truncate(value >> 8), .b = @truncate(value) };
     }
 
+    /// `other` mixed in by `t` (0 to 1): a see-through colour over a known ground, drawn solid
+    /// so overlapping strokes don't darken.
+    pub fn mix(self: Color, other: Color, t: f32) Color {
+        const f = struct {
+            fn f(a: u8, b: u8, by: f32) u8 {
+                return @intFromFloat(@round(@as(f32, @floatFromInt(a)) + (@as(f32, @floatFromInt(b)) - @as(f32, @floatFromInt(a))) * by));
+            }
+        }.f;
+        return .{ .r = f(self.r, other.r, t), .g = f(self.g, other.g, t), .b = f(self.b, other.b, t) };
+    }
+
     fn pixel(self: Color) u32 {
         return @as(u32, self.r) << 16 | @as(u32, self.g) << 8 | self.b;
     }
@@ -107,6 +118,37 @@ pub const Canvas = struct {
                 return segmentDistance(x, y, ctx[0], ctx[1], ctx[2], ctx[3]) - ctx[4] / 2;
             }
         }.d);
+    }
+
+    /// A line through `points` (x, y).
+    pub fn polyline(self: *Canvas, points: []const [2]f32, width: f32, color: Color) void {
+        if (points.len < 2) return;
+        for (points[0 .. points.len - 1], points[1..]) |a, b| self.line(a[0], a[1], b[0], b[1], width, color, 1);
+    }
+
+    /// The area between `points` (x rising) and the line `y = base`, smooth along the curve.
+    pub fn fillUnder(self: *Canvas, points: []const [2]f32, base: f32, color: Color, alpha: f32) void {
+        if (points.len < 2) return;
+        const first: i32 = @intFromFloat(@max(0, @ceil(points[0][0])));
+        const last: i32 = @intFromFloat(@min(@as(f32, @floatFromInt(self.width)) - 1, @floor(points[points.len - 1][0])));
+        var at: usize = 0;
+        var x = first;
+        while (x <= last) : (x += 1) {
+            const xf: f32 = @floatFromInt(x);
+            while (at + 2 < points.len and points[at + 1][0] < xf) at += 1;
+            const a = points[at];
+            const b = points[at + 1];
+            const t = if (b[0] == a[0]) 0 else std.math.clamp((xf - a[0]) / (b[0] - a[0]), 0, 1);
+            const y = a[1] + (b[1] - a[1]) * t;
+            const top = @min(y, base);
+            const bottom = @max(y, base);
+            var row: i32 = @intFromFloat(@floor(top));
+            while (@as(f32, @floatFromInt(row)) < bottom) : (row += 1) {
+                const r: f32 = @floatFromInt(row);
+                const coverage = std.math.clamp(@min(r + 1, bottom) - @max(r, top), 0, 1);
+                self.blend(x, row, color, coverage * alpha);
+            }
+        }
     }
 
     /// A dashed line: `dash` on, `dash` off.

@@ -66,6 +66,10 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   tries one. Milestone 5 (.flp import) is dropped.
 - The plugin scan runs in the background: the menus open at once and say when they are still
   looking for plugins.
+- Toony EQ and Toony Comp get their own windows, as designed: the EQ's response curve with
+  its three bands as points to drag (and the wheel for the peak's width); the Comp's curve
+  with the live level on it, its gain reduction over the last seconds, and meters in, GR and
+  out.
 - The equalizer and compressor are our own CLAP plugins now, Toony EQ and Toony Comp, beside
   Toony Reverb under "Add effect" (built in). They sound as before; old projects open with
   them in place of the built-ins, their settings kept (file version 7).
@@ -138,6 +142,10 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - With the EQ and compressor moved onto the plugin framework, `engine/effect.zig` knows only
   plugins; an old project's "eq" or "compressor" becomes the plugin's state (`stateOf`) as it
   is read.
+- A plugin of ours can give its window levels from the audio thread (`meter_count`,
+  `readMeters`): the highest since the last read, kept as atomic f32 bits and raised with a
+  fetch-max, so no lock and no missed peak. What every Toony window shares (header, knob row)
+  is in `plugins/view.zig`.
 - Our plugins draw their own windows in software (`src/plugins/gui`: shapes from distance
   fields, Geist through stb_truetype) and show them in X11, loading libX11 only when a window
   opens: the same window in toonbank and in other hosts, so ours get nothing external plugins
