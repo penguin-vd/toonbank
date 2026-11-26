@@ -26,10 +26,46 @@ pub const Show = enum {
     hidden,
 };
 
+// GLX, from the libGL raylib links.
+extern fn glXGetCurrentContext() ?*anyopaque;
+extern fn glXGetCurrentDrawable() c_ulong;
+extern fn glXGetCurrentDisplay() ?*x.Display;
+extern fn glXMakeCurrent(display: ?*x.Display, drawable: c_ulong, context: ?*anyopaque) c_int;
+
+/// raylib's OpenGL context and what it draws to. A plugin that draws its editor with OpenGL on
+/// this thread (Zyn-Fusion does) may leave its own context current, or none, and may make GL
+/// calls outside its own context: Zyn-Fusion deletes its textures and buffers as it closes, in
+/// whatever context is current, and the names are the same small numbers as raylib's. So while
+/// a plugin's editor is called, no context is current, and raylib's comes back after.
+const Gl = struct {
+    display: ?*x.Display,
+    drawable: c_ulong,
+    context: ?*anyopaque,
+
+    fn leave() Gl {
+        const self: Gl = .{ .display = glXGetCurrentDisplay(), .drawable = glXGetCurrentDrawable(), .context = glXGetCurrentContext() };
+        if (self.context != null) {
+            // What raylib has gathered goes out first, in its own context.
+            rl.gl.rlDrawRenderBatchActive();
+            _ = glXMakeCurrent(self.display, 0, null);
+        }
+        return self;
+    }
+
+    fn back(self: Gl) void {
+        // None at all: raylib's window is gone, as when the program ends.
+        if (self.context == null) return;
+        _ = glXMakeCurrent(self.display, self.drawable, self.context);
+    }
+};
+
 const Open = struct {
     plugin: *Plugin,
     editor: Editor,
     holder: x.Window,
+    /// The editor's size, as last told: asked as it opens, then known from its requests and
+    /// ours. Asking every frame costs a trip to Wine and back for a yabridge plugin.
+    size: Size,
     /// What a widget asked for this frame, and where: in the main window's pixels.
     placed: bool = true,
     show: Show = .hidden,
@@ -54,7 +90,11 @@ pub const Windows = struct {
     pub fn deinit(self: *Windows) void {
         while (self.open.items.len > 0) self.closeAt(self.open.items.len - 1);
         self.open.deinit(self.gpa);
-        if (self.display) |display| _ = x.XCloseDisplay(display);
+        if (self.display) |display| {
+            _ = x.XCloseDisplay(display);
+            _ = x.XSetErrorHandler(others);
+            ours = null;
+        }
     }
 
     fn find(self: *Windows, plugin: *const Plugin) ?*Open {
@@ -66,16 +106,21 @@ pub const Windows = struct {
         return self.find(plugin) != null;
     }
 
-    /// Opens `plugin`'s editor, off the screen, if it isn't open; returns the size it wants.
-    pub fn ensure(self: *Windows, plugin: *Plugin) !Size {
+    /// Opens `plugin`'s editor, off the screen, at `at` in the main window, if it isn't open;
+    /// returns the size it wants.
+    pub fn ensure(self: *Windows, plugin: *Plugin, at: rl.Vector2) !Size {
+        const gl: Gl = .leave();
+        defer gl.back();
         if (self.find(plugin)) |item| {
             item.placed = true;
-            return item.editor.size();
+            return item.size;
         }
         const instance = plugin.instance orelse return error.NotLoaded;
         const display = self.display orelse blk: {
             const opened = x.XOpenDisplay(null) orelse return error.NoDisplay;
             self.display = opened;
+            ours = opened;
+            others = x.XSetErrorHandler(onError);
             break :blk opened;
         };
         const editor = try Editor.open(self.gpa, instance);
@@ -84,13 +129,34 @@ pub const Windows = struct {
         const parent = self.host orelse x.XDefaultRootWindow(display);
         const ground = theme.color.widget;
         const pixel = (@as(c_ulong, ground.r) << 16) | (@as(c_ulong, ground.g) << 8) | ground.b;
-        const holder = x.XCreateSimpleWindow(display, parent, 0, 0, size.width, size.height, 0, pixel, pixel);
+        const left: c_int = @intFromFloat(@round(at.x));
+        const top: c_int = @intFromFloat(@round(at.y));
+        const holder = x.XCreateSimpleWindow(display, parent, left, top, size.width, size.height, 0, pixel, pixel);
         errdefer _ = x.XDestroyWindow(display, holder);
         _ = x.XSync(display, 0);
         try editor.attach(holder);
-        try self.open.append(self.gpa, .{ .plugin = plugin.retain(), .editor = editor, .holder = holder, .at = .{ 0, 0, @intCast(size.width), @intCast(size.height) } });
+        // Many know their size only once open.
+        const opened = editor.size();
+        try self.open.append(self.gpa, .{ .plugin = plugin.retain(), .editor = editor, .holder = holder, .size = opened, .at = .{ left, top, @intCast(size.width), @intCast(size.height) } });
         _ = x.XFlush(display);
-        return size;
+        return opened;
+    }
+
+    /// Whether `plugin`'s open editor can take another size.
+    pub fn canResize(self: *Windows, plugin: *const Plugin) bool {
+        const item = self.find(plugin) orelse return false;
+        return item.editor.canResize();
+    }
+
+    /// Gives `plugin`'s open editor the size nearest `wanted` it can take, and returns it.
+    pub fn resize(self: *Windows, plugin: *const Plugin, wanted: Size) Size {
+        const gl: Gl = .leave();
+        defer gl.back();
+        const item = self.find(plugin) orelse return wanted;
+        const to = item.editor.adjust(wanted);
+        if (to.width != item.size.width or to.height != item.size.height) item.editor.resized(to);
+        item.size = to;
+        return to;
     }
 
     /// Shows `plugin`'s open editor over `rect` this frame, in `show`'s way. Frozen, it returns
@@ -124,7 +190,7 @@ pub const Windows = struct {
         var attributes: x.XWindowAttributes = undefined;
         if (x.XGetWindowAttributes(display, item.holder, &attributes) == 0) return error.NoWindow;
         if (attributes.map_state != x.IsViewable) return error.NotShown;
-        const wanted = limit orelse item.editor.size();
+        const wanted = limit orelse item.size;
         const w: u32 = @min(wanted.width, @as(u32, @intCast(attributes.width)));
         const h: u32 = @min(wanted.height, @as(u32, @intCast(attributes.height)));
         if (w == 0 or h == 0) return error.NoImage;
@@ -162,11 +228,26 @@ pub const Windows = struct {
         return 0;
     }
 
+    /// The holders' connection, whose errors don't end the program: an editor may take its
+    /// holder with it (yabridge's Wine ones do as they close), and a request about it then
+    /// fails. Other connections' errors go where they went before.
+    var ours: ?*x.Display = null;
+    var others: x.XErrorHandler = null;
+
+    fn onError(display: ?*x.Display, event: [*c]x.XErrorEvent) callconv(.c) c_int {
+        if (display == ours) return 0;
+        if (others) |handler| return handler(display, event);
+        return 0;
+    }
+
     fn closeAt(self: *Windows, i: usize) void {
+        const gl: Gl = .leave();
+        defer gl.back();
         const item = self.open.orderedRemove(i);
         item.editor.close(self.gpa);
         if (item.picture) |picture| rl.unloadTexture(picture);
         if (self.display) |display| {
+            // Some editors take it with them (see `onError`).
             _ = x.XDestroyWindow(display, item.holder);
             _ = x.XFlush(display);
         }
@@ -175,10 +256,26 @@ pub const Windows = struct {
 
     /// After the widgets have drawn: turns the plugins' run loop and passes on their size
     /// requests, puts each holder where its widget placed it, on or off the screen, and closes
-    /// the editors no widget placed or whose plugin `keep` says is gone.
-    pub fn update(self: *Windows, keep: anytype) void {
+    /// the editors no widget placed or whose plugin `keep` says is gone. `clicked` says the
+    /// mouse was pressed on toonbank's own window, not in an editor (an editor takes its own
+    /// presses): the keyboard comes back from a plugin that took it.
+    pub fn update(self: *Windows, keep: anytype, clicked: bool) void {
+        const gl: Gl = .leave();
+        defer gl.back();
         core.editor.turnRunLoop();
         const display = self.display orelse return;
+        if (clicked) if (self.host) |host| if (self.open.items.len > 0) {
+            var focus: x.Window = 0;
+            var revert: c_int = 0;
+            _ = x.XGetInputFocus(display, &focus, &revert);
+            if (focus != host) {
+                // A window gone or not shown can't take it; that mustn't end the program.
+                const before = x.XSetErrorHandler(ignoreError);
+                defer _ = x.XSetErrorHandler(before);
+                _ = x.XSetInputFocus(display, host, x.RevertToParent, x.CurrentTime);
+                _ = x.XSync(display, 0);
+            }
+        };
         // Events on a connection nobody reads pile up.
         while (x.XPending(display) > 0) {
             var event: x.XEvent = undefined;
@@ -193,7 +290,10 @@ pub const Windows = struct {
             }
             item.placed = false;
             item.editor.idle();
-            if (item.editor.takeResize()) |size| item.editor.resized(size);
+            if (item.editor.takeResize()) |size| {
+                item.editor.resized(size);
+                item.size = size;
+            }
             const want_mapped = item.show == .live and !self.hidden and item.rect.width >= 1 and item.rect.height >= 1;
             if (want_mapped) {
                 const at = [4]c_int{

@@ -18,6 +18,7 @@ const mixer = @import("mixer.zig");
 const ui_zig = @import("../ui.zig");
 const App = @import("../app.zig").App;
 const plugin_window = @import("../plugin_window.zig");
+const WindowId = @import("../desktop.zig").WindowId;
 
 const Rect = rl.Rectangle;
 const effect = core.effect;
@@ -140,24 +141,40 @@ pub const Effect = struct {
         return .{ .plugin = plugin, .where = .{ .effect = at } };
     }
 
-    /// Before the widgets are laid out: opens the editor of the plugin shown, off the screen,
-    /// and gives the widget its size, or lets it be sized freely for one without an editor.
-    pub fn fit(self: *Effect, app: *App) void {
+    /// Whether it shows the same plugin as `other` would.
+    pub fn same(self: Effect, other: Effect) bool {
+        return std.meta.eql(self.target, other.target) and self.instrument == other.instrument;
+    }
+
+    /// Before the widgets are laid out: opens the editor of the plugin widget `id` shows, off
+    /// the screen, and gives the widget its size (the size its corner was dragged to, if the
+    /// editor can take it), or lets it be sized freely for a plugin without an editor.
+    pub fn fit(self: *Effect, app: *App, id: WindowId) void {
         self.editor = null;
-        if (!app.desktop.isOpen(.effect)) return app.desktop.fit(.effect, null);
-        const what = self.showing(app) orelse return app.desktop.fit(.effect, null);
-        const instance = what.plugin.instance orelse return app.desktop.fit(.effect, null);
-        if (!instance.hasEditor() or self.failed == what.plugin) return app.desktop.fit(.effect, null);
-        const size = app.plugin_windows.ensure(what.plugin) catch |err| {
+        if (!app.desktop.isOpen(id)) return app.desktop.fit(id, null);
+        const what = self.showing(app) orelse return app.desktop.fit(id, null);
+        const instance = what.plugin.instance orelse return app.desktop.fit(id, null);
+        if (!instance.hasEditor() or self.failed == what.plugin) return app.desktop.fit(id, null);
+        // Where it will be: an editor learns its place on the screen as it opens (yabridge
+        // tells Wine then), so it opens there.
+        const content = window.content(app.desktop.rect(id, app.area));
+        var size = app.plugin_windows.ensure(what.plugin, .{ .x = content.x, .y = content.y }) catch |err| {
             self.failed = what.plugin;
             app.fail("Can't open {s}'s editor: {s}", .{ what.plugin.name, @errorName(err) });
-            return app.desktop.fit(.effect, null);
+            return app.desktop.fit(id, null);
+        };
+        const resizable = app.plugin_windows.canResize(what.plugin);
+        if (app.desktop.takeWish(id)) |wish| if (resizable) {
+            size = app.plugin_windows.resize(what.plugin, .{
+                .width = @intFromFloat(@max(1, wish.x)),
+                .height = @intFromFloat(@max(1, wish.y - theme.widget.title_height)),
+            });
         };
         self.editor = size;
-        app.desktop.fit(.effect, .{
+        app.desktop.fit(id, .{ .size = .{
             .x = @floatFromInt(size.width),
             .y = @as(f32, @floatFromInt(size.height)) + theme.widget.title_height,
-        });
+        }, .resizable = resizable });
     }
 
     /// The plugin's name and where it plays: "Toony Comp", "snare"; or a channel's instrument
@@ -169,7 +186,7 @@ pub const Effect = struct {
     }
 
     /// The whole widget but its frame: the title bar's parts, then the editor or the parameters.
-    pub fn frame(self: *Effect, app: *App, rect: Rect) void {
+    pub fn frame(self: *Effect, app: *App, rect: Rect, id: WindowId) void {
         const ui = &app.ui;
         const content = window.content(rect);
         const what = self.showing(app) orelse {
@@ -184,7 +201,7 @@ pub const Effect = struct {
             const at = editorRect(content, size);
             const show: plugin_window.Show = if (view == .parameters)
                 .hidden
-            else if (app.covers(.effect, at))
+            else if (app.covers(id, at))
                 .frozen
             else
                 .live;
@@ -193,7 +210,7 @@ pub const Effect = struct {
                 if (picture) |texture| paint.picture(texture, at) else ui.fonts.drawIn(.body, what.plugin.name, at, theme.color.soft, .centre);
             }
         }
-        if (view == .parameters) self.pluginParams(app, .init(content), what.where, what.plugin);
+        if (view == .parameters) self.pluginParams(app, .init(content), what.where, what.plugin, id.effectIndex().?);
     }
 
     /// The on light, the name and where it plays, and Plugin and Parameters.
@@ -240,7 +257,8 @@ pub const Effect = struct {
 
     /// A plugin's parameters as rows: name, a slider of its value from 0 to 1, and the value as
     /// the plugin writes it. The wheel scrolls them, except over a slider.
-    fn pluginParams(self: *Effect, app: *App, layout: Layout, where: Where, plugin: *effect.Plugin) void {
+    /// Widget `widget`'s: its search and sliders are told apart from other widgets' by it.
+    fn pluginParams(self: *Effect, app: *App, layout: Layout, where: Where, plugin: *effect.Plugin, widget: usize) void {
         const ui = &app.ui;
         const list = layout.params();
         const instance = plugin.instance orelse {
@@ -248,7 +266,7 @@ pub const Effect = struct {
             ui.fonts.drawIn(.body, text.format(&buffer, "Not loaded: {s}", .{plugin.bundle}), list, theme.color.alert, .left);
             return;
         };
-        if (self.filter.frame(ui, .{ .kind = .search, .index = 1 }, layout.search(), "Find a parameter")) self.scroll = 0;
+        if (self.filter.frame(ui, .{ .kind = .search, .index = @intCast(1 + widget) }, layout.search(), "Find a parameter")) self.scroll = 0;
         const wanted = self.filter.text();
         var shown: usize = 0;
         for (instance.params()) |param| shown += @intFromBool(visible(param, wanted));
@@ -273,7 +291,7 @@ pub const Effect = struct {
             if (row.y + row.height < list.y or row.y > list.y + list.height) continue;
             ui.fonts.drawIn(.body, param.label(), .{ .x = row.x, .y = row.y, .width = row.width * metrics.param_name_share - theme.space.s, .height = row.height }, theme.color.text, .left);
             const now = instance.value(param.id);
-            const id: ui_zig.Id = .{ .kind = .effect_param, .index = @intCast(index) };
+            const id: ui_zig.Id = .{ .kind = .effect_param, .index = @intCast(widget << 16 | index) };
             if (slider(ui, id, Layout.paramSlider(row), @floatCast(now), .{
                 .default = @floatCast(param.default),
                 .per_notch = theme.feel.knob_per_notch,

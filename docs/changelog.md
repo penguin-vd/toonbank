@@ -73,6 +73,10 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - The equalizer and compressor are our own CLAP plugins now, Toony EQ and Toony Comp, beside
   Toony Reverb under "Add effect" (built in). They sound as before; old projects open with
   them in place of the built-ins, their settings kept (file version 7).
+- Plugins, embedded round 2: up to eight plugins open at once, each in a widget of its own
+  (opening one that is open brings its widget to the front; a ninth takes the widget furthest
+  back). A plugin that can take another size gets a corner to drag, and the widget follows
+  the size it picks. A click on toonbank takes the keyboard back from a plugin that took it.
 - A plugin's editor sits in toonbank now, not in a window of its own: an effect's name in the
   mixer, or a plugin channel's, opens the effect widget on it, sized to the editor, with the
   plugin's name, where it plays, an effect's on light, and Plugin and Parameters in its title
@@ -156,6 +160,15 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   opens: the same window in toonbank and in other hosts, so ours get nothing external plugins
   don't (owner, 2026-11-26). Knob moves reach the host as parameter events with gestures.
   A slow parameter (decay, damping) moves by ratio: the host sees a 0-to-1 position.
+- Closing a yabridge plugin's editor no longer ends toonbank: such an editor takes the window
+  it was given with it, and an X error about it is now ignored. An editor opens where its
+  widget is, rather than in the corner and moved there, as yabridge tells Wine the place once.
+- While a plugin's editor is called, no OpenGL context is current, and raylib's comes back
+  after: Zyn-Fusion (ZynAddSubFX's editor) draws with OpenGL on the UI thread, left its own
+  context current (toonbank drew nothing), and deleted its textures and buffers as it closed in
+  raylib's context, where the same numbers are toonbank's fonts and vertex buffers.
+- The plugin widgets are eight fixed ids in the desktop's `WindowId` (`effect_0` to
+  `effect_7`), not a list of their own, so they layer, move and close like any widget.
 - Plugins' editors embed in an X11 child of raylib's window, laid over the effect widget
   (owner, 2026-11-26: the windows beside toonbank's felt apart from it). A child always lies
   over what raylib draws, so while something covers it, it is taken off the screen and the

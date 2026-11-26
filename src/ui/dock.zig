@@ -267,7 +267,7 @@ pub const Dock = struct {
             .playlist => .playlist,
             .piano => .piano,
             .mixer => .mixer,
-            .effect => unreachable, // opened from the mixer, not the dock
+            else => unreachable, // plugin widgets open from the mixer or a channel, not the dock
         };
         const top = area.y + metrics.toggle_icon_top;
         icons.draw(symbol, .{ .x = area.x + (area.width - size) / 2, .y = top, .width = size, .height = size }, color);

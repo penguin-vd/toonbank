@@ -1001,6 +1001,18 @@ pub const Editor = struct {
         return self.instance.wanted;
     }
 
+    pub fn canResize(self: *Editor) bool {
+        return self.instance.gui.?.can_resize.?(self.instance.plugin);
+    }
+
+    /// The size nearest `wanted` the editor can take.
+    pub fn adjust(self: *Editor, wanted: Size) Size {
+        var width = wanted.width;
+        var height = wanted.height;
+        if (!self.instance.gui.?.adjust_size.?(self.instance.plugin, &width, &height) or width == 0 or height == 0) return self.size();
+        return .{ .width = width, .height = height };
+    }
+
     /// Tells the editor the window now has `to`.
     pub fn resized(self: *Editor, to: Size) void {
         const gui = self.instance.gui.?;

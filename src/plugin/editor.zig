@@ -219,6 +219,26 @@ pub const Editor = union(plugin.Format) {
         };
     }
 
+    /// Whether the editor can take another size than its own.
+    pub fn canResize(self: Editor) bool {
+        return switch (self) {
+            inline .vst3, .clap => |e| e.canResize(),
+            .vst2 => false,
+        };
+    }
+
+    /// The size nearest `wanted` the editor can take.
+    pub fn adjust(self: Editor, wanted: Size) Size {
+        return switch (self) {
+            .vst3 => |e| e.adjust(wanted),
+            .clap => |e| blk: {
+                const s = e.adjust(.{ .width = wanted.width, .height = wanted.height });
+                break :blk .{ .width = s.width, .height = s.height };
+            },
+            .vst2 => self.size(),
+        };
+    }
+
     /// Tells the editor the window now has `to`.
     pub fn resized(self: Editor, to: Size) void {
         switch (self) {
@@ -283,6 +303,16 @@ const View = struct {
         self.frame.asked = false;
         const r = self.frame.wanted;
         return .{ .width = @intCast(@max(1, r.right - r.left)), .height = @intCast(@max(1, r.bottom - r.top)) };
+    }
+
+    fn canResize(self: *View) bool {
+        return self.view.*.lpVtbl.*.canResize.?(self.view) == ok;
+    }
+
+    fn adjust(self: *View, wanted: Size) Size {
+        var rect: c.struct_Steinberg_ViewRect = .{ .right = @intCast(wanted.width), .bottom = @intCast(wanted.height) };
+        if (self.view.*.lpVtbl.*.checkSizeConstraint.?(self.view, &rect) != ok) return self.size();
+        return .{ .width = @intCast(@max(1, rect.right - rect.left)), .height = @intCast(@max(1, rect.bottom - rect.top)) };
     }
 
     /// Tells the view the window now has `to`.

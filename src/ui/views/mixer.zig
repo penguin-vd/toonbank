@@ -306,7 +306,7 @@ pub const Mixer = struct {
         var removed: ?usize = null;
         for (app.project.effects[i][0..count], 0..) |settings, k| {
             const row = at.effect(k);
-            const shown = if (app.effect.valid(app)) |open| open.insert == i and open.slot == k else false;
+            const shown = app.showsEffect(i, k);
             paint.rounded(row, theme.radius.control, if (shown or ui.over(Panel.name(row))) theme.color.hover else theme.color.raised);
             const light = Panel.light(row);
             if (ui.pressed(light)) {

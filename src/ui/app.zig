@@ -76,7 +76,8 @@ pub const App = struct {
     playlist: Playlist = .{},
     piano: Piano = .{},
     mixer: Mixer = .{},
-    effect: Effect = .{},
+    /// The plugin widgets, by `WindowId.effectIndex`.
+    effects: [desktop_zig.max_effects]Effect = @splat(.{}),
     plugins: core.plugin.Host,
     plugin_windows: plugin_window.Windows,
     /// A plugin's parameter changed since the project was saved: plugins keep their own state,
@@ -97,7 +98,7 @@ pub const App = struct {
     /// The user is done: close the window.
     quit: bool = false,
     /// Which widgets were open when last written down, one bit each.
-    remembered: u8 = 0,
+    remembered: u16 = 0,
 
     // The engine's last report.
     playing: bool = false,
@@ -167,12 +168,11 @@ pub const App = struct {
         // A menu or dialog that was up as the frame began takes the keys and the mouse.
         const modal = self.dialog != .none;
         if (!modal) self.keys();
-        // A plugin's editor sizes its widget.
-        self.effect.fit(self);
-
         const dock = dock_zig.Layout.init(width, height);
         const area = desktopArea(width, height);
         self.area = area;
+        // A plugin's editor sizes its widget.
+        for (&self.effects, 0..) |*shown, i| shown.fit(self, .effect(i));
         const over_dock = rl.checkCollisionPointRec(input.mouse, dock.area);
         // Only the topmost thing under the mouse reacts. A held widget keeps it.
         const under: ?WindowId = if (modal)
@@ -199,8 +199,8 @@ pub const App = struct {
             if (!self.desktop.isOpen(id)) continue;
             const rect = self.desktop.rect(id, area);
             ui.layer = .{ .window = id };
-            // The effect widget names its plugin itself.
-            const title = if (id == .effect) "" else id.title();
+            // A plugin widget names its plugin itself.
+            const title = if (id.effectIndex() != null) "" else id.title();
             if (window.frame(ui, rect, title, !id.fixed())) self.desktop.close(id);
             const content = window.content(rect);
             switch (id) {
@@ -216,7 +216,7 @@ pub const App = struct {
                 .channels => self.channels.frame(self, rect),
                 .playlist => self.playlist.frame(self, rect),
                 .piano => self.piano.frame(self, rect),
-                .effect => self.effect.frame(self, rect),
+                else => self.effects[id.effectIndex().?].frame(self, rect, id),
             }
             if (self.desktop.resizable(id)) window.grip(ui, rect, if (self.desktop.grab) |grab| grab.id == id else false);
         }
@@ -232,7 +232,7 @@ pub const App = struct {
 
         self.settle();
         self.flush();
-        self.plugin_windows.update(self);
+        self.plugin_windows.update(self, input.left_pressed or input.right_pressed);
         self.plugins.poll();
         self.passPluginEdits();
         self.rememberWidgets();
@@ -556,10 +556,10 @@ pub const App = struct {
 
     // Which widgets were open.
 
-    fn openWidgets(self: *const App) u8 {
-        var bits: u8 = 0;
+    fn openWidgets(self: *const App) u16 {
+        var bits: u16 = 0;
         for (std.enums.values(WindowId)) |id| {
-            if (id.remembered() and self.desktop.isOpen(id)) bits |= @as(u8, 1) << @backingInt(id);
+            if (id.remembered() and self.desktop.isOpen(id)) bits |= @as(u16, 1) << @backingInt(id);
         }
         return bits;
     }
@@ -645,13 +645,43 @@ pub const App = struct {
 
     /// Shows an effect's knobs in the effect widget, on top.
     pub fn openEffect(self: *App, insert: usize, slot: usize) void {
-        self.effect.target = .{ .insert = insert, .slot = slot };
-        self.effect.instrument = null;
-        self.effect.scroll = 0;
-        self.effect.filter.clear();
-        self.effect.view = .plugin;
-        self.effect.failed = null;
-        if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
+        self.showPlugin(.{ .target = .{ .insert = insert, .slot = slot } });
+    }
+
+    /// Shows a plugin in a widget of its own, on top: the one that shows it already, else a
+    /// closed one, else the one furthest back.
+    fn showPlugin(self: *App, wanted: Effect) void {
+        const index = for (self.effects, 0..) |shown, i| {
+            if (self.desktop.isOpen(.effect(i)) and shown.same(wanted)) return self.desktop.raise(.effect(i));
+        } else for (0..self.effects.len) |i| {
+            if (!self.desktop.isOpen(.effect(i))) break i;
+        } else for (self.desktop.order) |id| {
+            if (id.effectIndex()) |i| break i;
+        } else unreachable;
+        self.effects[index] = wanted;
+        const id: WindowId = .effect(index);
+        if (self.desktop.isOpen(id)) self.desktop.raise(id) else self.desktop.toggle(id);
+    }
+
+    /// Whether a plugin widget shows the effect in `slot` of `insert`.
+    pub fn showsEffect(self: *const App, insert: usize, slot: usize) bool {
+        for (self.effects, 0..) |shown, i| {
+            if (!self.desktop.isOpen(.effect(i))) continue;
+            const at = shown.valid(self) orelse continue;
+            if (at.insert == insert and at.slot == slot) return true;
+        }
+        return false;
+    }
+
+    /// The plugin widget in front of the others, if one is open.
+    pub fn frontEffect(self: *const App) ?WindowId {
+        var i: usize = self.desktop.order.len;
+        while (i > 0) {
+            i -= 1;
+            const id = self.desktop.order[i];
+            if (id.effectIndex() != null and self.desktop.isOpen(id)) return id;
+        }
+        return null;
     }
 
     /// Lists the plugins in the plugin folders, the first time it is asked: in the background,
@@ -832,13 +862,7 @@ pub const App = struct {
 
     /// Shows a plugin channel's parameters in the effect widget, on top.
     pub fn openInstrument(self: *App, index: usize) void {
-        self.effect.target = null;
-        self.effect.instrument = self.project.channels.items[index].slot;
-        self.effect.scroll = 0;
-        self.effect.filter.clear();
-        self.effect.view = .plugin;
-        self.effect.failed = null;
-        if (self.desktop.isOpen(.effect)) self.desktop.raise(.effect) else self.desktop.toggle(.effect);
+        self.showPlugin(.{ .instrument = self.project.channels.items[index].slot });
     }
 
     /// Changes a parameter of the plugin playing a channel; not part of the undo history.

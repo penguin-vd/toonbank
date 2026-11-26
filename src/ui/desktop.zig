@@ -8,7 +8,7 @@ const theme = @import("theme.zig");
 const window = @import("components/window.zig");
 const piano = @import("views/piano.zig");
 const channels = @import("views/channels.zig");
-const effect = @import("views/effect.zig");
+const effect_view = @import("views/effect.zig");
 const Ui = @import("ui.zig").Ui;
 
 const Rect = rl.Rectangle;
@@ -20,8 +20,27 @@ pub const WindowId = enum {
     playlist,
     piano,
     mixer,
-    /// One mixer effect's knobs: opened from the mixer, not the dock, and not remembered.
-    effect,
+    /// The plugin widgets, one plugin each: opened from the mixer or a channel, not the dock,
+    /// and not remembered. As many as `max_effects`.
+    effect_0,
+    effect_1,
+    effect_2,
+    effect_3,
+    effect_4,
+    effect_5,
+    effect_6,
+    effect_7,
+
+    /// Plugin widget `i`.
+    pub fn effect(i: usize) WindowId {
+        return @fromBackingInt(@intCast(@backingInt(WindowId.effect_0) + i));
+    }
+
+    /// Which plugin widget it is, if it is one.
+    pub fn effectIndex(self: WindowId) ?usize {
+        const n = @backingInt(self);
+        return if (n >= @backingInt(WindowId.effect_0)) n - @backingInt(WindowId.effect_0) else null;
+    }
 
     pub fn title(self: WindowId) [:0]const u8 {
         return switch (self) {
@@ -30,13 +49,13 @@ pub const WindowId = enum {
             .playlist => "Playlist",
             .piano => "Piano roll",
             .mixer => "Mixer",
-            .effect => "Effect",
+            else => "Effect",
         };
     }
 
     /// Whether it opens again at the next start if it was open.
     pub fn remembered(self: WindowId) bool {
-        return self != .effect;
+        return self.effectIndex() == null;
     }
 
     /// A fixed one stays in its place, under the floating ones, and is always open.
@@ -51,7 +70,7 @@ pub const WindowId = enum {
             .playlist => .{ .x = theme.playlist.default_width, .y = theme.playlist.default_height },
             .piano => .{ .x = theme.piano.default_width, .y = theme.piano.default_height },
             .mixer => .{ .x = theme.mixer.default_width, .y = theme.mixer.default_height },
-            .effect => .{ .x = theme.effect.default_width, .y = theme.effect.default_height },
+            else => .{ .x = theme.effect.default_width, .y = theme.effect.default_height },
         };
     }
 
@@ -62,7 +81,7 @@ pub const WindowId = enum {
             .playlist => .{ .x = theme.playlist.min_width, .y = theme.playlist.min_height },
             .piano => .{ .x = theme.piano.min_width, .y = theme.piano.min_height },
             .mixer => .{ .x = theme.mixer.min_width, .y = theme.mixer.min_height },
-            .effect => .{ .x = theme.effect.min_width, .y = theme.effect.min_height },
+            else => .{ .x = theme.effect.min_width, .y = theme.effect.min_height },
         };
     }
 
@@ -73,13 +92,14 @@ pub const WindowId = enum {
             .piano => rl.checkCollisionPointRec(point, piano.Bar.init(at).controls()) or
                 rl.checkCollisionPointRec(point, window.controls(at)),
             .channels => channels.Bar.init(at).holds(point),
-            .effect => effect.Bar.init(at).holds(point),
             .browser, .mixer => false,
+            else => effect_view.Bar.init(at).holds(point),
         };
     }
 };
 
 const count = std.enums.values(WindowId).len;
+pub const max_effects = count - @backingInt(WindowId.effect_0);
 
 /// The widgets that open and close, in the dock's order.
 pub const floating = [_]WindowId{ .channels, .playlist, .piano, .mixer };
@@ -88,8 +108,16 @@ pub const Window = struct {
     open: bool = false,
     /// Where the user put it. Null is the middle, at the default size.
     placed: ?Rect = null,
-    /// A size it must have, set by what it shows (a plugin's editor): it can't be resized then.
-    fit: ?rl.Vector2 = null,
+    /// A size it must have, set by what it shows (a plugin's editor).
+    fit: ?Fit = null,
+    /// The size the user dragged a fitted widget's corner to, until what it shows takes it.
+    wish: ?rl.Vector2 = null,
+};
+
+pub const Fit = struct {
+    size: rl.Vector2,
+    /// Whether what it shows can take another size: then its corner asks for one.
+    resizable: bool = false,
 };
 
 const Grab = struct {
@@ -102,26 +130,22 @@ const Grab = struct {
 
 pub const Desktop = struct {
     /// At the start the browser and the channels are open.
-    windows: std.EnumArray(WindowId, Window) = .init(.{
+    windows: std.EnumArray(WindowId, Window) = .initDefault(.{}, .{
         .browser = .{ .open = true },
         .channels = .{ .open = true },
-        .playlist = .{},
-        .piano = .{},
-        .mixer = .{},
-        .effect = .{},
     }),
     /// Back to front.
-    order: [count]WindowId = .{ .browser, .effect, .mixer, .playlist, .piano, .channels },
+    order: [count]WindowId = .{ .browser, .effect_0, .effect_1, .effect_2, .effect_3, .effect_4, .effect_5, .effect_6, .effect_7, .mixer, .playlist, .piano, .channels },
     grab: ?Grab = null,
 
     /// Where `id` is, kept inside `area`.
     pub fn rect(self: *const Desktop, id: WindowId, area: Rect) Rect {
         if (id.fixed()) return panel(area);
         const w = self.windows.get(id);
-        var wanted = w.placed orelse centred(w.fit orelse id.defaultSize(), besidePanel(area));
-        if (w.fit) |size| {
-            wanted.width = size.x;
-            wanted.height = size.y;
+        var wanted = w.placed orelse centred(if (w.fit) |f| f.size else id.defaultSize(), besidePanel(area));
+        if (w.fit) |f| {
+            wanted.width = f.size.x;
+            wanted.height = f.size.y;
         }
         const min = id.minSize();
         const width = std.math.clamp(wanted.width, min.x, @max(min.x, area.width));
@@ -166,14 +190,23 @@ pub const Desktop = struct {
         return self.windows.get(id).open;
     }
 
-    /// Gives `id` the size `size`, or lets it be sized again by the user if null.
-    pub fn fit(self: *Desktop, id: WindowId, size: ?rl.Vector2) void {
-        self.windows.getPtr(id).fit = size;
+    /// Gives `id` a size of what it shows, or lets it be sized by the user again if null.
+    pub fn fit(self: *Desktop, id: WindowId, to: ?Fit) void {
+        self.windows.getPtr(id).fit = to;
+    }
+
+    /// The size the user asked a fitted widget for by its corner, once.
+    pub fn takeWish(self: *Desktop, id: WindowId) ?rl.Vector2 {
+        const w = self.windows.getPtr(id);
+        defer w.wish = null;
+        return w.wish;
     }
 
     /// Whether the user may resize `id` by its corner.
     pub fn resizable(self: *const Desktop, id: WindowId) bool {
-        return !id.fixed() and self.windows.get(id).fit == null;
+        if (id.fixed()) return false;
+        const f = self.windows.get(id).fit orelse return true;
+        return f.resizable;
     }
 
     pub fn close(self: *Desktop, id: WindowId) void {
@@ -244,6 +277,12 @@ pub const Desktop = struct {
                 },
             }
             const w = self.windows.getPtr(grab.id);
+            if (grab.kind == .resize and w.fit != null) {
+                // What it shows decides its size: it is asked for this one, where it stands.
+                w.wish = .{ .x = next.width, .y = next.height };
+                w.placed = .{ .x = grab.start.x, .y = grab.start.y, .width = grab.start.width, .height = grab.start.height };
+                return;
+            }
             w.placed = next;
             // Kept as it is shown, so a drag past an edge doesn't have to be dragged back first.
             w.placed = self.rect(grab.id, area);

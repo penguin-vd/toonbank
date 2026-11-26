@@ -213,6 +213,16 @@ const Probe = struct {
         return .init(self.content(.channels), i, self.app.channels.scroll);
     }
 
+    /// The plugin widget in front.
+    fn fx(self: *Probe) desktop.WindowId {
+        return self.app.frontEffect().?;
+    }
+
+    /// What it shows.
+    fn fxw(self: *Probe) *effect_view.Effect {
+        return &self.app.effects[self.fx().effectIndex().?];
+    }
+
     /// Browser, playlist and channels side by side, for checks that need them all in view.
     fn layOut(self: *Probe) void {
         const margin = theme.desktop.margin;
@@ -221,7 +231,7 @@ const Probe = struct {
         const x = margin + theme.browser.width + margin;
         const across = area.width - margin - x;
         const upper = @min(@round(tall * 0.5), tall - margin - theme.channels.min_height);
-        var windows: desktop.Desktop = .{ .order = .{ .browser, .effect, .mixer, .playlist, .piano, .channels } };
+        var windows: desktop.Desktop = .{};
         windows.windows.set(.browser, .{ .open = true });
         windows.windows.set(.playlist, .{ .open = true, .placed = .{ .x = x, .y = margin, .width = across, .height = upper } });
         windows.windows.set(.channels, .{ .open = true, .placed = .{ .x = x, .y = margin + upper + margin, .width = across, .height = tall - upper - margin } });
@@ -309,6 +319,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try expect(std.mem.eql(u8, list.items[1].name, "snare"), "channels are named after their files");
 
     try routing(p, &project, bar, shot);
+    try pluginWidgets(p, &project);
 
     // Steps.
     p.click(channels.Bar.init(p.rect(.channels)).steps);
@@ -553,27 +564,27 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     var at: mixer.Panel = .of(content, &p.app, 2);
     p.click(mixer.Panel.name(at.effect(0)));
     p.frames(1);
-    try expect(p.app.desktop.isOpen(.effect) and p.app.desktop.front() == .effect, "its name opens it in a widget of its own");
+    try expect(p.app.frontEffect() != null and p.app.desktop.front() == p.app.frontEffect(), "its name opens it in a widget of its own");
     // Its own editor, drawn by the plugin, meters and all, embedded in the widget.
     try expect(comp.?.instance.?.hasEditor(), "Toony Comp has an editor of its own");
     p.frames(2);
-    try expect(p.app.plugin_windows.isOpen(comp.?) and p.app.message_len == 0 and p.app.effect.view == .plugin, "which the widget shows first");
+    try expect(p.app.plugin_windows.isOpen(comp.?) and p.app.message_len == 0 and p.fxw().view == .plugin, "which the widget shows first");
     const comp_size = p.app.plugin_windows.open.items[0].editor.size();
     try expect(comp_size.width == 680 and comp_size.height == 440, "at its designed size");
-    const comp_rect = p.rect(.effect);
+    const comp_rect = p.rect(p.fx());
     const room = App.desktopArea(width, height);
     try expect(comp_rect.width == @min(680, room.width) and comp_rect.height == @min(440 + theme.widget.title_height, room.height), "and the widget takes that size, or as much as there is");
     try expect(p.app.plugin_windows.open.items[0].show == .live, "shown live while nothing lies over it");
     p.app.desktop.raise(.mixer);
     p.frames(2);
     try expect(p.app.plugin_windows.open.items[0].show == .frozen, "and as a picture while the mixer does");
-    p.app.desktop.raise(.effect);
+    p.app.desktop.raise(p.fx());
     p.frames(1);
     p.pause();
-    p.click(effect_view.Bar.init(p.rect(.effect)).parameters);
+    p.click(effect_view.Bar.init(p.rect(p.fx())).parameters);
     p.frames(1);
-    try expect(p.app.effect.view == .parameters and p.app.plugin_windows.open.items[0].show == .hidden, "Parameters puts the editor away");
-    const knobs: effect_view.Layout = .init(p.content(.effect));
+    try expect(p.fxw().view == .parameters and p.app.plugin_windows.open.items[0].show == .hidden, "Parameters puts the editor away");
+    const knobs: effect_view.Layout = .init(p.content(p.fx()));
     const threshold = comp.?.instance.?.value(0);
     p.pause();
     const slider = effect_view.Layout.paramSlider(knobs.param(0, 0));
@@ -582,10 +593,10 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     try expect(comp.?.instance.?.value(0) < threshold, "a slider turns the threshold down");
     try expect(p.app.engine.mixer.effects[2][0].settings.plugin == comp, "without a new graph");
     p.pause();
-    p.click(effect_view.Bar.init(p.rect(.effect)).power);
+    p.click(effect_view.Bar.init(p.rect(p.fx())).power);
     try expect(!project.effects[2][0].enabled, "the light bypasses it");
     var heading: [64]u8 = undefined;
-    const named = p.app.effect.title(&p.app, &heading);
+    const named = p.fxw().title(&p.app, &heading);
     try expect(std.mem.eql(u8, named.name, "Toony Comp") and std.mem.eql(u8, named.place, "snare"), "the widget names the effect and the insert");
     p.click(bar.switchOf(.mixer));
     p.click(bar.switchOf(.mixer));
@@ -596,12 +607,12 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     p.frames(2);
     try expect(project.effects[2][0].kind == .none and p.app.engine.mixer.effects[2][0].settings.kind == .none, "the cross takes it out");
     p.frames(1);
-    try expect(p.app.effect.valid(&p.app) == null, "and the widget has nothing left to show");
-    p.app.desktop.raise(.effect);
+    try expect(p.fxw().valid(&p.app) == null, "and the widget has nothing left to show");
+    p.app.desktop.raise(p.fx());
     p.frames(1);
-    p.click(window.closeButton(p.rect(.effect)));
+    p.click(window.closeButton(p.rect(p.fx())));
     p.frames(1);
-    try expect(!p.app.desktop.isOpen(.effect) and !p.app.plugin_windows.isOpen(comp.?), "its close button closes it, and the editor with it");
+    try expect(p.app.frontEffect() == null and !p.app.plugin_windows.isOpen(comp.?), "its close button closes it, and the editor with it");
 
     // Our own reverb, a CLAP plugin linked in: offered as built in, its parameters in the widget.
     p.click(mixer.Panel.of(content, &p.app, 2).effect(0));
@@ -621,9 +632,9 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     const reverb_size = p.app.plugin_windows.open.items[0].editor.size();
     try expect(reverb_size.width == 680 and reverb_size.height == 440, "at the size it was designed at");
     p.pause();
-    p.click(effect_view.Bar.init(p.rect(.effect)).parameters);
+    p.click(effect_view.Bar.init(p.rect(p.fx())).parameters);
     p.frames(1);
-    const sliders: effect_view.Layout = .init(p.content(.effect));
+    const sliders: effect_view.Layout = .init(p.content(p.fx()));
     const track = effect_view.Layout.paramSlider(sliders.param(0, 0));
     const before = sound.value(0);
     p.pause();
@@ -632,10 +643,10 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     try expect(sound.value(0) != before and p.app.unsaved(), "a slider changes it");
     try picture(p, shot, "reverb");
     p.pause();
-    p.click(effect_view.Bar.init(p.rect(.effect)).plugin);
+    p.click(effect_view.Bar.init(p.rect(p.fx())).plugin);
     p.frames(1);
-    try expect(p.app.effect.view == .plugin and p.app.plugin_windows.open.items[0].show == .live, "and Plugin brings its editor back");
-    p.app.desktop.close(.effect);
+    try expect(p.fxw().view == .plugin and p.app.plugin_windows.open.items[0].show == .live, "and Plugin brings its editor back");
+    p.app.desktop.close(p.fx());
     p.frames(1);
     try expect(!p.app.plugin_windows.isOpen(reverb.plugin.?), "which closes with the widget");
     p.pause();
@@ -681,7 +692,7 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     // Its parameters, in the effect widget.
     p.click(mixer.Panel.name(mixer.Panel.of(content, &p.app, 1).effect(0)));
     p.frames(1);
-    try expect(p.app.desktop.front() == .effect, "its name opens it");
+    try expect(p.app.desktop.front() == p.app.frontEffect(), "its name opens it");
     p.app.message_len = 0;
     p.frames(30);
     const has_editor = instance.hasEditor();
@@ -689,12 +700,24 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
         try expect(p.app.plugin_windows.isOpen(added.plugin.?) and p.app.message_len == 0, "on the plugin's own editor, embedded, its timers running");
         const size = p.app.plugin_windows.open.items[0].editor.size();
         try expect(size.width >= 100 and size.height >= 100, "at the size the plugin asks");
+        if (p.app.plugin_windows.canResize(added.plugin.?)) {
+            // Its corner asks the plugin for another size, which the widget then takes.
+            try expect(p.app.desktop.resizable(p.fx()), "a plugin that can take another size gets a corner to drag");
+            const before_rect = p.rect(p.fx());
+            const grip = paint.middleOf(window.resizeGrip(before_rect));
+            p.drag(grip, .{ .x = grip.x - 120, .y = grip.y - 60 }, .left);
+            p.frames(5);
+            const after = p.app.plugin_windows.open.items[0].editor.size();
+            const after_rect = p.rect(p.fx());
+            try expect(after.width < size.width and after_rect.width == @as(f32, @floatFromInt(after.width)), "dragging it in makes the editor smaller, and the widget with it");
+            try expect(after_rect.x == before_rect.x and after_rect.y == before_rect.y, "where it stands");
+        }
         p.pause();
-        p.click(effect_view.Bar.init(p.rect(.effect)).parameters);
+        p.click(effect_view.Bar.init(p.rect(p.fx())).parameters);
         p.frames(1);
     }
-    try expect(p.app.effect.view == .parameters or !has_editor, "and shows its parameters");
-    const knobs: effect_view.Layout = .init(p.content(.effect));
+    try expect(p.fxw().view == .parameters or !has_editor, "and shows its parameters");
+    const knobs: effect_view.Layout = .init(p.content(p.fx()));
     const first = for (instance.params()) |param| {
         if (param.shown) break param;
     } else return error.NoShownParameter;
@@ -708,14 +731,14 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     // A search narrows the list.
     p.click(knobs.search());
     p.typeText("zzzz");
-    try expect(p.app.effect.filter.len == 4, "the search takes what is typed");
+    try expect(p.fxw().filter.len == 4, "the search takes what is typed");
     p.frame(.{ .escape = true });
     p.frame(.{ .escape = true });
-    try expect(p.app.effect.filter.len == 0, "and Escape clears it");
+    try expect(p.fxw().filter.len == 0, "and Escape clears it");
 
     if (has_editor) {
         p.pause();
-        p.click(effect_view.Bar.init(p.rect(.effect)).plugin);
+        p.click(effect_view.Bar.init(p.rect(p.fx())).plugin);
         p.frames(2);
     }
     p.click(bar.play);
@@ -757,7 +780,7 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     p.frames(1);
     for (p.app.plugin_windows.open.items) |item| try expect(item.plugin == back, "the old plugin's editor closed with its project");
     try expect(@abs(back.instance.?.value(first.id) - changed) < 1e-6, "in the state it was saved in");
-    p.app.desktop.close(.effect);
+    p.app.desktop.close(p.fx());
     p.app.desktop.close(.mixer);
     try instruments(p, project, shot);
 }
@@ -804,7 +827,7 @@ fn instruments(p: *Probe, project: *core.project.Project, shot: ?[:0]const u8) !
     p.click(p.row(index).name);
     p.click(p.row(index).name);
     p.frames(1);
-    try expect(p.app.desktop.front() == .effect and p.app.effect.channel(&p.app) != null, "a double click on its name opens it");
+    try expect(p.app.desktop.front() == p.app.frontEffect() and p.fxw().channel(&p.app) != null, "a double click on its name opens it");
     p.frames(30);
     const plays = project.channels.items[index].plugin.?;
     try expect(!plays.instance.?.hasEditor() or (p.app.plugin_windows.isOpen(plays) and p.app.message_len == 0), "on its own editor");
@@ -820,7 +843,7 @@ fn instruments(p: *Probe, project: *core.project.Project, shot: ?[:0]const u8) !
     try p.load();
     const back = project.channels.items[index];
     try expect(back.plugin != null and back.plugin.?.instance != null, "and opens with its instrument started again");
-    p.app.desktop.close(.effect);
+    p.app.desktop.close(p.fx());
     if (plugin_shots) if (shot) |path| try pluginShots(p, project, path);
 }
 
@@ -856,7 +879,7 @@ fn pluginShots(p: *Probe, project: *core.project.Project, path: [:0]const u8) !v
         var name: [512]u8 = undefined;
         const file = try std.fmt.bufPrintSentinel(&name, "{s}-{s}.png", .{ stem, label }, 0);
         p.app.plugin_windows.capture(plugin, file) catch |err| std.debug.print("probe: can't picture {s}: {s}\n", .{ plugin.name, @errorName(err) });
-        p.app.desktop.close(.effect);
+        p.app.desktop.close(p.fx());
         p.frames(2);
     }
 }
@@ -1519,7 +1542,7 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.frames(2);
     p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-effect.png", .{stem}, 0);
     p.frame(.{});
-    p.click(window.closeButton(p.rect(.effect)));
+    p.click(window.closeButton(p.rect(p.fx())));
     // The editor closes in the frame after its widget.
     p.frames(1);
     p.click(bar.stop);
@@ -1531,6 +1554,46 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.app.channels.mode = .steps;
     project.current = 0;
     p.app.dirty = true;
+}
+
+/// Plugins side by side, each in a widget of its own; the one behind shows a picture.
+fn pluginWidgets(p: *Probe, project: *core.project.Project) !void {
+    const own = p.app.plugins.ownOffers();
+    p.app.addPluginEffect(2, own[0]);
+    p.app.addPluginEffect(2, own[1]);
+    p.frames(2);
+    try expect(project.effects[2][0].plugin != null and project.effects[2][1].plugin != null, "two of our plugins on an insert");
+    p.app.openEffect(2, 0);
+    p.frames(1);
+    const first = p.fx();
+    p.app.openEffect(2, 1);
+    p.frames(2);
+    const second = p.fx();
+    try expect(first != second and p.app.desktop.isOpen(first) and p.app.desktop.isOpen(second), "each opens in a widget of its own");
+    try expect(p.app.plugin_windows.open.items.len == 2, "both editors open");
+    try expect(!p.app.desktop.resizable(second), "ours keep their size: no corner to drag");
+    const back = for (p.app.plugin_windows.open.items) |item| {
+        if (item.plugin == project.effects[2][0].plugin.?) break item;
+    } else return error.NoEditor;
+    try expect(back.show == .frozen, "the one behind, covered, is a picture");
+    p.app.openEffect(2, 0);
+    p.frames(1);
+    try expect(p.fx() == first and p.app.desktop.isOpen(second), "opening it again brings its own widget to the front");
+    for (0..desktop.max_effects + 1) |_| {
+        p.app.openEffect(2, 0);
+        p.app.openEffect(2, 1);
+    }
+    var open: usize = 0;
+    for (0..desktop.max_effects) |i| open += @intFromBool(p.app.desktop.isOpen(.effect(i)));
+    try expect(open == 2, "and never in a second one");
+    p.app.desktop.close(first);
+    p.app.desktop.close(second);
+    p.frames(1);
+    try expect(p.app.plugin_windows.open.items.len == 0, "closing them closes their editors");
+    project.removeEffect(2, 1);
+    project.removeEffect(2, 0);
+    p.app.dirty = true;
+    p.frames(2);
 }
 
 /// Synthetic drum hits, so the probe needs nobody's files.
