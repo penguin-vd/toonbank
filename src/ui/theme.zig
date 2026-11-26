@@ -100,6 +100,8 @@ pub const opacity = struct {
     pub const muted = 0.35;
     /// The other channels' notes behind the piano roll's own.
     pub const ghost = 0.22;
+    /// The cables of the channels not chosen.
+    pub const cable = 0.55;
 };
 
 pub const radius = struct {
@@ -261,6 +263,47 @@ pub const channels = struct {
     pub const playing_ring = 2;
     /// The button that opens the piano roll.
     pub const piano_button = 26;
+};
+
+pub const mixer = struct {
+    pub const default_width = 940;
+    pub const default_height = 420;
+    pub const min_width = 360;
+    pub const min_height = 300;
+    pub const pad = space.s;
+    pub const strip_width = 54;
+    pub const strip_gap = 2;
+    /// Between the master and the inserts.
+    pub const master_gap = 12;
+    /// Inside a strip, above and below, and between its parts.
+    pub const strip_pad = 6;
+    pub const part_gap = 6;
+    pub const name_height = 16;
+    pub const knob = 26;
+    pub const meter_width = 4;
+    pub const meter_gap = 2;
+    /// Between the meters and the fader.
+    pub const fader_gap = 9;
+    pub const fader_width = 20;
+    pub const fader_track = 4;
+    pub const handle_height = 10;
+    pub const value_height = 14;
+    pub const mute = 14;
+    /// The fader's travel per wheel notch.
+    pub const fader_per_notch = 0.02;
+};
+
+pub const routing = struct {
+    /// The cables' room between the channels and the inserts.
+    pub const cables_width = 86;
+    pub const inserts_width = 112;
+    pub const insert_height = 30;
+    pub const number_width = 18;
+    pub const plug = 3.5;
+    pub const cable = 2;
+    pub const cable_chosen = 3.5;
+    /// The modes' buttons in the title bar.
+    pub const mode_width = 64;
 };
 
 pub const playlist = struct {

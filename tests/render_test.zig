@@ -116,6 +116,9 @@ fn busyRender(block: usize) !core.offline.Buffer {
     _ = try rig.project.addNote(low, .{ .tick = 3000, .length = 1500, .key = 52, .fine_pitch = 30 });
     const high = try rig.channel(try ramp(96000, 4000), &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
     rig.project.channels.items[high].params = .{ .gain = 0.3, .pan = -0.4, .pitch = 7 };
+    // Through an insert, whose fader moves mid-way.
+    rig.project.channels.items[high].insert = 2;
+    rig.project.inserts[2] = .{ .volume = 0.6, .pan = 0.2 };
     try rig.play();
 
     // Commands land on the same frames whatever the block size, so render in sections.
@@ -126,7 +129,10 @@ fn busyRender(block: usize) !core.offline.Buffer {
     for (0..5) |section| {
         switch (section) {
             1 => try rig.send(.{ .set_params = .{ .slot = 0, .params = .{ .gain = 0.8, .pan = 0.7 } } }),
-            2 => try rig.send(.{ .set_tempo = 93 }),
+            2 => {
+                try rig.send(.{ .set_tempo = 93 });
+                try rig.send(.{ .set_insert = .{ .index = 2, .params = .{ .volume = 1.4, .pan = -0.5 } } });
+            },
             3 => try rig.send(.{ .set_params = .{ .slot = 1, .params = .{ .muted = true } } }),
             4 => try rig.send(.stop),
             else => {},
@@ -410,4 +416,34 @@ test "status reports the playhead and the peak" {
     try testing.expect(status.playing);
     try testing.expectApproxEqAbs(@as(f64, 40), status.tick, 1e-9); // 1000 frames at 25 per tick
     try testing.expectEqual([2]f32{ 0.999, 0.999 }, status.peak);
+}
+
+test "a channel plays through its insert and the master" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const index = try rig.channel(try ramp(48000, 999), &.{0});
+    rig.project.channels.items[index].insert = 5;
+    rig.project.inserts[5] = .{ .volume = 0.5, .pan = 1 }; // right only
+    rig.project.inserts[0].volume = 0.5;
+    try rig.play();
+    var out = try rig.render(1000, 1000);
+    defer out.deinit(gpa);
+    const data = (try ramp(48000, 999));
+    defer data.release(gpa);
+    for (0..999) |i| {
+        try testing.expectEqual(0, out.left[i]);
+        try testing.expectEqual(data.sample.right[i] * 0.25, out.right[i]);
+    }
+    const status = rig.engine.events.pop().?.status;
+    try testing.expectEqual(0.999 * 0.5, status.inserts[5][1]);
+    try testing.expectEqual(0, status.inserts[5][0]);
+    try testing.expectEqual(0.999 * 0.25, status.inserts[0][1]);
+    try testing.expectEqual(0, status.inserts[1][1]);
+
+    // A muted insert is silent, after its short fade.
+    try rig.send(.{ .set_insert = .{ .index = 5, .params = .{ .volume = 0.5, .pan = 1, .muted = true } } });
+    try rig.send(.{ .seek = 0 });
+    var quiet = try rig.render(1000, 1000);
+    defer quiet.deinit(gpa);
+    for (quiet.right[fade..]) |x| try testing.expectEqual(0, x);
 }

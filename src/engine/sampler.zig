@@ -1,4 +1,4 @@
-//! Sample voices and channel gains. Audio thread.
+//! Sample voices and channel gains, played into the mixer's inserts. Audio thread.
 //!
 //! Everything that moves counts frames: a voice's source position comes from its age, fades and
 //! gain ramps from the frames since they began. So the output is the same whatever the block size.
@@ -8,14 +8,18 @@ const graph_zig = @import("graph.zig");
 const hermite4 = @import("../dsp/interpolate.zig").hermite4;
 const TempoMap = @import("time.zig").TempoMap;
 const Shared = @import("../io/sample.zig").Shared;
+const gain_zig = @import("gain.zig");
+const chunk = @import("mixer.zig").chunk;
+
+const Gain = gain_zig.Gain;
+const balance = gain_zig.balance;
 
 const ChannelParams = graph_zig.ChannelParams;
 const RenderGraph = graph_zig.RenderGraph;
 const slot_count = graph_zig.slot_count;
 
 pub const max_voices = 128;
-/// Length of a cut-off voice's fade and of a gain change: short, but without a click.
-pub const ramp_frames = 128;
+pub const ramp_frames = gain_zig.ramp_frames;
 
 const Voice = struct {
     /// Null for a free voice. Borrowed from the graph; see `strays`.
@@ -46,40 +50,17 @@ pub const Note = struct {
     audition: bool = false,
 };
 
-/// A channel's left and right gain, moving in a straight line to wherever the knobs last put it.
-const Gain = struct {
-    from: [2]f32 = .{ 0, 0 },
-    to: [2]f32 = .{ 0, 0 },
-    elapsed: u32 = ramp_frames,
-
-    /// The gain `frames` after the ramp began.
-    fn at(self: Gain, frames: usize) [2]f32 {
-        if (frames >= ramp_frames) return self.to;
-        const t = @as(f32, @floatFromInt(frames)) / ramp_frames;
-        return .{
-            self.from[0] + (self.to[0] - self.from[0]) * t,
-            self.from[1] + (self.to[1] - self.from[1]) * t,
-        };
-    }
-};
-
 pub const Sampler = struct {
     voices: [max_voices]Voice = @splat(.{}),
     params: [slot_count]ChannelParams = @splat(.{}),
     gains: [slot_count]Gain = @splat(.{}),
+    /// The insert each slot plays into.
+    routes: [slot_count]u8 = @splat(graph_zig.master),
 
     /// `snap` for a channel that wasn't there before: nothing to ramp from.
     pub fn setParams(self: *Sampler, slot: usize, params: ChannelParams, snap: bool) void {
         self.params[slot] = params;
-        const level: f32 = if (params.muted) 0 else params.gain;
-        const sides = balance(params.pan);
-        const target: [2]f32 = .{ level * sides[0], level * sides[1] };
-        const gain = &self.gains[slot];
-        if (snap) {
-            gain.* = .{ .from = target, .to = target };
-        } else if (target[0] != gain.to[0] or target[1] != gain.to[1]) {
-            gain.* = .{ .from = gain.at(gain.elapsed), .to = target, .elapsed = 0 };
-        }
+        self.gains[slot].set(gain_zig.level(params.gain, params.pan, params.muted), snap);
     }
 
     /// Starts a note. With every voice busy, the oldest is cut off for it.
@@ -135,11 +116,6 @@ pub const Sampler = struct {
         }
     }
 
-    /// The centre leaves a stereo sample as it is.
-    fn balance(pan: f32) [2]f32 {
-        return .{ @min(1, 1 - pan), @min(1, 1 + pan) };
-    }
-
     /// Fades out every voice, or only those of `slot`.
     pub fn release(self: *Sampler, slot: ?u8) void {
         for (&self.voices) |*voice| {
@@ -176,14 +152,14 @@ pub const Sampler = struct {
         return count;
     }
 
-    /// Adds every voice into `left`/`right`.
-    pub fn render(self: *Sampler, left: []f32, right: []f32) void {
+    /// Adds `frames` of every voice into the bus of its slot's insert.
+    pub fn render(self: *Sampler, buses: *[graph_zig.insert_count][2][chunk]f32, frames: usize) void {
         for (&self.voices) |*voice| {
-            if (voice.sample != null) renderVoice(voice, self.gains[voice.slot], left, right);
+            if (voice.sample == null) continue;
+            const bus = &buses[self.routes[voice.slot]];
+            renderVoice(voice, self.gains[voice.slot], bus[0][0..frames], bus[1][0..frames]);
         }
-        for (&self.gains) |*gain| {
-            gain.elapsed = @intCast(@min(@as(usize, gain.elapsed) + left.len, ramp_frames));
-        }
+        for (&self.gains) |*gain| gain.advance(frames);
     }
 
     fn renderVoice(voice: *Voice, gain: Gain, left: []f32, right: []f32) void {

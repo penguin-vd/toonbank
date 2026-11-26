@@ -17,7 +17,8 @@ const bar_ticks = time.bar_ticks;
 pub const extension = ".toonbank";
 /// The format's version. A newer file is refused rather than half understood.
 /// 2: steps are one-shot notes; notes can be muted. Version 1's steps repeated every bar.
-const version = 2;
+/// 3: the mixer, and each channel's insert.
+const version = 3;
 const max_bytes = 64 << 20;
 const max_clips = 10_000;
 
@@ -28,6 +29,8 @@ const File = struct {
     patterns: []const FilePattern = &.{},
     clips: []const model.Clip = &.{},
     muted_tracks: []const u8 = &.{},
+    /// Only the master and inserts that aren't as they start.
+    mixer: []const Insert = &.{},
     /// The selected pattern, and what play plays.
     pattern: usize = 0,
     mode: graph.Mode = .pattern,
@@ -39,6 +42,16 @@ const File = struct {
         gain: f32 = graph.ChannelParams.default_gain,
         pan: f32 = 0,
         pitch: f32 = 0,
+        muted: bool = false,
+        /// The mixer insert; 0 is the master.
+        insert: u8 = graph.master,
+    };
+
+    const Insert = struct {
+        /// 0 is the master.
+        index: u8,
+        volume: f32 = 1,
+        pan: f32 = 0,
         muted: bool = false,
     };
 
@@ -100,7 +113,14 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
         .pan = channel.params.pan,
         .pitch = channel.params.pitch,
         .muted = channel.params.muted,
+        .insert = channel.insert,
     };
+
+    var inserts: std.ArrayList(File.Insert) = .empty;
+    for (project.inserts, 0..) |params, i| {
+        if (std.meta.eql(params, graph.InsertParams{})) continue;
+        try inserts.append(arena, .{ .index = @intCast(i), .volume = params.volume, .pan = params.pan, .muted = params.muted });
+    }
 
     const patterns = try arena.alloc(File.FilePattern, project.patterns.items.len);
     for (patterns, project.patterns.items) |*out, *pattern| {
@@ -134,6 +154,7 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
         .patterns = patterns,
         .clips = project.clips.items,
         .muted_tracks = muted.items,
+        .mixer = inserts.items,
         .pattern = project.current,
         .mode = project.mode,
     };
@@ -175,6 +196,16 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
             .pan = within(channel.pan, -1, 1),
             .pitch = within(channel.pitch, -graph.ChannelParams.pitch_range, graph.ChannelParams.pitch_range),
             .muted = channel.muted,
+        };
+        if (channel.insert >= graph.insert_count) return error.BadProject;
+        project.channels.items[i].insert = channel.insert;
+    }
+    for (file.mixer) |insert| {
+        if (insert.index >= graph.insert_count) return error.BadProject;
+        project.inserts[insert.index] = .{
+            .volume = within(insert.volume, 0, graph.InsertParams.max_volume),
+            .pan = within(insert.pan, -1, 1),
+            .muted = insert.muted,
         };
     }
 
@@ -272,6 +303,9 @@ fn example() !Project {
     _ = try project.addChannel("loop", "/srv/loops/loop.wav", null);
     project.removeChannel(kick); // leaves slot 0 free
     project.channels.items[bass - 1].params = .{ .gain = 0.25, .pan = -0.5, .pitch = 7, .muted = true };
+    project.channels.items[bass - 1].insert = 3;
+    project.inserts[3] = .{ .volume = 0.5, .pan = 0.25, .muted = true };
+    project.inserts[0].volume = 1.5;
     _ = project.setStep(0, 0, true);
     _ = project.setStep(0, 15, true);
     try project.addPattern();
@@ -326,7 +360,8 @@ test "refuses what isn't a sound project" {
     const cases = [_]struct { []const u8, anyerror }{
         .{ "RIFF....", error.NotAProject },
         .{ "{\"bpm\": 120}", error.NotAProject },
-        .{ "{\"toonbank\": 3}", error.NewerVersion },
+        .{ "{\"toonbank\": 4}", error.NewerVersion },
+        .{ "{\"toonbank\": 3, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 33}]}", error.BadProject },
         .{ "{\"toonbank\": 1, \"bpm\": 120}", error.BadProject }, // no pattern
         .{ "{\"toonbank\": 1, \"bpm\": 120, \"patterns\": [{}], \"channels\": [{\"slot\": 64, \"name\": \"x\", \"sample\": \"x\"}]}", error.BadProject },
         .{ "{\"toonbank\": 1, \"bpm\": 120, \"patterns\": [{}], \"clips\": [{\"pattern\": 1, \"track\": 0, \"start\": 0, \"length\": 1}]}", error.BadProject },

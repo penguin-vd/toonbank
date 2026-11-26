@@ -8,6 +8,8 @@ const std = @import("std");
 const messages = @import("messages.zig");
 const time = @import("time.zig");
 const Sampler = @import("sampler.zig").Sampler;
+const mixer_zig = @import("mixer.zig");
+const Mixer = mixer_zig.Mixer;
 const graph_zig = @import("graph.zig");
 const RenderGraph = graph_zig.RenderGraph;
 
@@ -20,6 +22,7 @@ pub const Engine = struct {
     /// A replaced graph, until no voice plays from it and the event queue has room.
     retired: ?*const RenderGraph = null,
     sampler: Sampler = .{},
+    mixer: Mixer = .{},
 
     playing: bool = false,
     /// Frames the transport has run; only moves while playing.
@@ -110,6 +113,7 @@ pub const Engine = struct {
                 .set_graph => |graph| self.swapGraph(graph),
                 .set_tempo => |bpm| self.retime(bpm),
                 .set_params => |c| self.sampler.setParams(c.slot, c.params, false),
+                .set_insert => |c| self.mixer.setParams(c.index, c.params, false),
                 .audition => |c| self.audition(c.slot, c.key),
                 .audition_end => |slot| self.sampler.releaseAuditions(slot),
             }
@@ -152,7 +156,9 @@ pub const Engine = struct {
             if (slot.sample == null) continue;
             const appeared = old == null or old.?.slots[i].sample == null;
             self.sampler.setParams(i, slot.params, appeared);
+            self.sampler.routes[i] = slot.insert;
         }
+        for (new.inserts, 0..) |params, i| self.mixer.setParams(i, params, old == null);
         if (new.bpm != self.bpm) self.retime(new.bpm);
         const previous = old orelse return;
         if (new.mode != previous.mode) {
@@ -177,11 +183,12 @@ pub const Engine = struct {
         if (self.events.push(.{ .graph_retired = retired })) self.retired = null;
     }
 
-    /// Splits the block at note times so every note starts and ends on its exact frame.
+    /// Splits the block at note times so every note starts and ends on its exact frame, and into
+    /// pieces the mixer's buses hold.
     fn render(self: *Engine, left: []f32, right: []f32) void {
         var done: usize = 0;
         while (done < left.len) {
-            var n = left.len - done;
+            var n = @min(left.len - done, mixer_zig.chunk);
             const running = self.playing and self.graph != null;
             if (running) {
                 n = @intCast(@min(n, self.playDue(self.graph.?)));
@@ -189,7 +196,9 @@ pub const Engine = struct {
                 // Every end left is later than this frame, so the block always moves on.
                 if (self.sampler.nextRelease(self.tempo)) |frame| n = @intCast(@min(n, frame - self.position));
             }
-            self.sampler.render(left[done..][0..n], right[done..][0..n]);
+            self.mixer.clear(n);
+            self.sampler.render(&self.mixer.buses, n);
+            self.mixer.mix(left[done..][0..n], right[done..][0..n]);
             if (running) {
                 self.position += n;
                 // Notes a later graph adds behind the playhead mustn't sound late.
@@ -239,8 +248,12 @@ pub const Engine = struct {
             .playing = self.playing,
             .tick = self.playheadTick(),
             .peak = self.peak,
+            .inserts = self.mixer.peaks,
         } });
         // A dropped status must not lose a peak.
-        if (sent) self.peak = .{ 0, 0 };
+        if (sent) {
+            self.peak = .{ 0, 0 };
+            self.mixer.peaks = @splat(.{ 0, 0 });
+        }
     }
 };

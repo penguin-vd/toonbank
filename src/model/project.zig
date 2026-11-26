@@ -7,6 +7,8 @@ const Shared = @import("../io/sample.zig").Shared;
 
 const RenderGraph = graph_zig.RenderGraph;
 const ChannelParams = graph_zig.ChannelParams;
+pub const InsertParams = graph_zig.InsertParams;
+pub const insert_count = graph_zig.insert_count;
 const NoteEvent = graph_zig.NoteEvent;
 const max_channels = graph_zig.max_channels;
 const step_ticks = graph_zig.step_ticks;
@@ -32,6 +34,8 @@ pub const Channel = struct {
     /// Null while it is still loading, or if its file can't be loaded: the channel is silent.
     sample: ?*Shared,
     params: ChannelParams = .{},
+    /// The mixer insert it plays into; the master is 0.
+    insert: u8 = graph_zig.master,
 };
 
 /// A note drawn in the piano roll.
@@ -110,6 +114,8 @@ pub const Project = struct {
     /// The playlist, in no particular order; later ones are drawn on top.
     clips: std.ArrayList(Clip) = .empty,
     muted_tracks: [max_tracks]bool = @splat(false),
+    /// The mixer's master and inserts.
+    inserts: [insert_count]InsertParams = @splat(.{}),
     /// Whether the transport plays the current pattern or the playlist.
     mode: Mode = .pattern,
     /// The file being auditioned from the browser.
@@ -131,9 +137,11 @@ pub const Project = struct {
         self.* = undefined;
     }
 
-    /// Adds a channel at the bottom of the rack, taking a reference to `sample`. Returns its index.
+    /// Adds a channel at the bottom of the rack, taking a reference to `sample`, playing into
+    /// the first insert no channel uses (the master once none is left). Returns its index.
     pub fn addChannel(self: *Project, name: []const u8, path: []const u8, sample: ?*Shared) !usize {
         const slot = self.freeSlot() orelse return error.RackFull;
+        const insert = self.freeInsert();
         try self.channels.ensureUnusedCapacity(self.gpa, 1);
         const owned_name = try self.gpa.dupeSentinel(u8, name, 0);
         errdefer self.gpa.free(owned_name);
@@ -143,8 +151,16 @@ pub const Project = struct {
             .name = owned_name,
             .path = owned_path,
             .sample = if (sample) |s| s.retain() else null,
+            .insert = insert,
         });
         return self.channels.items.len - 1;
+    }
+
+    fn freeInsert(self: *const Project) u8 {
+        var used: [insert_count]bool = @splat(false);
+        for (self.channels.items) |channel| used[channel.insert] = true;
+        for (1..insert_count) |i| if (!used[i]) return @intCast(i);
+        return graph_zig.master;
     }
 
     /// Puts another sample on a channel, keeping its steps, notes and settings.
@@ -178,6 +194,7 @@ pub const Project = struct {
             .bpm = self.bpm,
             .current = self.current,
             .muted_tracks = self.muted_tracks,
+            .inserts = self.inserts,
             .mode = self.mode,
         };
         errdefer copy.deinit();
@@ -192,6 +209,7 @@ pub const Project = struct {
             const i = try copy.addChannel(channel.name, channel.path, channel.sample);
             copy.channels.items[i].slot = channel.slot;
             copy.channels.items[i].params = channel.params;
+            copy.channels.items[i].insert = channel.insert;
         }
         return copy;
     }
@@ -202,9 +220,10 @@ pub const Project = struct {
         if (a.bpm != b.bpm or !std.mem.eql(bool, &a.muted_tracks, &b.muted_tracks)) return false;
         if (a.channels.items.len != b.channels.items.len or a.patterns.items.len != b.patterns.items.len) return false;
         if (a.clips.items.len != b.clips.items.len) return false;
+        if (!std.meta.eql(a.inserts, b.inserts)) return false;
         for (a.clips.items, b.clips.items) |x, y| if (!std.meta.eql(x, y)) return false;
         for (a.channels.items, b.channels.items) |x, y| {
-            if (x.slot != y.slot or !std.meta.eql(x.params, y.params)) return false;
+            if (x.slot != y.slot or x.insert != y.insert or !std.meta.eql(x.params, y.params)) return false;
             if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.path, y.path)) return false;
         }
         for (a.patterns.items, b.patterns.items) |*x, *y| {
@@ -354,6 +373,7 @@ pub const Project = struct {
             .mode = self.mode,
             .bpm = self.bpm,
             .loop_ticks = loop,
+            .inserts = self.inserts,
             .events = try events.toOwnedSlice(gpa),
         };
         // Nothing can fail from here, so the references can't leak.
@@ -361,6 +381,7 @@ pub const Project = struct {
             graph.slots[channel.slot] = .{
                 .sample = if (channel.sample) |sample| sample.retain() else null,
                 .params = channel.params,
+                .insert = channel.insert,
             };
         }
         if (self.preview) |sample| graph.slots[graph_zig.preview_slot] = .{ .sample = sample.retain() };
@@ -565,4 +586,15 @@ test "a channel without its sample is silent until it is filled in" {
     try testing.expect(project.fillSample("/samples/c.wav", sample));
     try testing.expect(!project.fillSample("/samples/c.wav", sample));
     try testing.expectEqual(2, sample.refs);
+}
+
+test "a new channel plays into the first insert no channel uses" {
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    for (0..3) |_| _ = try project.addChannel("c", "", null);
+    try testing.expectEqual(3, project.channels.items[2].insert);
+    project.channels.items[0].insert = graph_zig.master;
+    try testing.expectEqual(1, project.channels.items[try project.addChannel("d", "", null)].insert);
+    for (0..graph_zig.insert_count) |_| _ = try project.addChannel("e", "", null);
+    try testing.expectEqual(graph_zig.master, project.channels.items[project.channels.items.len - 1].insert);
 }

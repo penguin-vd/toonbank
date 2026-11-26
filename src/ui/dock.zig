@@ -266,6 +266,7 @@ pub const Dock = struct {
             .channels => .channels,
             .playlist => .playlist,
             .piano => .piano,
+            .mixer => .mixer,
         };
         const top = area.y + metrics.toggle_icon_top;
         icons.draw(symbol, .{ .x = area.x + (area.width - size) / 2, .y = top, .width = size, .height = size }, color);

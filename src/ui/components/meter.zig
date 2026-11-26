@@ -19,6 +19,18 @@ pub const Meter = struct {
         if (peak > 1) self.clipped = true;
     }
 
+    /// Standing up, in `color`, red over full scale; a red top stays lit after a clip.
+    pub fn drawUp(self: Meter, area: rl.Rectangle, color: rl.Color) void {
+        const radius = area.width / 2;
+        paint.rounded(area, radius, theme.color.raised);
+        const filled = (self.level - range.floor_db) / (range.ceiling_db - range.floor_db);
+        if (filled > 0) {
+            const height = area.height * filled;
+            paint.rounded(.{ .x = area.x, .y = area.y + area.height - height, .width = area.width, .height = height }, radius, if (self.level > 0) theme.color.alert else color);
+        }
+        if (self.clipped) paint.rounded(.{ .x = area.x, .y = area.y, .width = area.width, .height = area.width }, radius, theme.color.alert);
+    }
+
     /// The bar turns amber near full scale, red over it; a red end stays lit after a clip.
     pub fn draw(self: Meter, area: rl.Rectangle) void {
         const radius = area.height / 2;

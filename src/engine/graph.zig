@@ -12,6 +12,10 @@ pub const max_channels = 64;
 pub const preview_slot = max_channels;
 pub const slot_count = max_channels + 1;
 
+/// The mixer's master and the inserts channels can play into; the master is the first.
+pub const insert_count = 33;
+pub const master = 0;
+
 /// A bar of steps.
 pub const steps_per_bar = 16;
 /// A step is a sixteenth note.
@@ -26,7 +30,7 @@ pub const Mode = enum { pattern, song };
 
 /// What a knob changes: sent as a command of its own, without a new graph.
 pub const ChannelParams = struct {
-    /// Linear. The default leaves 6 dB of headroom for channels to add up (no mixer yet).
+    /// Linear. The default leaves 6 dB of headroom for channels to add up.
     gain: f32 = default_gain,
     /// -1 left, 1 right.
     pan: f32 = 0,
@@ -39,10 +43,24 @@ pub const ChannelParams = struct {
     pub const pitch_range = 12;
 };
 
+/// An insert's or the master's fader, pan and mute: sent like a channel's, without a new graph.
+pub const InsertParams = struct {
+    /// Linear.
+    volume: f32 = 1,
+    /// -1 left, 1 right.
+    pan: f32 = 0,
+    muted: bool = false,
+
+    /// The fader's top: about +6 dB.
+    pub const max_volume = 2;
+};
+
 pub const Slot = struct {
     /// The graph holds a reference.
     sample: ?*Shared = null,
     params: ChannelParams = .{},
+    /// The mixer insert it plays into.
+    insert: u8 = master,
 };
 
 pub const NoteEvent = struct {
@@ -64,6 +82,7 @@ pub const RenderGraph = struct {
     bpm: f64,
     loop_ticks: u32,
     slots: [slot_count]Slot = @splat(.{}),
+    inserts: [insert_count]InsertParams = @splat(.{}),
     /// Sorted by tick, all before `loop_ticks`. Owned.
     events: []const NoteEvent = &.{},
 

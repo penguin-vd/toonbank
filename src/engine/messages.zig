@@ -14,6 +14,7 @@ pub const Command = union(enum) {
     set_graph: *const graph.RenderGraph,
     set_tempo: f64,
     set_params: struct { slot: u8, params: graph.ChannelParams },
+    set_insert: struct { index: u8, params: graph.InsertParams },
     /// Plays a slot's sample now at a key, in place of that slot's last audition.
     audition: struct { slot: u8, key: u8 = graph.root_key },
     /// Lets go of a slot's audition.
@@ -34,6 +35,8 @@ pub const Status = struct {
     tick: f64,
     /// Highest absolute output sample per channel since the last status that got through.
     peak: [2]f32,
+    /// The same after each insert's fader, the master's first.
+    inserts: [graph.insert_count][2]f32,
 };
 
 pub const CommandQueue = SpscQueue(Command, 256);

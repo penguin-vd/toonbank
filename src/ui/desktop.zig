@@ -7,6 +7,7 @@ const rl = @import("raylib");
 const theme = @import("theme.zig");
 const window = @import("components/window.zig");
 const piano = @import("views/piano.zig");
+const channels = @import("views/channels.zig");
 const Ui = @import("ui.zig").Ui;
 
 const Rect = rl.Rectangle;
@@ -17,6 +18,7 @@ pub const WindowId = enum {
     channels,
     playlist,
     piano,
+    mixer,
 
     pub fn title(self: WindowId) [:0]const u8 {
         return switch (self) {
@@ -24,6 +26,7 @@ pub const WindowId = enum {
             .channels => "Channels",
             .playlist => "Playlist",
             .piano => "Piano roll",
+            .mixer => "Mixer",
         };
     }
 
@@ -38,6 +41,7 @@ pub const WindowId = enum {
             .channels => .{ .x = theme.channels.default_width, .y = theme.channels.default_height },
             .playlist => .{ .x = theme.playlist.default_width, .y = theme.playlist.default_height },
             .piano => .{ .x = theme.piano.default_width, .y = theme.piano.default_height },
+            .mixer => .{ .x = theme.mixer.default_width, .y = theme.mixer.default_height },
         };
     }
 
@@ -47,6 +51,7 @@ pub const WindowId = enum {
             .channels => .{ .x = theme.channels.min_width, .y = theme.channels.min_height },
             .playlist => .{ .x = theme.playlist.min_width, .y = theme.playlist.min_height },
             .piano => .{ .x = theme.piano.min_width, .y = theme.piano.min_height },
+            .mixer => .{ .x = theme.mixer.min_width, .y = theme.mixer.min_height },
         };
     }
 
@@ -56,7 +61,8 @@ pub const WindowId = enum {
             .playlist => rl.checkCollisionPointRec(point, window.controls(at)),
             .piano => rl.checkCollisionPointRec(point, piano.Bar.init(at).controls()) or
                 rl.checkCollisionPointRec(point, window.controls(at)),
-            .browser, .channels => false,
+            .channels => rl.checkCollisionPointRec(point, channels.Bar.init(at).controls()),
+            .browser, .mixer => false,
         };
     }
 };
@@ -64,7 +70,7 @@ pub const WindowId = enum {
 const count = std.enums.values(WindowId).len;
 
 /// The widgets that open and close, in the dock's order.
-pub const floating = [_]WindowId{ .channels, .playlist, .piano };
+pub const floating = [_]WindowId{ .channels, .playlist, .piano, .mixer };
 
 pub const Window = struct {
     open: bool = false,
@@ -87,9 +93,10 @@ pub const Desktop = struct {
         .channels = .{ .open = true },
         .playlist = .{},
         .piano = .{},
+        .mixer = .{},
     }),
     /// Back to front.
-    order: [count]WindowId = .{ .browser, .playlist, .piano, .channels },
+    order: [count]WindowId = .{ .browser, .mixer, .playlist, .piano, .channels },
     grab: ?Grab = null,
 
     /// Where `id` is, kept inside `area`.

@@ -18,6 +18,8 @@ const browser = @import("ui/views/browser.zig");
 const channels = @import("ui/views/channels.zig");
 const playlist = @import("ui/views/playlist.zig");
 const piano = @import("ui/views/piano.zig");
+const mixer = @import("ui/views/mixer.zig");
+const fader = @import("ui/components/fader.zig");
 const dialogs = @import("ui/dialogs.zig");
 const dropdown = @import("ui/components/dropdown.zig");
 
@@ -204,7 +206,7 @@ const Probe = struct {
         const x = margin + theme.browser.width + margin;
         const across = area.width - margin - x;
         const upper = @min(@round(tall * 0.5), tall - margin - theme.channels.min_height);
-        var windows: desktop.Desktop = .{ .order = .{ .browser, .playlist, .piano, .channels } };
+        var windows: desktop.Desktop = .{ .order = .{ .browser, .mixer, .playlist, .piano, .channels } };
         windows.windows.set(.browser, .{ .open = true });
         windows.windows.set(.playlist, .{ .open = true, .placed = .{ .x = x, .y = margin, .width = across, .height = upper } });
         windows.windows.set(.channels, .{ .open = true, .placed = .{ .x = x, .y = margin + upper + margin, .width = across, .height = tall - upper - margin } });
@@ -284,7 +286,11 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try expect(list.items.len == 3, "a third channel");
     try expect(std.mem.eql(u8, list.items[1].name, "snare"), "channels are named after their files");
 
+    try routing(p, &project, bar);
+
     // Steps.
+    p.click(channels.Bar.init(p.rect(.channels)).steps);
+    try expect(p.app.channels.mode == .steps, "the title bar switches the channels to their steps");
     for ([_]usize{ 0, 4, 8, 12 }) |s| p.click(p.step(0, s));
     for ([_]usize{ 4, 12 }) |s| p.click(p.step(1, s));
     p.drag(paint.middleOf(p.step(2, 0)), paint.middleOf(p.step(2, 15)), .left);
@@ -435,6 +441,57 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try undoing(p, &project);
     try saving(p, &project, bar, shot);
     try remembering(gpa, p);
+}
+
+/// The channels' routing to the mixer, and the mixer's strips.
+fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
+    try expect(p.app.channels.mode == .routing, "the channels start on their routing");
+    for (project.channels.items, 1..) |channel, i| try expect(channel.insert == i, "each channel starts on an insert of its own");
+    p.frames(2);
+    try expect(p.app.engine.graph.?.slots[project.channels.items[1].slot].insert == 2, "and the engine plays it there");
+    try expect(channels.shownInserts(&p.app) == 3, "as many inserts show as channels");
+    p.pause();
+    p.click(p.row(1).name);
+    // The master's row may lie below the widget's edge.
+    p.mouse = paint.middleOf(channels.list(p.content(.channels)));
+    p.frame(.{ .wheel = -10 });
+    p.click(p.row(3).insert()); // the master
+    p.app.channels.scroll = 0;
+    try expect(project.channels.items[1].insert == 0 and project.channels.items[0].insert == 1, "a click on an insert sends the selected channel there");
+    p.pause();
+    p.click(p.row(1).insert()); // back to insert 2
+
+    // The mixer: open it, move insert 2's fader, pan and mute it.
+    p.click(bar.switchOf(.mixer));
+    p.frames(1);
+    try expect(p.app.desktop.isOpen(.mixer) and p.app.desktop.front() == .mixer, "the dock opens the mixer");
+    const content = p.content(.mixer);
+    var buffer: [24]u8 = undefined;
+    try expect(std.mem.eql(u8, mixer.insertName(&p.app, 2, &buffer), "snare"), "an insert is named after its channel");
+    const strip: mixer.Strip = .init(content, 2, p.app.mixer.scroll);
+    p.pause();
+    const handle: rl.Vector2 = .{ .x = strip.fader.x + strip.fader.width / 2, .y = strip.fader.y + (1 - fader.unity) * (strip.fader.height - theme.mixer.handle_height) + 4 };
+    p.drag(handle, .{ .x = handle.x, .y = handle.y + 30 }, .left);
+    const volume = project.inserts[2].volume;
+    try expect(volume < 1 and volume > 0, "dragging a fader down turns the insert down");
+    try expect(p.app.engine.mixer.params[2].volume == volume, "without a new graph");
+    p.pause();
+    p.click(strip.mute);
+    try expect(project.inserts[2].muted, "the light mutes the insert");
+    p.pause();
+    p.click(strip.mute);
+    p.wheel(strip.pan, 2);
+    try expect(!project.inserts[2].muted and project.inserts[2].pan > 0, "the knob pans it");
+    p.pause();
+    p.app.undo();
+    p.app.undo();
+    p.app.undo();
+    p.app.undo();
+    p.frames(2);
+    try expect(std.meta.eql(project.inserts[2], core.graph.InsertParams{}), "and undo puts it all back");
+    try expect(p.app.engine.mixer.params[2].volume == 1, "in the engine too");
+    p.click(window.closeButton(p.rect(.mixer)));
+    p.frames(2);
 }
 
 /// One gesture, one step to undo.
@@ -1070,6 +1127,27 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.frame(.{});
     p.frame(.{ .escape = true });
     p.click(window.closeButton(p.rect(.piano)));
+
+    // The routing and the mixer, playing: each channel on an insert of its own.
+    for (project.channels.items, 0..) |*channel, i| channel.insert = @intCast(i + 1);
+    project.inserts[2].volume = 0.5;
+    project.inserts[3].pan = -0.4;
+    p.app.selected = 1;
+    p.app.channels.mode = .routing;
+    p.app.dirty = true;
+    p.click(bar.play);
+    p.frames(30);
+    p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-routing.png", .{stem}, 0);
+    p.frame(.{});
+    p.click(bar.switchOf(.mixer));
+    p.app.mixer.selected = 1;
+    p.frames(20);
+    p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-mixer.png", .{stem}, 0);
+    p.frame(.{});
+    p.click(bar.stop);
+    p.click(window.closeButton(p.rect(.mixer)));
+    project.inserts = @splat(.{});
+    p.app.channels.mode = .steps;
     project.current = 0;
     p.app.dirty = true;
 }

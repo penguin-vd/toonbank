@@ -3,7 +3,7 @@
 const rl = @import("raylib");
 const paint = @import("paint.zig");
 
-pub const Icon = enum { play, stop, previous, next, down, plus, draw, paint, select, slice, erase, mute, close, search, folder, sound, browser, channels, playlist, piano };
+pub const Icon = enum { play, stop, previous, next, down, plus, draw, paint, select, slice, erase, mute, close, search, folder, sound, browser, channels, playlist, piano, mixer };
 
 const grid = 14.0;
 /// Line weight on the grid.
@@ -84,6 +84,13 @@ pub fn draw(icon: Icon, area: rl.Rectangle, color: rl.Color) void {
             pen.path(&.{ .{ 1.8, 2.5 }, .{ 12.2, 2.5 }, .{ 12.2, 11.5 }, .{ 1.8, 11.5 }, .{ 1.8, 2.5 } });
             pen.path(&.{ .{ 5.3, 2.5 }, .{ 5.3, 7.5 } });
             pen.path(&.{ .{ 8.7, 2.5 }, .{ 8.7, 7.5 } });
+        },
+        // Three faders.
+        .mixer => {
+            for ([_][2]f32{ .{ 3, 9 }, .{ 7, 4.5 }, .{ 11, 7.5 } }) |fader| {
+                pen.path(&.{ .{ fader[0], 2 }, .{ fader[0], 12 } });
+                pen.path(&.{ .{ fader[0] - 1.6, fader[1] }, .{ fader[0] + 1.6, fader[1] } });
+            }
         },
         // Two cables crossing, with their plugs.
         .channels => {

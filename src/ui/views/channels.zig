@@ -1,4 +1,5 @@
-//! The channels widget: a row per channel with its mute, knobs and the pattern's sixteen steps.
+//! The channels widget: a row per channel with its mute and knobs, and either its routing (a cable
+//! to the mixer insert it plays into) or the pattern's sixteen steps.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -10,6 +11,8 @@ const icons = @import("../icons.zig");
 const knob = @import("../components/knob.zig");
 const slider = @import("../components/slider.zig").slider;
 const button = @import("../components/button.zig");
+const window = @import("../components/window.zig");
+const mixer = @import("mixer.zig");
 const ui_zig = @import("../ui.zig");
 const App = @import("../app.zig").App;
 
@@ -18,6 +21,45 @@ const Fonts = text.Fonts;
 const ChannelParams = core.graph.ChannelParams;
 const steps = core.graph.steps_per_bar;
 const metrics = theme.channels;
+const routing_metrics = theme.routing;
+const max_inserts = core.graph.insert_count - 1;
+
+/// What the rows show after the knobs.
+pub const Mode = enum { routing, steps };
+
+/// The title bar's mode buttons, pure so the probe can click them.
+pub const Bar = struct {
+    routing: Rect,
+    steps: Rect,
+
+    pub fn init(rect: Rect) Bar {
+        const x = rect.x + theme.widget.title_pad + theme.widget.title_width;
+        const y = rect.y + (theme.widget.title_height - theme.dropdown.height) / 2;
+        const w = routing_metrics.mode_width;
+        return .{
+            .routing = .{ .x = x, .y = y, .width = w, .height = theme.dropdown.height },
+            .steps = .{ .x = x + w, .y = y, .width = w, .height = theme.dropdown.height },
+        };
+    }
+
+    /// Both, where a press doesn't move the widget.
+    pub fn controls(self: Bar) Rect {
+        return .{ .x = self.routing.x, .y = self.routing.y, .width = self.steps.x + self.steps.width - self.routing.x, .height = self.routing.height };
+    }
+};
+
+/// How many inserts the routing shows besides the master: as many as there are channels, and
+/// at least up to the highest in use.
+pub fn shownInserts(app: *const App) usize {
+    var highest: usize = 0;
+    for (app.project.channels.items) |channel| highest = @max(highest, channel.insert);
+    return std.math.clamp(@max(app.project.channels.items.len, highest), 1, max_inserts);
+}
+
+/// The routing's row for `insert`: the inserts in order, the master last.
+pub fn insertRow(app: *const App, insert: u8) usize {
+    return if (insert == core.graph.master) shownInserts(app) else insert - 1;
+}
 
 /// The rows' area within the widget's content.
 pub fn list(content: Rect) Rect {
@@ -80,6 +122,17 @@ pub const Row = struct {
         };
     }
 
+    /// The routing's button for the insert on this row.
+    pub fn insert(self: Row) Rect {
+        const x = self.steps_x + routing_metrics.cables_width;
+        return .{
+            .x = x,
+            .y = @round(self.area.y + (self.area.height - routing_metrics.insert_height) / 2),
+            .width = routing_metrics.inserts_width,
+            .height = routing_metrics.insert_height,
+        };
+    }
+
     pub fn step(self: Row, s: usize) Rect {
         const beats: f32 = @floatFromInt(s / 4);
         const within: f32 = @floatFromInt(s - s / 4);
@@ -95,9 +148,21 @@ pub const Row = struct {
 
 pub const Channels = struct {
     scroll: f32 = 0,
+    mode: Mode = .routing,
 
-    pub fn frame(self: *Channels, app: *App, content: Rect) void {
+    pub fn frame(self: *Channels, app: *App, rect: Rect) void {
         const ui = &app.ui;
+        const bar: Bar = .init(rect);
+        for ([_]Mode{ .routing, .steps }, [_]Rect{ bar.routing, bar.steps }) |mode, area| {
+            if (ui.pressed(area)) self.mode = mode;
+            const label = if (mode == .routing) "Routing" else "Steps";
+            const color = if (self.mode == mode) theme.color.accent else if (ui.over(area)) theme.color.text else theme.color.soft;
+            ui.fonts.drawIn(.strong, label, area, color, .left);
+        }
+
+        const content = window.content(rect);
+        ui.pushClip(content);
+        defer ui.popClip();
         const rows = list(content);
         const count = app.project.channels.items.len;
 
@@ -108,7 +173,8 @@ pub const Channels = struct {
             over_control = over_control or ui.over(row.pan) or ui.over(row.volume) or ui.over(row.pitch);
         }
         if (ui.over(rows) and !over_control) self.scroll -= ui.input.wheel * metrics.row_height;
-        const height = @as(f32, @floatFromInt(count)) * metrics.row_height;
+        const lines = if (self.mode == .routing and count > 0) @max(count, shownInserts(app) + 1) else count;
+        const height = @as(f32, @floatFromInt(lines)) * metrics.row_height;
         self.scroll = std.math.clamp(self.scroll, 0, @max(0, height - rows.height));
 
         ui.pushClip(rows);
@@ -120,11 +186,51 @@ pub const Channels = struct {
         for (0..count) |i| {
             const row: Row = .init(content, i, self.scroll);
             if (row.area.y + row.area.height < rows.y or row.area.y > rows.y + rows.height) continue;
-            channel(app, i, row);
+            self.channel(app, i, row);
         }
+        if (self.mode == .routing) self.routing(app, content);
     }
 
-    fn channel(app: *App, i: usize, row: Row) void {
+    /// The inserts down the right, and a cable from each channel to its own; the selected
+    /// channel's on top. A click on an insert sends the selected channel there.
+    fn routing(self: *Channels, app: *App, content: Rect) void {
+        const ui = &app.ui;
+        const channels = app.project.channels.items;
+        const chosen: ?usize = if (app.selected) |s| (if (s < channels.len) s else null) else null;
+        const shown = shownInserts(app);
+        for (0..shown + 1) |k| {
+            const insert: u8 = if (k < shown) @intCast(k + 1) else core.graph.master;
+            const area = Row.init(content, k, self.scroll).insert();
+            const routed = if (chosen) |c| channels[c].insert == insert else false;
+            const tint = if (chosen) |c| paint.faded(theme.channelColor(channels[c].slot), theme.opacity.tint) else theme.color.raised;
+            paint.rounded(area, theme.radius.control, if (routed) tint else if (ui.over(area)) theme.color.hover else theme.color.raised);
+            var number: [8]u8 = undefined;
+            const label = paint.inset(area, theme.space.s);
+            ui.fonts.drawIn(.caption, if (insert == core.graph.master) "M" else text.format(&number, "{d}", .{insert}), .{ .x = label.x, .y = label.y, .width = routing_metrics.number_width, .height = label.height }, theme.color.soft, .left);
+            var buffer: [24]u8 = undefined;
+            const name = mixer.insertName(app, insert, &buffer);
+            ui.fonts.drawIn(.strong, name, .{ .x = label.x + routing_metrics.number_width, .y = label.y, .width = label.width - routing_metrics.number_width, .height = label.height }, theme.color.text, .left);
+            if (ui.pressed(area)) if (chosen) |c| app.route(c, insert);
+            if (ui.over(area)) {
+                if (chosen) |c| ui.tooltip("Send {s} to {s}", .{ channels[c].name, name }) else ui.tooltip("Select a channel, then its insert", .{});
+            }
+        }
+        for (0..2) |pass| for (channels, 0..) |item, i| {
+            // The chosen one last, so it lies on top.
+            if ((chosen == i) != (pass == 1)) continue;
+            const row: Row = .init(content, i, self.scroll);
+            const to = Row.init(content, insertRow(app, item.insert), self.scroll).insert();
+            const from: rl.Vector2 = .{ .x = row.steps_x + routing_metrics.plug, .y = row.area.y + row.area.height / 2 };
+            const end: rl.Vector2 = .{ .x = to.x, .y = to.y + to.height / 2 };
+            const color = if (item.params.muted) theme.color.soft else theme.channelColor(item.slot);
+            const on = chosen == i;
+            const shade = if (on) color else paint.faded(color, theme.opacity.cable);
+            paint.cable(from, end, if (on) routing_metrics.cable_chosen else routing_metrics.cable, shade);
+            paint.circle(from.x, from.y, routing_metrics.plug, shade);
+        };
+    }
+
+    fn channel(self: *Channels, app: *App, i: usize, row: Row) void {
         const ui = &app.ui;
         const item = &app.project.channels.items[i];
         var params = item.params;
@@ -204,7 +310,7 @@ pub const Channels = struct {
         const lit_color = if (drawn > 0) color else if (ui.over(row.piano)) theme.color.text else theme.color.soft;
         icons.draw(.piano, paint.centred(row.piano, metrics.icon, metrics.icon), lit_color);
         if (ui.over(row.piano)) ui.tooltip("Piano roll ({d} note{s})", .{ drawn, if (drawn == 1) "" else "s" });
-        stepsOf(app, i, row, shown);
+        if (self.mode == .steps) stepsOf(app, i, row, shown);
     }
 
     fn stepsOf(app: *App, i: usize, row: Row, color: rl.Color) void {

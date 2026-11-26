@@ -19,11 +19,13 @@ const browser_zig = @import("views/browser.zig");
 const channels_zig = @import("views/channels.zig");
 const Playlist = @import("views/playlist.zig").Playlist;
 const Piano = @import("views/piano.zig").Piano;
+const Mixer = @import("views/mixer.zig").Mixer;
 
 const Rect = rl.Rectangle;
 const Project = core.project.Project;
 const Loader = core.loader.Loader;
 const ChannelParams = core.graph.ChannelParams;
+const InsertParams = core.graph.InsertParams;
 const History = core.history.History;
 const WindowId = desktop_zig.WindowId;
 
@@ -67,6 +69,7 @@ pub const App = struct {
     channels: channels_zig.Channels = .{},
     playlist: Playlist = .{},
     piano: Piano = .{},
+    mixer: Mixer = .{},
     audio: ?Audio = null,
 
     history: History,
@@ -177,12 +180,13 @@ pub const App = struct {
             if (window.frame(ui, rect, id.title(), !id.fixed())) self.desktop.close(id);
             const content = window.content(rect);
             switch (id) {
-                .browser, .channels => {
+                .browser, .mixer => {
                     ui.pushClip(content);
                     defer ui.popClip();
-                    if (id == .browser) action = self.browser.frame(ui, content) else self.channels.frame(self, content);
+                    if (id == .browser) action = self.browser.frame(ui, content) else self.mixer.frame(self, content);
                 },
                 // These put controls in their title bar too, and clip their own parts.
+                .channels => self.channels.frame(self, rect),
                 .playlist => self.playlist.frame(self, rect),
                 .piano => self.piano.frame(self, rect),
             }
@@ -574,6 +578,21 @@ pub const App = struct {
         };
     }
 
+    /// Changes an insert's fader, pan or mute without a new graph.
+    pub fn setInsert(self: *App, index: usize, params: InsertParams) void {
+        self.project.inserts[index] = params;
+        self.touch();
+        self.sendOrRebuild(.{ .set_insert = .{ .index = @intCast(index), .params = params } });
+    }
+
+    /// Sends a channel into another mixer insert.
+    pub fn route(self: *App, index: usize, insert: u8) void {
+        const channel = &self.project.channels.items[index];
+        if (channel.insert == insert) return;
+        channel.insert = insert;
+        self.dirty = true;
+    }
+
     /// Changes a channel's knobs without a new graph.
     pub fn setParams(self: *App, index: usize, params: ChannelParams) void {
         const channel = &self.project.channels.items[index];
@@ -666,15 +685,21 @@ pub const App = struct {
 
     fn takeEvents(self: *App) void {
         var peak: [2]f32 = .{ 0, 0 };
+        var inserts: [core.graph.insert_count][2]f32 = @splat(.{ 0, 0 });
         while (self.engine.events.pop()) |event| switch (event) {
             .status => |status| {
                 self.playing = status.playing;
                 self.tick = status.tick;
                 for (&peak, status.peak) |*p, x| p.* = @max(p.*, x);
+                for (&inserts, status.inserts) |*pair, x| {
+                    pair[0] = @max(pair[0], x[0]);
+                    pair[1] = @max(pair[1], x[1]);
+                }
             },
             .graph_retired => |graph| graph.destroy(self.gpa),
         };
         for (&self.dock.meters, peak) |*meter, p| meter.update(p, self.ui.input.dt);
+        self.mixer.update(inserts, self.ui.input.dt);
     }
 
     fn takeLoads(self: *App) void {

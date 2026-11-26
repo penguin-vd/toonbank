@@ -99,3 +99,9 @@ pub fn intersect(a: Rect, b: Rect) Rect {
 fn roundness(area: Rect, radius: f32) f32 {
     return std.math.clamp(2 * radius / @min(area.width, area.height), 0, 1);
 }
+
+/// A cable: a curve leaving `from` and reaching `to` level, bending between them.
+pub fn cable(from: rl.Vector2, to: rl.Vector2, thickness: f32, color: rl.Color) void {
+    const bend = (to.x - from.x) / 2;
+    rl.drawSplineSegmentBezierCubic(from, .{ .x = from.x + bend, .y = from.y }, .{ .x = to.x - bend, .y = to.y }, to, thickness, color);
+}
