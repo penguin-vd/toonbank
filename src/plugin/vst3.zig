@@ -140,9 +140,15 @@ fn fixedRef(_: ?*anyopaque) callconv(.c) c.Steinberg_uint32 {
 
 var host: Host = .{};
 
-/// Hears the plugin's own edits; they reach the processor through the plugin itself.
+/// Hears the edits made in the plugin's own window, for the host to pass to the processor.
+/// One per instance; the controller calls it on the UI thread.
 const Handler = extern struct {
     vtbl: *const c.struct_Steinberg_Vst_IComponentHandlerVtbl = &vtable,
+    /// Edits since the host last took them: parameter and value, the latest per parameter.
+    edits: [max_changes]Edit = undefined,
+    count: u32 = 0,
+
+    pub const Edit = extern struct { id: u32, value: f64 };
 
     const vtable: c.struct_Steinberg_Vst_IComponentHandlerVtbl = .{
         .queryInterface = query,
@@ -167,7 +173,15 @@ const Handler = extern struct {
         return ok;
     }
 
-    fn perform(_: ?*anyopaque, _: c.Steinberg_Vst_ParamID, _: c.Steinberg_Vst_ParamValue) callconv(.c) c.Steinberg_tresult {
+    fn perform(this: ?*anyopaque, id: c.Steinberg_Vst_ParamID, value: c.Steinberg_Vst_ParamValue) callconv(.c) c.Steinberg_tresult {
+        const self: *Handler = @ptrCast(@alignCast(this));
+        for (self.edits[0..self.count]) |*e| if (e.id == id) {
+            e.value = value;
+            return ok;
+        };
+        if (self.count == max_changes) return c.Steinberg_kResultFalse;
+        self.edits[self.count] = .{ .id = id, .value = value };
+        self.count += 1;
         return ok;
     }
 
@@ -175,8 +189,6 @@ const Handler = extern struct {
         return ok;
     }
 };
-
-var handler: Handler = .{};
 
 /// A counted object the host makes for a plugin; freed at its last release.
 fn Counted(comptime Self: type) type {
@@ -709,6 +721,8 @@ pub const Instance = struct {
     params: []Param = &.{},
     inputs: u32,
     has_events: bool,
+    /// The edits made in its own window. UI thread.
+    handler: Handler = .{},
 
     // The audio thread's.
     scratch: [2][max_block]f32 = undefined,
@@ -764,7 +778,7 @@ pub const Instance = struct {
             self.separate = true;
         }
         const controller = self.controller.?;
-        _ = call(controller, "setComponentHandler", .{@as([*c]c.struct_Steinberg_Vst_IComponentHandler, @ptrCast(&handler))});
+        _ = call(controller, "setComponentHandler", .{@as([*c]c.struct_Steinberg_Vst_IComponentHandler, @ptrCast(&self.handler))});
         if (!self.separate) return;
         // A processor and its controller talk through connection points, and start alike.
         const a = queryInterface(self.component, c.struct_Steinberg_Vst_IConnectionPoint, c.Steinberg_Vst_IConnectionPoint_iid);
@@ -857,6 +871,13 @@ pub const Instance = struct {
         gpa.free(self.params);
         self.module.users -= 1;
         gpa.destroy(self);
+    }
+
+    /// The edits made in the plugin's own window since the last call, for the processor. UI
+    /// thread.
+    pub fn takeEdits(self: *Instance) []const Handler.Edit {
+        defer self.handler.count = 0;
+        return self.handler.edits[0..self.handler.count];
     }
 
     /// The parameter's value now, 0 to 1. UI thread.

@@ -631,6 +631,14 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     }
     p.click(bar.stop);
 
+    // An edit in the plugin's own window goes on to its processor, and is something to save.
+    try expect(p.app.saveProject(projects_folder ++ "/plugin.toonbank") and !p.app.unsaved(), "saved, nothing is left to save");
+    // As a plugin does: its controller takes the value, then tells the host.
+    instance.setValue(first.id, 0.25);
+    _ = instance.handler.vtbl.performEdit.?(&instance.handler, first.id, 0.25);
+    p.frames(1);
+    try expect(instance.handler.count == 0 and p.app.unsaved(), "an edit in its window reaches the processor and asks to be saved");
+
     // Saved and opened again, it comes back with its parameter where it was.
     const changed = instance.value(first.id);
     try expect(p.app.saveProject(projects_folder ++ "/plugin.toonbank"), "a project with a plugin saves");

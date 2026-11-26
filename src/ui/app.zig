@@ -79,6 +79,9 @@ pub const App = struct {
     effect: Effect = .{},
     plugins: core.plugin.Host,
     plugin_windows: plugin_window.Windows,
+    /// A plugin's parameter changed since the project was saved: plugins keep their own state,
+    /// outside the undo history.
+    plugins_edited: bool = false,
     audio: ?Audio = null,
 
     history: History,
@@ -225,6 +228,7 @@ pub const App = struct {
         self.settle();
         self.flush();
         self.plugin_windows.update(self);
+        self.passPluginEdits();
         self.rememberWidgets();
         ui.end();
     }
@@ -238,7 +242,7 @@ pub const App = struct {
 
     /// Whether there are changes that haven't been saved.
     pub fn unsaved(self: *const App) bool {
-        if (self.history.present.id != self.history.saved) return true;
+        if (self.history.present.id != self.history.saved or self.plugins_edited) return true;
         // Only an edit still under way needs the long comparison.
         return self.edited and !self.history.present.project.sameContent(self.project);
     }
@@ -314,6 +318,7 @@ pub const App = struct {
         if (self.project_path) |old| self.gpa.free(old);
         self.project_path = owned;
         self.history.markSaved();
+        self.plugins_edited = false;
         self.writeState();
         self.notify("Saved {s}", .{self.projectName()});
         return true;
@@ -393,6 +398,7 @@ pub const App = struct {
         if (self.project_path) |old| self.gpa.free(old);
         self.project_path = owned;
         self.writeState();
+        self.plugins_edited = false;
         self.selected = null;
         self.piano.reset();
         self.playlist = .{};
@@ -656,6 +662,24 @@ pub const App = struct {
         if (self.project.addPlugin(insert, plugin)) self.dirty = true;
     }
 
+    /// Passes the edits made in plugins' own windows to their processors.
+    fn passPluginEdits(self: *App) void {
+        for (self.project.channels.items) |channel| {
+            const instance = (channel.plugin orelse continue).instance orelse continue;
+            for (instance.takeEdits()) |e| {
+                self.send(.{ .set_instrument_param = .{ .slot = channel.slot, .id = e.id, .value = e.value } });
+                self.plugins_edited = true;
+            }
+        }
+        for (self.project.effects, 0..) |slots, i| for (slots, 0..) |settings, k| {
+            const instance = (settings.plugin orelse continue).instance orelse continue;
+            for (instance.takeEdits()) |e| {
+                self.send(.{ .set_plugin_param = .{ .insert = @intCast(i), .slot = @intCast(k), .id = e.id, .value = e.value } });
+                self.plugins_edited = true;
+            }
+        };
+    }
+
     /// Whether `plugin` plays in the project: a plugin's window closes once it doesn't.
     pub fn has(self: *const App, plugin: *const core.plugin.Plugin) bool {
         for (self.project.channels.items) |channel| if (channel.plugin == plugin) return true;
@@ -694,6 +718,7 @@ pub const App = struct {
         const plugin = self.project.effects[insert][slot].plugin orelse return;
         const instance = plugin.instance orelse return;
         instance.setValue(id, value);
+        self.plugins_edited = true;
         self.send(.{ .set_plugin_param = .{ .insert = @intCast(insert), .slot = @intCast(slot), .id = id, .value = value } });
     }
 
@@ -806,6 +831,7 @@ pub const App = struct {
             if (channel.slot != slot) continue;
             const instance = (channel.plugin orelse return).instance orelse return;
             instance.setValue(id, value);
+            self.plugins_edited = true;
             self.send(.{ .set_instrument_param = .{ .slot = slot, .id = id, .value = value } });
         }
     }

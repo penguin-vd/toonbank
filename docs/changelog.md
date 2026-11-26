@@ -42,6 +42,8 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   the channels widget's new Routing view: a cable from each channel to its insert; Steps shows
   the steps as before. A new channel gets the first insert no channel uses. An insert takes the name and colour of the first channel in it. Projects
   are saved as version 3.
+- What is turned in a plugin's own window reaches its sound for every plugin, not only those
+  that pass it on themselves, and a project with a plugin turned since saving asks to be saved.
 - Plugins, round 3: their own windows. "Window" in the effect widget opens the plugin's own
   editor in a window beside toonbank's; the window manager's close button, the same button,
   or taking the plugin out closes it.
