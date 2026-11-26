@@ -167,6 +167,8 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   after: Zyn-Fusion (ZynAddSubFX's editor) draws with OpenGL on the UI thread, left its own
   context current (toonbank drew nothing), and deleted its textures and buffers as it closed in
   raylib's context, where the same numbers are toonbank's fonts and vertex buffers.
+- yabridge's Windows plugins run under Wine Staging 9.21 here (`"wine"` in config.json): under
+  11.22 their editors took no mouse clicks, with yabridge 5.1.1, which was tested on 9.19.
 - The plugin widgets are eight fixed ids in the desktop's `WindowId` (`effect_0` to
   `effect_7`), not a list of their own, so they layer, move and close like any widget.
 - Plugins' editors embed in an X11 child of raylib's window, laid over the effect widget
