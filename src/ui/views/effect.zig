@@ -237,7 +237,9 @@ pub const Effect = struct {
     /// "Window": opens the plugin's own editor, or closes it.
     fn windowButton(app: *App, layout: Layout, plugin: *effect.Plugin) void {
         const ui = &app.ui;
-        if (plugin.instance == null) return;
+        const instance = plugin.instance orelse return;
+        // Our own plugins have none: their parameters are all there is.
+        if (!instance.hasEditor()) return;
         const area = layout.window();
         const open = app.plugin_windows.isOpen(plugin);
         if (button.frame(ui, area, if (open) .raised else .ghost)) app.togglePluginWindow(plugin, plugin.name);

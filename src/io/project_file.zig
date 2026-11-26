@@ -74,7 +74,8 @@ const File = struct {
     };
 
     const SavedPlugin = struct {
-        /// The `.vst3` bundle or VST2 `.so`, as a sample's path is written.
+        /// The `.vst3` bundle, VST2 `.so` or `.clap`, as a sample's path is written; our own
+        /// plugins' is `plugin.own_bundle`.
         bundle: []const u8,
         /// The class, as 32 hex digits.
         class: []const u8,
@@ -376,6 +377,8 @@ fn shorten(arena: std.mem.Allocator, path: []const u8, folder: []const u8, home:
 }
 
 fn resolve(arena: std.mem.Allocator, path: []const u8, folder: []const u8, home: []const u8) ![]const u8 {
+    // Our own plugins are linked in.
+    if (effect.isOwnPlugin(path)) return path;
     if (std.mem.startsWith(u8, path, "~/")) return std.fs.path.join(arena, &.{ home, path[2..] });
     if (std.fs.path.isAbsolute(path)) return path;
     return std.fs.path.join(arena, &.{ folder, path });
@@ -514,4 +517,12 @@ test "pulls knob values into their range" {
     try testing.expectEqual(1, project.channels.items[0].params.gain);
     try testing.expectEqual(-1, project.channels.items[0].params.pan);
     try testing.expectEqualStrings("/songs/x.wav", project.channels.items[0].path);
+}
+
+test "our own plugins' file is kept as it is, not taken as a path" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const own = @import("../plugin/plugin.zig").own_bundle;
+    const kept = try shorten(arena.allocator(), own, "/home/someone/Projects", "/home/someone");
+    try testing.expectEqualStrings(own, try resolve(arena.allocator(), kept, "/home/someone/Projects", "/home/someone"));
 }

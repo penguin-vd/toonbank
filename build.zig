@@ -36,7 +36,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    core.addImport("clap", clap.createModule());
+    const clap_module = clap.createModule();
+    core.addImport("clap", clap_module);
     core.addCSourceFile(.{ .file = b.path("vendor/dr_libs/dr_wav.c") });
 
     // JACK (served by pipewire-jack).
@@ -81,6 +82,24 @@ pub fn build(b: *std.Build) void {
         .use_lld = use_lld,
     });
     b.installArtifact(exe);
+
+    // Our own plugins as one `.clap` for other hosts: zig-out/clap/toonbank.clap. The same
+    // code is linked into toonbank (`src/plugins`).
+    const own_clap = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "toonbank-clap",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/clap_export.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .use_llvm = true,
+        .use_lld = use_lld,
+    });
+    own_clap.root_module.addImport("clap", clap_module);
+    const install_clap = b.addInstallFileWithDir(own_clap.getEmittedBin(), .{ .custom = "clap" }, "toonbank.clap");
+    b.getInstallStep().dependOn(&install_clap.step);
 
     // The same UI in a hidden window with made-up input and no audio device (src/probe.zig).
     const probe_mod = b.createModule(.{

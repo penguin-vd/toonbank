@@ -16,6 +16,7 @@ const std = @import("std");
 const vst3 = @import("vst3.zig");
 const vst2 = @import("vst2.zig");
 const clap = @import("clap.zig");
+const own = @import("../plugins/plugins.zig");
 const types = @import("types.zig");
 
 pub const Param = types.Param;
@@ -23,6 +24,13 @@ pub const Note = types.Note;
 pub const Edit = types.Edit;
 pub const Class = types.Class;
 pub const Transport = types.Transport;
+
+/// What a project names our own plugins' file by: they are linked in, not loaded from disk.
+pub const own_bundle = "toonbank:own.clap";
+
+pub fn isOwn(bundle: []const u8) bool {
+    return std.mem.eql(u8, bundle, own_bundle);
+}
 
 pub const Format = enum {
     vst3,
@@ -70,6 +78,13 @@ pub const Instance = union(Format) {
 
     /// Whether the plugin's state changed inside it since the last call (CLAP says so). UI
     /// thread.
+    /// Whether the plugin has a window of its own that embeds in ours. UI thread.
+    pub fn hasEditor(self: Instance) bool {
+        return switch (self) {
+            inline else => |i| i.hasEditor(),
+        };
+    }
+
     pub fn takeDirty(self: Instance) bool {
         return switch (self) {
             .clap => |i| i.takeDirty(),
@@ -194,6 +209,8 @@ pub const Host = struct {
     describer: ?[]const u8 = null,
     /// The scan running in the background.
     scanner: ?*Scanner = null,
+    /// Our own plugins, offered without a scan. Filled by `ownOffers`.
+    own_offers: std.ArrayList(Offer) = .empty,
 
     pub fn deinit(self: *Host) void {
         if (self.scanner) |scanner| scanner.stop();
@@ -219,6 +236,7 @@ pub const Host = struct {
         self.modules_clap.deinit(self.gpa);
         for (self.offers.items) |item| self.gpa.free(item.bundle);
         self.offers.deinit(self.gpa);
+        self.own_offers.deinit(self.gpa);
     }
 
     /// The module of `bundle`, opened the first time.
@@ -246,12 +264,20 @@ pub const Host = struct {
     /// The CLAP module of `path`, loaded the first time.
     pub fn moduleClap(self: *Host, path: []const u8) !*clap.Module {
         if (self.modules_clap.get(path)) |found| return found;
-        const opened = try clap.Module.open(self.gpa, path);
+        const opened = if (isOwn(path)) try clap.Module.openLinked(self.gpa, own.entry, path) else try clap.Module.open(self.gpa, path);
         errdefer opened.close(self.gpa);
         const key = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(key);
         try self.modules_clap.put(self.gpa, key, opened);
         return opened;
+    }
+
+    /// Our own plugins, from the file linked into toonbank.
+    pub fn ownOffers(self: *Host) []const Offer {
+        if (self.own_offers.items.len > 0) return self.own_offers.items;
+        const opened = self.moduleClap(own_bundle) catch return &.{};
+        for (opened.classes.items) |class| self.own_offers.append(self.gpa, .{ .bundle = own_bundle, .class = class }) catch break;
+        return self.own_offers.items;
     }
 
     /// Lists the plugins in `folders`, once: in the background with a `describer`, else here
@@ -342,6 +368,8 @@ pub const Host = struct {
     }
 
     fn offer(self: *Host, path: []const u8, class: Class) void {
+        // Our own `.clap`, copied into a plugin folder: already offered as built in.
+        for (self.ownOffers()) |item| if (std.mem.eql(u8, &item.class.cid, &class.cid)) return;
         const owned = self.gpa.dupe(u8, path) catch return;
         self.offers.append(self.gpa, .{ .bundle = owned, .class = class }) catch self.gpa.free(owned);
     }

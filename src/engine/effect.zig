@@ -9,6 +9,7 @@ const std = @import("std");
 const biquad = @import("../dsp/biquad.zig");
 const compressor_zig = @import("../dsp/compressor.zig");
 pub const Plugin = @import("../plugin/plugin.zig").Plugin;
+pub const isOwnPlugin = @import("../plugin/plugin.zig").isOwn;
 const Transport = @import("../plugin/types.zig").Transport;
 
 /// Effects per insert.

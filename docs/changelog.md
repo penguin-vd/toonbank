@@ -66,6 +66,10 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   tries one. Milestone 5 (.flp import) is dropped.
 - The plugin scan runs in the background: the menus open at once and say when they are still
   looking for plugins.
+- Toony Reverb, our first own plugin: size, decay, damping, pre-delay, width and mix, in
+  "Add effect" as built in. Our own plugins are the Toony series. The Window button only
+  shows for a plugin with a window of its own. It is a CLAP plugin, linked into toonbank, and `zig build` also makes
+  `zig-out/clap/toonbank.clap` for other hosts.
 - What is turned in a plugin's own window reaches its sound for every plugin, not only those
   that pass it on themselves, and a project with a plugin turned since saving asks to be saved.
 - Plugins, round 3: their own windows. "Window" in the effect widget opens the plugin's own
@@ -113,7 +117,13 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   never holds up a sample.
 - A CLAP plugin is named in a project by its file and the first 16 bytes of the SHA-256 of its
   id, like a VST 3 class id, so projects need no new file version.
-- All of our own plugins are to be CLAP, the EQ and compressor too (owner, 2026-11-26).
+- All of our own plugins are to be CLAP, the EQ and compressor too (owner, 2026-11-26). They
+  live in `src/plugins` rather than a `plugins/` beside `src`, since a Zig module can't import
+  beyond its root's folder and they share `src/dsp`. One `.clap` holds them all.
+- The reverb is a feedback delay network of eight lines (Householder mixing, a one-pole
+  damping filter in each, gains from the decay time) after a pre-delay and allpass
+  diffusers; every knob glides per sample, so it renders the same whatever the block size.
+  A slow parameter (decay, damping) moves by ratio: the host sees a 0-to-1 position.
 - Undo keeps copies of the model rather than a list of commands: every edit, present and future,
   is undoable without code of its own, and a drag or stroke is one step.
 - Saving and undo (milestone 6) came before the mixer and the .flp import.

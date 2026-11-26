@@ -848,6 +848,12 @@ pub const Instance = struct {
         return self.handler.edits[0..self.handler.count];
     }
 
+    /// Whether it may have a view: a controller makes it. Whether the view embeds in X11 is
+    /// only known once it is made.
+    pub fn hasEditor(self: *Instance) bool {
+        return self.controller != null;
+    }
+
     /// The parameter's value now, 0 to 1. UI thread.
     pub fn value(self: *Instance, id: u32) f64 {
         const controller = self.controller orelse return 0;

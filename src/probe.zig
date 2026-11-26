@@ -308,7 +308,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try expect(list.items.len == 3, "a third channel");
     try expect(std.mem.eql(u8, list.items[1].name, "snare"), "channels are named after their files");
 
-    try routing(p, &project, bar);
+    try routing(p, &project, bar, shot);
 
     // Steps.
     p.click(channels.Bar.init(p.rect(.channels)).steps);
@@ -468,7 +468,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
 }
 
 /// The channels' routing to the mixer, and the mixer's strips.
-fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
+fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:0]const u8) !void {
     try expect(p.app.channels.mode == .routing, "the channels start on their routing");
     for (project.channels.items, 1..) |channel, i| try expect(channel.insert == i, "each channel starts on an insert of its own");
     p.frames(2);
@@ -578,6 +578,35 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.frames(1);
     p.click(window.closeButton(p.rect(.effect)));
     try expect(!p.app.desktop.isOpen(.effect), "its close button closes it");
+
+    // Our own reverb, a CLAP plugin linked in: offered as built in, its parameters in the widget.
+    p.click(mixer.Panel.of(content, &p.app, 2).effect(0));
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 2));
+    p.frames(2);
+    const reverb = project.effects[2][0];
+    try expect(reverb.kind == .plugin and reverb.plugin.?.instance != null and std.mem.eql(u8, reverb.plugin.?.name, "Toony Reverb"), "the reverb is offered as built in, and starts");
+    try expect(p.app.engine.mixer.effects[2][0].settings.plugin == reverb.plugin, "and the engine runs it");
+    const sound = reverb.plugin.?.instance.?;
+    try expect(sound.params().len == 6, "with its six parameters");
+    var text: [64]u8 = undefined;
+    try expect(std.mem.eql(u8, sound.display(&text, 1, sound.value(1)), "2.50 s"), "shown in their units");
+    p.click(mixer.Panel.name(mixer.Panel.of(content, &p.app, 2).effect(0)));
+    p.frames(1);
+    const sliders: effect_view.Layout = .init(p.content(.effect));
+    const track = effect_view.Layout.paramSlider(sliders.param(0, 0));
+    const before = sound.value(0);
+    p.pause();
+    p.clickAt(.{ .x = track.x + track.width * 0.2, .y = track.y + track.height / 2 });
+    p.frames(2);
+    try expect(sound.value(0) != before and p.app.unsaved(), "a slider changes it");
+    try expect(!sound.hasEditor(), "it has no window of its own, so no Window button");
+    try picture(p, shot, "reverb");
+    p.app.desktop.close(.effect);
+    p.pause();
+    p.click(mixer.Panel.remove(mixer.Panel.of(content, &p.app, 2).effect(0)));
+    p.frames(2);
+    try expect(project.effects[2][0].kind == .none, "and the cross takes it out");
+
     p.app.mixer.selected = 0;
     p.app.dirty = true;
     p.click(window.closeButton(p.rect(.mixer)));
@@ -605,7 +634,8 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     try expect(p.app.plugins.offers.items.len > 0, "the plugin folder's plugins are found");
     const list = p.app.dialog.dropdown;
     try expect(list.count > 2, "and offered after the built-in effects");
-    p.click(dropdown.List.row(list.rect(width, height), 2));
+    // After the built-in effects and our own plugins.
+    p.click(dropdown.List.row(list.rect(width, height), 2 + p.app.plugins.ownOffers().len));
     p.frames(2);
     const added = project.effects[1][0];
     try expect(added.kind == .plugin and added.plugin.?.instance != null, "a pick starts the plugin on the insert");

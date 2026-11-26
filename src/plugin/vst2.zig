@@ -420,6 +420,10 @@ pub const Instance = struct {
         gpa.destroy(self);
     }
 
+    pub fn hasEditor(self: *Instance) bool {
+        return self.effect.flags & flag.has_editor != 0;
+    }
+
     /// An edit the plugin's window reports (`audioMasterAutomate`), for the host to take.
     pub fn recordEdit(self: *Instance, id: u32, value_now: f32) void {
         for (self.edits[0..self.edit_count]) |*e| if (e.id == id) {

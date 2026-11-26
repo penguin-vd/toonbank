@@ -107,6 +107,9 @@ test "steps start on their exact frames, loop after loop" {
 
 /// Four channels with different rates, pitches and overlapping tails, and knobs turned mid-way.
 fn busyRender(block: usize) !core.offline.Buffer {
+    // Outlives the project: the reverb's module stays open until its instance goes.
+    var host: core.plugin.Host = .{ .gpa = gpa };
+    defer host.deinit();
     var rig: Rig = try .init(174.5);
     defer rig.deinit();
     _ = try rig.channel(try ramp(44100, 30_000), &.{ 0, 4, 8, 12 });
@@ -127,6 +130,11 @@ fn busyRender(block: usize) !core.offline.Buffer {
     _ = rig.project.addEffect(2, .eq);
     rig.project.effects[2][0].values[3] = 9;
     _ = rig.project.addEffect(0, .compressor);
+    // And our own reverb, a CLAP plugin, on the insert the send goes to.
+    const own = host.ownOffers()[0];
+    const reverb = try core.plugin.Plugin.create(gpa, own.bundle, own.class.cid, own.class.label());
+    try host.instantiate(reverb, 48000);
+    try testing.expect(rig.project.addPlugin(7, reverb));
     try rig.play();
 
     // Commands land on the same frames whatever the block size, so render in sections.

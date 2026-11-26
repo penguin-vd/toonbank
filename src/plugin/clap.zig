@@ -362,7 +362,8 @@ pub fn turn() void {
 // Modules and the plugins in them.
 
 pub const Module = struct {
-    library: std.DynLib,
+    /// Null for one linked into toonbank.
+    library: ?std.DynLib,
     entry: *const c.clap_plugin_entry_t,
     factory: *const c.clap_plugin_factory_t,
     classes: std.ArrayList(Class) = .empty,
@@ -374,7 +375,6 @@ pub const Module = struct {
     /// Loads the `.clap` at `path` and lists its plugins. Runs the plugin's code: trust the
     /// folder.
     pub fn open(gpa: std.mem.Allocator, path: []const u8) !*Module {
-        if (main_thread == null) main_thread = std.Thread.getCurrentId();
         const z = try gpa.dupeSentinel(u8, path, 0);
         defer gpa.free(z);
         var library = std.DynLib.openZ(z) catch {
@@ -383,8 +383,20 @@ pub const Module = struct {
         };
         errdefer library.close();
         const entry = library.lookup(*const c.clap_plugin_entry_t, "clap_entry") orelse return error.NoEntry;
+        return fromEntry(gpa, library, entry, z);
+    }
+
+    /// The plugins of an entry linked into toonbank: our own.
+    pub fn openLinked(gpa: std.mem.Allocator, entry: *const c.clap_plugin_entry_t, name: []const u8) !*Module {
+        const z = try gpa.dupeSentinel(u8, name, 0);
+        defer gpa.free(z);
+        return fromEntry(gpa, null, entry, z);
+    }
+
+    fn fromEntry(gpa: std.mem.Allocator, library: ?std.DynLib, entry: *const c.clap_plugin_entry_t, path: [:0]const u8) !*Module {
+        if (main_thread == null) main_thread = std.Thread.getCurrentId();
         if (entry.clap_version.major < 1) return error.TooOld;
-        if (!entry.init.?(z.ptr)) return error.InitFailed;
+        if (!entry.init.?(path.ptr)) return error.InitFailed;
         errdefer entry.deinit.?();
         const found = entry.get_factory.?(factory_id) orelse return error.NoFactory;
         const factory: *const c.clap_plugin_factory_t = @ptrCast(@alignCast(found));
@@ -394,8 +406,8 @@ pub const Module = struct {
         errdefer self.classes.deinit(gpa);
         const count = factory.get_plugin_count.?(factory);
         for (0..count) |i| {
-            const descriptor = factory.get_plugin_descriptor.?(factory, @intCast(i)) orelse continue;
-            if (descriptor.*.id == null or descriptor.*.name == null) continue;
+            const descriptor = factory.get_plugin_descriptor.?(factory, @intCast(i));
+            if (descriptor == null or descriptor.*.id == null or descriptor.*.name == null) continue;
             try self.classes.append(gpa, .named(cidOf(std.mem.span(descriptor.*.id)), std.mem.span(descriptor.*.name), kindOf(descriptor)));
         }
         return self;
@@ -416,7 +428,7 @@ pub const Module = struct {
     pub fn close(self: *Module, gpa: std.mem.Allocator) void {
         std.debug.assert(self.users == 0);
         self.entry.deinit.?();
-        self.library.close();
+        if (self.library) |*library| library.close();
         self.classes.deinit(gpa);
         gpa.destroy(self);
     }
@@ -702,6 +714,11 @@ pub const Instance = struct {
             n += 1;
         }
         return self.edits[0..n];
+    }
+
+    pub fn hasEditor(self: *Instance) bool {
+        const gui = self.gui orelse return false;
+        return gui.is_api_supported.?(self.plugin, window_api, false);
     }
 
     /// Whether the plugin's state changed inside it since the last call. UI thread.
