@@ -12,6 +12,7 @@ const Ui = @import("ui.zig").Ui;
 const input_zig = @import("input.zig");
 const Input = input_zig.Input;
 const dialogs = @import("dialogs.zig");
+const dropdown = @import("components/dropdown.zig");
 const desktop_zig = @import("desktop.zig");
 const dock_zig = @import("dock.zig");
 const browser_zig = @import("views/browser.zig");
@@ -46,7 +47,7 @@ pub const ProjectsFolder = union(enum) {
 pub const Settings = struct {
     library: browser_zig.Source,
     projects: ProjectsFolder,
-    /// Where which widgets are open is remembered; null forgets it.
+    /// Where which widgets are open, and the project's file, are remembered; null forgets them.
     state_path: ?[]const u8 = null,
     home: []const u8,
 };
@@ -76,6 +77,8 @@ pub const App = struct {
     edit_time: f64 = 0,
     edit_by_wheel: bool = false,
     dialog: dialogs.Dialog = .none,
+    /// What was chosen in a dropdown, until its owner takes it.
+    picked: ?struct { owner: dropdown.Owner, index: usize } = null,
     /// The user is done: close the window.
     quit: bool = false,
     /// Which widgets were open when last written down, one bit each.
@@ -120,6 +123,7 @@ pub const App = struct {
     pub fn deinit(self: *App) void {
         self.loader.deinit();
         self.browser.deinit();
+        self.piano.deinit(self.gpa);
         self.history.deinit();
         self.dialog.deinit(self.gpa);
         if (self.project_path) |path| self.gpa.free(path);
@@ -170,7 +174,7 @@ pub const App = struct {
             if (!self.desktop.isOpen(id)) continue;
             const rect = self.desktop.rect(id, area);
             ui.layer = .{ .window = id };
-            if (window.frame(ui, rect, id.title())) self.desktop.close(id);
+            if (window.frame(ui, rect, id.title(), !id.fixed())) self.desktop.close(id);
             const content = window.content(rect);
             switch (id) {
                 .browser, .channels => {
@@ -212,6 +216,29 @@ pub const App = struct {
         if (self.history.present.id != self.history.saved) return true;
         // Only an edit still under way needs the long comparison.
         return self.edited and !self.history.present.project.sameContent(self.project);
+    }
+
+    /// Opens a dropdown's list; what is picked comes back through `takePick`.
+    pub fn openDropdown(self: *App, list: dropdown.List) void {
+        self.dialog.deinit(self.gpa);
+        self.dialog = .{ .dropdown = list };
+        self.picked = null;
+    }
+
+    /// Whether `owner`'s list is up.
+    pub fn dropdownOpen(self: *const App, owner: dropdown.Owner) bool {
+        return switch (self.dialog) {
+            .dropdown => |*list| list.owner == owner,
+            else => false,
+        };
+    }
+
+    /// The item picked from `owner`'s list, once.
+    pub fn takePick(self: *App, owner: dropdown.Owner) ?usize {
+        const picked = self.picked orelse return null;
+        if (picked.owner != owner) return null;
+        self.picked = null;
+        return picked.index;
     }
 
     pub fn openMenu(self: *App) void {
@@ -260,6 +287,7 @@ pub const App = struct {
         if (self.project_path) |old| self.gpa.free(old);
         self.project_path = owned;
         self.history.markSaved();
+        self.writeState();
         self.notify("Saved {s}", .{self.projectName()});
         return true;
     }
@@ -337,8 +365,9 @@ pub const App = struct {
         self.project.* = next.*;
         if (self.project_path) |old| self.gpa.free(old);
         self.project_path = owned;
+        self.writeState();
         self.selected = null;
-        self.piano = .{};
+        self.piano.reset();
         self.playlist = .{};
         self.channels = .{};
         self.pending_audition = null;
@@ -384,6 +413,7 @@ pub const App = struct {
     fn overlayRect(self: *const App, dock: dock_zig.Layout, width: f32, height: f32) Rect {
         return switch (self.dialog) {
             .menu => dialogs.menu(dock.area),
+            .dropdown => |*list| list.rect(width, height),
             else => dialogs.card(self.dialog, width, height),
         };
     }
@@ -394,7 +424,7 @@ pub const App = struct {
         if (self.dialog == .none) return;
         const ui = &self.ui;
         const area = self.overlayRect(dock, width, height);
-        if (self.dialog != .menu) {
+        if (self.dialog != .menu and self.dialog != .dropdown) {
             paint.fill(.{ .x = 0, .y = 0, .width = width, .height = height }, paint.faded(theme.color.ground, theme.dialog.dim));
         }
         // Anything said about widgets below doesn't apply now.
@@ -409,6 +439,11 @@ pub const App = struct {
                 if (picked != .none or !modal) break :blk picked;
                 const outside = ui.input.left_pressed and !rl.checkCollisionPointRec(ui.input.mouse, area);
                 break :blk if (outside or ui.input.escape) .close else .none;
+            },
+            .dropdown => |*list| blk: {
+                if (list.draw(ui, area)) |n| if (modal) break :blk .{ .pick = n };
+                const outside = ui.input.left_pressed and !rl.checkCollisionPointRec(ui.input.mouse, area);
+                break :blk if (modal and (outside or ui.input.escape)) .close else .none;
             },
             .unsaved => |action| dialogs.drawUnsaved(ui, area, action, self.projectName()),
             .save_as => |*save| if (modal) dialogs.drawSaveAs(ui, self.io, area, save) else .none,
@@ -450,6 +485,10 @@ pub const App = struct {
                 self.dialog.deinit(self.gpa);
                 self.openProject(kept);
             },
+            .pick => |n| {
+                self.picked = .{ .owner = self.dialog.dropdown.owner, .index = n };
+                self.dialog.deinit(self.gpa);
+            },
             .save_first => |action| {
                 self.dialog.deinit(self.gpa);
                 self.saveCommand(action);
@@ -469,6 +508,10 @@ pub const App = struct {
             .save_as => self.askName(null),
             .undo => self.undo(),
             .redo => self.redo(),
+            // Editing belongs to the piano roll while it is in front.
+            .select_all, .cut, .copy, .paste, .duplicate => if (self.desktop.front() == .piano and self.ui.focus.kind == .none) {
+                self.piano.command(self, which);
+            },
         }
     }
 
@@ -498,10 +541,26 @@ pub const App = struct {
         }
     }
 
+    /// Opens the project that was open last time, if its file is still there. Says whether it did.
+    pub fn reopenLast(self: *App) bool {
+        const path = self.settings.state_path orelse return false;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const state = core.state.load(arena.allocator(), self.io, path) orelse return false;
+        const last = state.project orelse return false;
+        std.Io.Dir.cwd().access(self.io, last, .{}) catch return false;
+        self.openProject(last);
+        return self.project_path != null;
+    }
+
     fn rememberWidgets(self: *App) void {
         const now = self.openWidgets();
         if (now == self.remembered) return;
         self.remembered = now;
+        self.writeState();
+    }
+
+    fn writeState(self: *App) void {
         const path = self.settings.state_path orelse return;
         var names: [std.enums.values(WindowId).len][]const u8 = undefined;
         var count: usize = 0;
@@ -510,7 +569,7 @@ pub const App = struct {
             names[count] = @tagName(id);
             count += 1;
         }
-        core.state.save(self.gpa, self.io, path, .{ .open = names[0..count] }) catch |err| {
+        core.state.save(self.gpa, self.io, path, .{ .open = names[0..count], .project = self.project_path }) catch |err| {
             std.log.warn("can't write {s}: {s}", .{ path, @errorName(err) });
         };
     }
@@ -555,8 +614,6 @@ pub const App = struct {
 
     pub fn toggleWidget(self: *App, id: desktop_zig.WindowId) void {
         self.desktop.toggle(id);
-        // What is on disk, and in the config file, may have changed since it was last open.
-        if (id == .browser and self.desktop.isOpen(id)) self.browser.refresh();
     }
 
     /// Brings the piano roll forward, on channel `index` if given.
@@ -675,6 +732,7 @@ pub const App = struct {
             self.selected = null;
             self.dirty = true;
         };
+        if (self.desktop.front() == .piano) self.piano.keyboard(self);
     }
 
     fn browserAction(self: *App, action: browser_zig.Action, area: Rect) void {

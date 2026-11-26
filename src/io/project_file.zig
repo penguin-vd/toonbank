@@ -16,7 +16,8 @@ const bar_ticks = time.bar_ticks;
 
 pub const extension = ".toonbank";
 /// The format's version. A newer file is refused rather than half understood.
-const version = 1;
+/// 2: steps are one-shot notes; notes can be muted. Version 1's steps repeated every bar.
+const version = 2;
 const max_bytes = 64 << 20;
 const max_clips = 10_000;
 
@@ -48,9 +49,21 @@ const File = struct {
 
     const Part = struct {
         slot: u8,
-        /// The lit steps, 0 to 15.
+        /// Version 1 only: the lit steps, 0 to 15, repeated every bar of the pattern.
         steps: []const u8 = &.{},
-        notes: []const model.Note = &.{},
+        notes: []const Note = &.{},
+    };
+
+    /// A note as saved: without the selection.
+    const Note = struct {
+        tick: u32,
+        length: u32,
+        key: u8,
+        velocity: f32 = 1,
+        pan: f32 = 0,
+        fine_pitch: f32 = 0,
+        one_shot: bool = false,
+        muted: bool = false,
     };
 };
 
@@ -93,13 +106,20 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
     for (patterns, project.patterns.items) |*out, *pattern| {
         var parts: std.ArrayList(File.Part) = .empty;
         for (project.channels.items) |channel| {
-            var steps: std.ArrayList(u8) = .empty;
-            for (0..graph.steps_per_bar) |s| {
-                if (pattern.steps[channel.slot] & (@as(u16, 1) << @intCast(s)) != 0) try steps.append(arena, @intCast(s));
-            }
-            const notes = pattern.notes[channel.slot].items;
-            if (steps.items.len == 0 and notes.len == 0) continue;
-            try parts.append(arena, .{ .slot = channel.slot, .steps = steps.items, .notes = notes });
+            const from = pattern.notes[channel.slot].items;
+            if (from.len == 0) continue;
+            const notes = try arena.alloc(File.Note, from.len);
+            for (notes, from) |*saved, note| saved.* = .{
+                .tick = note.tick,
+                .length = note.length,
+                .key = note.key,
+                .velocity = note.velocity,
+                .pan = note.pan,
+                .fine_pitch = note.fine_pitch,
+                .one_shot = note.one_shot,
+                .muted = note.muted,
+            };
+            try parts.append(arena, .{ .slot = channel.slot, .notes = notes });
         }
         out.* = .{ .channels = parts.items };
     }
@@ -165,18 +185,35 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
         const pattern: *Pattern = &project.patterns.items[project.patterns.items.len - 1];
         for (from.channels) |part| {
             if (part.slot >= graph.max_channels or !used[part.slot]) return error.BadProject;
-            for (part.steps) |s| {
-                if (s >= graph.steps_per_bar) return error.BadProject;
-                pattern.steps[part.slot] |= @as(u16, 1) << @intCast(s);
-            }
             for (part.notes) |note| {
                 if (note.key > graph.max_key or note.length == 0) return error.BadProject;
                 if (note.tick >= longest or note.length > longest - note.tick) return error.BadProject;
-                var kept = note;
-                kept.velocity = within(note.velocity, 0, 1);
-                kept.pan = within(note.pan, -1, 1);
-                kept.fine_pitch = within(note.fine_pitch, -100, 100);
-                try pattern.notes[part.slot].append(gpa, kept);
+                try pattern.notes[part.slot].append(gpa, .{
+                    .tick = note.tick,
+                    .length = note.length,
+                    .key = note.key,
+                    .velocity = within(note.velocity, 0, 1),
+                    .pan = within(note.pan, -1, 1),
+                    .fine_pitch = within(note.fine_pitch, -100, 100),
+                    .one_shot = note.one_shot,
+                    .muted = note.muted,
+                });
+            }
+        }
+        // Version 1's steps: one-shot notes, in every bar the notes reach.
+        const bars = pattern.length();
+        for (from.channels) |part| {
+            for (part.steps) |s| {
+                if (s >= graph.steps_per_bar) return error.BadProject;
+                var bar: u32 = 0;
+                while (bar < bars) : (bar += bar_ticks) {
+                    try pattern.notes[part.slot].append(gpa, .{
+                        .tick = bar + @as(u32, s) * graph.step_ticks,
+                        .length = graph.step_ticks,
+                        .key = graph.root_key,
+                        .one_shot = true,
+                    });
+                }
             }
         }
     }
@@ -238,7 +275,7 @@ fn example() !Project {
     _ = project.setStep(0, 0, true);
     _ = project.setStep(0, 15, true);
     try project.addPattern();
-    _ = try project.addNote(1, .{ .tick = 4000, .length = 240, .key = 67, .velocity = 0.5, .pan = 0.25, .fine_pitch = -12 });
+    _ = try project.addNote(1, .{ .tick = 4000, .length = 240, .key = 67, .velocity = 0.5, .pan = 0.25, .fine_pitch = -12, .muted = true });
     _ = try project.addClip(.{ .pattern = 1, .track = 3, .start = bar_ticks, .length = 2 * bar_ticks });
     project.muted_tracks[3] = true;
     project.mode = .song;
@@ -289,7 +326,7 @@ test "refuses what isn't a sound project" {
     const cases = [_]struct { []const u8, anyerror }{
         .{ "RIFF....", error.NotAProject },
         .{ "{\"bpm\": 120}", error.NotAProject },
-        .{ "{\"toonbank\": 2}", error.NewerVersion },
+        .{ "{\"toonbank\": 3}", error.NewerVersion },
         .{ "{\"toonbank\": 1, \"bpm\": 120}", error.BadProject }, // no pattern
         .{ "{\"toonbank\": 1, \"bpm\": 120, \"patterns\": [{}], \"channels\": [{\"slot\": 64, \"name\": \"x\", \"sample\": \"x\"}]}", error.BadProject },
         .{ "{\"toonbank\": 1, \"bpm\": 120, \"patterns\": [{}], \"clips\": [{\"pattern\": 1, \"track\": 0, \"start\": 0, \"length\": 1}]}", error.BadProject },
@@ -297,6 +334,19 @@ test "refuses what isn't a sound project" {
         .{ "{\"toonbank\": 1, \"bpm\": 120, \"patterns\": [{}], \"clips\": [{\"pattern\": 0, \"track\": 0, \"start\": 4294967295, \"length\": 2}]}", error.BadProject },
     };
     for (cases) |case| try testing.expectError(case[1], decode(gpa, case[0], "/", "/home/someone"));
+}
+
+test "reads version 1's steps as one-shot notes in every bar" {
+    var project = try decode(testing.allocator,
+        \\{"toonbank": 1, "bpm": 120, "channels": [{"slot": 0, "name": "x", "sample": "x.wav"}],
+        \\ "patterns": [{"channels": [{"slot": 0, "steps": [0, 8],
+        \\   "notes": [{"tick": 7000, "length": 100, "key": 64}]}]}]}
+    , "/songs", "/home/someone");
+    defer project.deinit();
+    const notes = project.notes(0);
+    try testing.expectEqual(5, notes.len); // the note, and two steps in each of its two bars
+    try testing.expect(!notes[0].one_shot and notes[1].one_shot and notes[1].key == graph.root_key);
+    try testing.expectEqual(bar_ticks + 8 * graph.step_ticks, notes[4].tick);
 }
 
 test "pulls knob values into their range" {

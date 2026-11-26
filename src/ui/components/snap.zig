@@ -1,27 +1,31 @@
-//! The snap setting in a widget's title bar: click for the next, right click for the previous.
+//! The snap setting in a widget's title bar: a dropdown of grid sizes.
 
 const rl = @import("raylib");
-const theme = @import("../theme.zig");
-const text = @import("../text.zig");
-const button = @import("button.zig");
+const dropdown = @import("dropdown.zig");
 const Ui = @import("../ui.zig").Ui;
 
 pub const Setting = struct {
     label: [:0]const u8,
     /// In ticks; 1 is no snapping.
     ticks: u32,
+    /// Said beside it in the list.
+    hint: [:0]const u8 = "",
 };
 
-/// Moves `index` through `settings`.
-pub fn snap(ui: *Ui, area: rl.Rectangle, settings: []const Setting, index: *usize) void {
-    if (button.frame(ui, area, .ghost)) index.* = (index.* + 1) % settings.len;
-    if (ui.over(area)) {
-        if (ui.input.right_pressed) index.* = (index.* + settings.len - 1) % settings.len;
-        ui.tooltip("Snap: click for the next, right click for the previous", .{});
-    }
-    var buffer: [32]u8 = undefined;
-    const label = text.format(&buffer, "Snap  {s}", .{settings[index.*].label});
-    ui.fonts.drawIn(.body, label, area, theme.color.text, .right);
+/// The button, at the right end of `area` and as wide as it needs. Returns the list to open
+/// when it is clicked.
+pub fn button(ui: *Ui, area: rl.Rectangle, owner: dropdown.Owner, settings: []const Setting, index: usize, open: bool) ?dropdown.List {
+    const at = place(ui, area, settings[index]);
+    if (!dropdown.frame(ui, at, "Snap", settings[index].label, null, open)) return null;
+    var list: dropdown.List = .{ .owner = owner, .anchor = at, .current = index };
+    for (settings) |setting| list.add(setting.label, .{ .hint = setting.hint });
+    return list;
+}
+
+/// Where the button for `setting` sits in `area`.
+pub fn place(ui: *const Ui, area: rl.Rectangle, setting: Setting) rl.Rectangle {
+    const w = @min(area.width, dropdown.width(ui, "Snap", setting.label));
+    return .{ .x = area.x + area.width - w, .y = area.y, .width = w, .height = area.height };
 }
 
 /// `tick` moved down to a multiple of `step`.

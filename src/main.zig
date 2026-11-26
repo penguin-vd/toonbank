@@ -101,6 +101,8 @@ pub fn main(init: std.process.Init) !void {
         // It has said why.
         if (app.project_path == null) std.process.exit(1);
     }
+    // Without a project or samples, the last project opens again.
+    const reopened = options.project == null and options.samples.items.len == 0 and app.reopenLast();
     if (options.bpm) |bpm| project.bpm = bpm;
     for (options.samples.items) |path| {
         addChannel(init.io, &project, absolute(init.io, arena, path)) catch |err| {
@@ -108,8 +110,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
     }
-    // Without a project, what the command line set up is where it starts.
-    if (options.project == null) try app.history.reset(&project);
+    // Else what the command line set up is where it starts.
+    if (options.project == null and !reopened) try app.history.reset(&project);
 
     var jack: Jack = undefined;
     jack.open(engine, "toonbank") catch |err| {

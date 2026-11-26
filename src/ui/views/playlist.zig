@@ -22,9 +22,9 @@ const max_ticks = core.project.max_song_bars * bar_ticks;
 const metrics = theme.playlist;
 
 pub const snaps = [_]snap.Setting{
-    .{ .label = "bar", .ticks = bar_ticks },
-    .{ .label = "beat", .ticks = ppq },
-    .{ .label = "step", .ticks = step_ticks },
+    .{ .label = "Bar", .ticks = bar_ticks },
+    .{ .label = "Beat", .ticks = ppq },
+    .{ .label = "Step", .ticks = step_ticks },
 };
 
 /// The widget's fixed parts, pure so the probe can click them.
@@ -112,7 +112,8 @@ pub const Playlist = struct {
     pub fn frame(self: *Playlist, app: *App, rect: Rect) void {
         const ui = &app.ui;
         const layout: Layout = .init(window.content(rect));
-        snap.snap(ui, window.controls(rect), &snaps, &self.snap_index);
+        if (snap.button(ui, window.controls(rect), .playlist_snap, &snaps, self.snap_index, app.dropdownOpen(.playlist_snap))) |list| app.openDropdown(list);
+        if (app.takePick(.playlist_snap)) |n| self.snap_index = n;
 
         self.scrolling(app, layout);
         self.patternList(app, layout);
@@ -368,8 +369,8 @@ pub const Playlist = struct {
         self.drawContent(app, lanes, clip, notes, color);
     }
 
-    /// The pattern's steps and notes in miniature, pass after pass: notes by their key, steps by
-    /// their channel.
+    /// The pattern's notes in miniature, pass after pass: one-shots (steps) on their channel's
+    /// line, other notes by their key.
     fn drawContent(self: *const Playlist, app: *App, lanes: Rect, clip: Clip, area: Rect, color: rl.Color) void {
         const project = app.project;
         const pattern = &project.patterns.items[clip.pattern];
@@ -380,6 +381,7 @@ pub const Playlist = struct {
         var high: u8 = 0;
         for (project.channels.items) |channel| {
             for (pattern.notes[channel.slot].items) |note| {
+                if (note.one_shot) continue;
                 low = @min(low, note.key);
                 high = @max(high, note.key);
             }
@@ -394,17 +396,14 @@ pub const Playlist = struct {
             if (self.xOf(lanes, @floatFromInt(from + length)) < lanes.x) continue;
             for (project.channels.items, 0..) |channel, row| {
                 const step_y = area.y + @as(f32, @floatFromInt(row)) / rows * usable;
-                var bar: u32 = 0;
-                // Most channels have no steps in most patterns: skip them at once.
-                while (pattern.steps[channel.slot] != 0 and bar < length) : (bar += bar_ticks) {
-                    for (0..core.graph.steps_per_bar) |s| {
-                        if (pattern.steps[channel.slot] & (@as(u16, 1) << @intCast(s)) == 0) continue;
-                        self.dash(lanes, clip, from + bar + @as(u32, @intCast(s)) * step_ticks, step_ticks / 2, step_y, color);
-                    }
-                }
                 for (pattern.notes[channel.slot].items) |note| {
-                    const y = area.y + (1 - @as(f32, @floatFromInt(note.key - low)) / span) * usable;
-                    self.dash(lanes, clip, from + note.tick, note.length, y, color);
+                    if (note.muted) continue;
+                    if (note.one_shot) {
+                        self.dash(lanes, clip, from + note.tick, step_ticks / 2, step_y, color);
+                    } else {
+                        const y = area.y + (1 - @as(f32, @floatFromInt(note.key -| low)) / span) * usable;
+                        self.dash(lanes, clip, from + note.tick, note.length, y, color);
+                    }
                 }
             }
         }

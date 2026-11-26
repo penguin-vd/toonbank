@@ -14,6 +14,7 @@ pub const graph = @import("engine/graph.zig");
 pub const sampler = @import("engine/sampler.zig");
 pub const Engine = @import("engine/engine.zig").Engine;
 pub const project = @import("model/project.zig");
+pub const notes = @import("model/notes.zig");
 pub const offline = @import("backend/offline.zig");
 
 test {
@@ -28,5 +29,6 @@ test {
     _ = time;
     _ = Engine;
     _ = project;
+    _ = notes;
     _ = offline;
 }

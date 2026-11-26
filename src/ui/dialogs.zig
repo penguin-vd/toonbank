@@ -10,6 +10,7 @@ const paint = @import("paint.zig");
 const text = @import("text.zig");
 const button = @import("components/button.zig");
 const TextField = @import("components/text_field.zig").TextField;
+const dropdown = @import("components/dropdown.zig");
 const Ui = @import("ui.zig").Ui;
 
 const Rect = rl.Rectangle;
@@ -61,6 +62,8 @@ pub const Choice = union(enum) {
     /// From the unsaved changes question.
     save_first: Action,
     discard: Action,
+    /// An item of a dropdown's list.
+    pick: usize,
 };
 
 pub const SaveAs = struct {
@@ -138,6 +141,8 @@ pub const Open = struct {
 pub const Dialog = union(enum) {
     none,
     menu,
+    /// A widget's dropdown list.
+    dropdown: dropdown.List,
     save_as: SaveAs,
     open: Open,
     unsaved: Action,
@@ -176,7 +181,7 @@ pub fn card(dialog: std.meta.Tag(Dialog), width: f32, height: f32) Rect {
         .save_as => metrics.line + metrics.field_height + metrics.line + metrics.button_height,
         .open => metrics.field_height + theme.space.s + metrics.list_rows * metrics.row_height + metrics.line,
         .unsaved => 2 * metrics.line + metrics.button_height,
-        .none, .menu => 0,
+        .none, .menu, .dropdown => 0,
     };
     const tall = theme.widget.title_height + inner + metrics.pad;
     return .{

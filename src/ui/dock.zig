@@ -18,7 +18,7 @@ const Rect = rl.Rectangle;
 const Fonts = text.Fonts;
 const ppq = core.time.ppq;
 const metrics = theme.dock;
-const switches = std.enums.values(desktop.WindowId);
+const switches = desktop.floating;
 
 /// Where everything in the dock is, from the window's size alone, so the probe can click it.
 pub const Layout = struct {
@@ -38,6 +38,11 @@ pub const Layout = struct {
     switches: [switches.len]Rect,
     meters: [2]Rect,
     status: Rect,
+
+    /// The switch that opens and closes `id`, a floating widget.
+    pub fn switchOf(self: Layout, id: desktop.WindowId) Rect {
+        return self.switches[std.mem.findScalar(desktop.WindowId, &switches, id).?];
+    }
 
     /// What opens the project menu: the logo, and the name beside it when there is room.
     pub fn project(self: Layout) Rect {

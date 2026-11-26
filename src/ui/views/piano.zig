@@ -1,5 +1,7 @@
-//! The piano roll: the selected channel's notes in the current pattern. Left click draws, moves
-//! and stretches; right click erases; the lane below sets velocities.
+//! The piano roll: the selected channel's notes in the current pattern. The tools in the title
+//! bar decide what the left button does (draw, paint a row, select, slice, erase, mute); right
+//! click always erases and Ctrl drags a selection box. The ruler moves the playhead; the lane
+//! below, which folds away, sets velocities.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -9,10 +11,16 @@ const paint = @import("../paint.zig");
 const text = @import("../text.zig");
 const window = @import("../components/window.zig");
 const snap = @import("../components/snap.zig");
+const dropdown = @import("../components/dropdown.zig");
+const button = @import("../components/button.zig");
+const icons = @import("../icons.zig");
 const App = @import("../app.zig").App;
+const Ui = @import("../ui.zig").Ui;
+const Id = @import("../ui.zig").Id;
 
 const Rect = rl.Rectangle;
 const Note = core.project.Note;
+const edits = core.notes;
 const ppq = core.time.ppq;
 const bar_ticks = core.time.bar_ticks;
 const max_key = core.graph.max_key;
@@ -20,50 +28,208 @@ const max_ticks = core.project.max_pattern_bars * bar_ticks;
 const metrics = theme.piano;
 
 pub const snaps = [_]snap.Setting{
-    .{ .label = "1/4", .ticks = ppq },
+    .{ .label = "Bar", .ticks = bar_ticks },
+    .{ .label = "1/2", .ticks = 2 * ppq },
+    .{ .label = "1/4", .ticks = ppq, .hint = "beat" },
     .{ .label = "1/8", .ticks = ppq / 2 },
-    .{ .label = "1/16", .ticks = ppq / 4 },
+    .{ .label = "1/16", .ticks = ppq / 4, .hint = "step" },
     .{ .label = "1/32", .ticks = ppq / 8 },
-    .{ .label = "off", .ticks = 1 },
+    .{ .label = "1/64", .ticks = ppq / 16 },
+    .{ .label = "1/4.", .ticks = 3 * ppq / 2, .hint = "dotted" },
+    .{ .label = "1/8.", .ticks = 3 * ppq / 4, .hint = "dotted" },
+    .{ .label = "1/16.", .ticks = 3 * ppq / 8, .hint = "dotted" },
+    .{ .label = "1/4T", .ticks = 2 * ppq / 3, .hint = "triplet" },
+    .{ .label = "1/8T", .ticks = ppq / 3, .hint = "triplet" },
+    .{ .label = "1/16T", .ticks = ppq / 6, .hint = "triplet" },
+    .{ .label = "Off", .ticks = 1, .hint = "free" },
 };
+/// 1/16, a step.
+const default_snap = 4;
 /// The shortest note made by hand without snapping.
 const min_length = ppq / 32;
 
 /// The widget's fixed parts, pure so the probe can click them.
 pub const Layout = struct {
+    ruler: Rect,
     keys: Rect,
     grid: Rect,
+    /// Names the lane and folds it.
+    lane_bar: Rect,
+    /// Empty while the lane is folded.
     velocity: Rect,
 
-    pub fn init(content: Rect) Layout {
+    pub fn init(content: Rect, lane_open: bool) Layout {
         const pad = metrics.pad;
-        const grid: Rect = .{
-            .x = content.x + metrics.keys_width,
-            .y = content.y,
-            .width = content.width - metrics.keys_width - pad,
-            .height = content.height - metrics.velocity_height - 2 * pad,
-        };
+        const left = content.x + pad;
+        const x = left + metrics.keys_width + metrics.keys_gap;
+        const width = content.x + content.width - pad - x;
+        const lane: f32 = if (lane_open) metrics.velocity_height else 0;
+        const top = content.y + metrics.ruler_height;
+        const height = content.height - metrics.ruler_height - metrics.lane_bar - lane - pad;
+        const bar = top + height;
         return .{
-            .keys = .{ .x = content.x + pad, .y = grid.y, .width = metrics.keys_width - pad, .height = grid.height },
-            .grid = grid,
-            .velocity = .{ .x = grid.x, .y = grid.y + grid.height + pad, .width = grid.width, .height = metrics.velocity_height },
+            .ruler = .{ .x = x, .y = content.y, .width = width, .height = metrics.ruler_height },
+            .keys = .{ .x = left, .y = top, .width = metrics.keys_width, .height = height },
+            .grid = .{ .x = x, .y = top, .width = width, .height = height },
+            .lane_bar = .{ .x = left, .y = bar, .width = x + width - left, .height = metrics.lane_bar },
+            .velocity = .{ .x = x, .y = bar + metrics.lane_bar, .width = width, .height = lane },
+        };
+    }
+
+    /// The button on the lane bar that folds the lane.
+    pub fn laneToggle(self: Layout) Rect {
+        return .{
+            .x = self.lane_bar.x,
+            .y = self.lane_bar.y + (self.lane_bar.height - metrics.lane_toggle) / 2,
+            .width = metrics.lane_toggle_width,
+            .height = metrics.lane_toggle,
         };
     }
 };
 
-const Drag = struct {
-    kind: enum { move, resize },
-    note: usize,
-    /// How far into the note it was grabbed, in ticks.
-    offset: f64 = 0,
+pub const Tool = enum {
+    draw,
+    paint,
+    select,
+    slice,
+    erase,
+    mute,
+
+    fn icon(self: Tool) icons.Icon {
+        return switch (self) {
+            inline else => |tool| @field(icons.Icon, @tagName(tool)),
+        };
+    }
+
+    fn name(self: Tool) [:0]const u8 {
+        return switch (self) {
+            .draw => "Draw",
+            .paint => "Paint",
+            .select => "Select",
+            .slice => "Slice",
+            .erase => "Erase",
+            .mute => "Mute",
+        };
+    }
+
+    /// Its key, as in FL Studio.
+    pub fn key(self: Tool) u8 {
+        return switch (self) {
+            .draw => 'p',
+            .paint => 'b',
+            .select => 'e',
+            .slice => 'c',
+            .erase => 'd',
+            .mute => 't',
+        };
+    }
 };
+
+const tools = std.enums.values(Tool);
+
+/// The edit menu, in order.
+pub const EditItem = enum {
+    cut,
+    copy,
+    paste,
+    duplicate,
+    select_all,
+    delete,
+
+    fn label(self: EditItem) []const u8 {
+        return switch (self) {
+            .cut => "Cut",
+            .copy => "Copy",
+            .paste => "Paste",
+            .duplicate => "Duplicate",
+            .select_all => "Select all",
+            .delete => "Delete",
+        };
+    }
+
+    fn keys(self: EditItem) [:0]const u8 {
+        return switch (self) {
+            .cut => "Ctrl+X",
+            .copy => "Ctrl+C",
+            .paste => "Ctrl+V",
+            .duplicate => "Ctrl+B",
+            .select_all => "Ctrl+A",
+            .delete => "Del",
+        };
+    }
+};
+
+/// The title bar's controls, pure so the probe can click them.
+pub const Bar = struct {
+    channel: Rect,
+    tools: [tools.len]Rect,
+    edit: Rect,
+    /// Where the pattern's name goes, if there is room.
+    pattern: Rect,
+
+    pub fn init(rect: Rect) Bar {
+        const title = theme.widget.title_height;
+        const channel: Rect = .{
+            .x = rect.x + theme.widget.title_pad + theme.widget.title_width,
+            .y = rect.y + (title - theme.dropdown.height) / 2,
+            .width = metrics.channel_width,
+            .height = theme.dropdown.height,
+        };
+        var bar: Bar = .{ .channel = channel, .tools = undefined, .edit = undefined, .pattern = undefined };
+        var x = channel.x + channel.width + theme.space.s;
+        for (&bar.tools) |*area| {
+            area.* = .{ .x = x, .y = rect.y + (title - metrics.tool) / 2, .width = metrics.tool, .height = metrics.tool };
+            x += metrics.tool + metrics.tool_gap;
+        }
+        bar.edit = .{ .x = x - metrics.tool_gap + theme.space.s, .y = channel.y, .width = metrics.edit_width, .height = theme.dropdown.height };
+        const left = bar.edit.x + bar.edit.width + theme.space.m;
+        bar.pattern = .{ .x = left, .y = rect.y, .width = @max(0, window.controls(rect).x - left - theme.space.s), .height = title };
+        return bar;
+    }
+
+    /// The channel, tools and Edit, from end to end: the pattern's name beside them still moves
+    /// the widget.
+    pub fn controls(self: Bar) Rect {
+        return .{ .x = self.channel.x, .y = self.channel.y, .width = self.edit.x + self.edit.width - self.channel.x, .height = self.channel.height };
+    }
+};
+
+const Drag = union(enum) {
+    /// The grabbed note, and the selection with it if it is selected.
+    move: struct {
+        note: usize,
+        group: bool,
+        /// How far into the note it was grabbed, in ticks.
+        offset: f64,
+        tick: u32,
+        key: u8,
+        /// How far it has gone.
+        ticks: i64 = 0,
+        keys: i32 = 0,
+    },
+    resize: struct { note: usize, group: bool },
+    /// A row of notes, painted on from `next`.
+    paint: struct { next: u32 },
+    /// A selection box; with `add`, it only adds to the selection.
+    box: struct { from: rl.Vector2, add: bool },
+    slice: struct { tick: u32, key: u8 },
+    /// What the stroke passes is erased, muted or unmuted.
+    stroke: Stroke,
+};
+
+const Stroke = enum { erase, mute, unmute };
 
 pub const Piano = struct {
     /// Pixels scrolled from the highest key and from the start.
     scroll_y: f32 = 0,
     scroll_x: f32 = 0,
     beat_width: f32 = metrics.beat_width,
-    snap_index: usize = 2,
+    snap_index: usize = default_snap,
+    tool: Tool = .draw,
+    /// Copied notes, from any channel. Owned.
+    clipboard: std.ArrayList(Note) = .empty,
+    /// Whether the lane below the notes shows.
+    lane_open: bool = true,
     /// A new note gets the length of the last one made or touched.
     last_length: u32 = ppq / 4,
     drag: ?Drag = null,
@@ -90,26 +256,44 @@ pub const Piano = struct {
         return grid.y + @as(f32, @floatFromInt(max_key - @as(u32, key))) * metrics.key_height - self.scroll_y;
     }
 
+    pub fn deinit(self: *Piano, gpa: std.mem.Allocator) void {
+        self.clipboard.deinit(gpa);
+    }
+
+    /// For another project: forgets the view, keeps the tool, the snap and the clipboard.
+    pub fn reset(self: *Piano) void {
+        self.* = .{ .tool = self.tool, .snap_index = self.snap_index, .lane_open = self.lane_open, .clipboard = self.clipboard };
+    }
+
+    fn snapTicks(self: *const Piano) u32 {
+        return snaps[self.snap_index].ticks;
+    }
+
     pub fn noteRect(self: *const Piano, grid: Rect, note: Note) Rect {
         const x = self.xOf(grid, note.tick);
         return .{
             .x = x,
-            .y = self.yOf(grid, note.key) + 1,
+            .y = self.yOf(grid, note.key) + metrics.note_inset,
             .width = @max(3, self.xOf(grid, note.tick + note.length) - x - 1),
-            .height = metrics.key_height - 2,
+            .height = metrics.key_height - 2 * metrics.note_inset,
         };
     }
 
     /// Where in the widget's title bar the snap setting is.
-    pub fn snapButton(rect: Rect) Rect {
-        return window.controls(rect);
+    pub fn snapButton(self: *const Piano, ui: *const Ui, rect: Rect) Rect {
+        return snap.place(ui, window.controls(rect), snaps[self.snap_index]);
     }
 
     pub fn frame(self: *Piano, app: *App, rect: Rect) void {
         const ui = &app.ui;
         const content = window.content(rect);
-        const layout: Layout = .init(content);
-        snap.snap(ui, snapButton(rect), &snaps, &self.snap_index);
+        if (snap.button(ui, window.controls(rect), .piano_snap, &snaps, self.snap_index, app.dropdownOpen(.piano_snap))) |list| app.openDropdown(list);
+        if (app.takePick(.piano_snap)) |n| self.snap_index = n;
+        if (app.takePick(.piano_channel)) |n| if (n < app.project.channels.items.len) {
+            self.release(app);
+            app.selected = n;
+        };
+        if (app.takePick(.piano_edit)) |n| self.editItem(app, @fromBackingInt(@intCast(n)));
 
         const index = app.pianoChannel() orelse {
             self.release(app);
@@ -118,7 +302,10 @@ pub const Piano = struct {
         };
         const channel = app.project.channels.items[index];
         const color = theme.channelColor(channel.slot);
-        drawTitle(app, rect, channel.name, color);
+        self.titleBar(app, rect, index);
+
+        if (ui.pressed(Layout.init(content, self.lane_open).laneToggle())) self.lane_open = !self.lane_open;
+        const layout: Layout = .init(content, self.lane_open);
 
         if (!self.centred) {
             self.centred = true;
@@ -126,32 +313,135 @@ pub const Piano = struct {
             self.scroll_y = middle - layout.grid.height / 2;
         }
         self.scrolling(app, layout);
-        self.keys(app, layout, channel.slot);
+        self.seeking(app, layout);
+        self.keyboardKeys(app, layout, channel.slot, color);
         self.edit(app, layout, index, channel.slot);
-        self.velocities(app, layout, index);
+        if (self.lane_open) self.velocities(app, layout, index);
         self.drawGrid(app, layout);
         self.drawNotes(app, layout, index, color);
+        self.drawRuler(app, layout);
+        self.drawLaneBar(app, layout);
     }
 
-    fn drawTitle(app: *App, rect: Rect, name: [:0]const u8, color: rl.Color) void {
-        const x = rect.x + theme.widget.title_pad + theme.widget.title_width;
-        const middle = rect.y + theme.widget.title_height / 2.0;
-        paint.circle(x + theme.playlist.dot / 2.0, middle, theme.playlist.dot / 2.0, color);
-        var buffer: [96]u8 = undefined;
-        const label = text.format(&buffer, "{s}  \u{b7}  Pattern {d}", .{ name, app.project.current + 1 });
-        const left = x + theme.playlist.dot + theme.space.s;
-        app.ui.fonts.drawIn(.strong, label, .{
-            .x = left,
-            .y = rect.y,
-            .width = window.controls(rect).x - left - theme.space.s,
-            .height = theme.widget.title_height,
-        }, theme.color.text, .left);
+    /// The channel's dropdown, the tools, the edit menu and the pattern's name.
+    fn titleBar(self: *Piano, app: *App, rect: Rect, index: usize) void {
+        const ui = &app.ui;
+        const bar: Bar = .init(rect);
+        const channels = app.project.channels.items;
+        if (dropdown.frame(ui, bar.channel, "", channels[index].name, theme.channelColor(channels[index].slot), app.dropdownOpen(.piano_channel))) {
+            var list: dropdown.List = .{ .owner = .piano_channel, .anchor = bar.channel, .current = index };
+            for (channels) |channel| list.add(channel.name, .{ .dot = theme.channelColor(channel.slot) });
+            app.openDropdown(list);
+        }
+        for (tools, bar.tools) |tool, area| {
+            if (button.icon(ui, area, if (tool == self.tool) .accent else .ghost, tool.icon(), metrics.tool_icon)) self.tool = tool;
+            if (ui.over(area)) ui.tooltip("{s} ({c})", .{ tool.name(), std.ascii.toUpper(tool.key()) });
+        }
+        if (dropdown.frame(ui, bar.edit, "", "Edit", null, app.dropdownOpen(.piano_edit))) {
+            const notes = app.project.notes(index);
+            const selection = edits.anySelected(notes);
+            var list: dropdown.List = .{ .owner = .piano_edit, .anchor = bar.edit, .width = theme.dropdown.wide };
+            for (std.enums.values(EditItem)) |item| list.add(item.label(), .{ .hint = item.keys(), .enabled = switch (item) {
+                .cut, .copy, .duplicate, .delete => selection,
+                .paste => self.clipboard.items.len > 0,
+                .select_all => notes.len > 0,
+            } });
+            app.openDropdown(list);
+        }
+        if (bar.pattern.width >= metrics.pattern_min) {
+            var buffer: [32]u8 = undefined;
+            ui.fonts.drawIn(.body, text.format(&buffer, "Pattern {d}", .{app.project.current + 1}), bar.pattern, theme.color.soft, .left);
+        }
+    }
+
+    /// The keys the piano roll takes while it is in front: the tools' letters, Escape to
+    /// deselect, Delete, and the arrows to move the selection (with Shift by bars or octaves).
+    pub fn keyboard(self: *Piano, app: *App) void {
+        const in = app.ui.input;
+        const index = app.pianoChannel() orelse return;
+        if (!in.ctrl) for (in.characters()) |c| for (tools) |tool| {
+            if (c == tool.key() or c == std.ascii.toUpper(tool.key())) self.tool = tool;
+        };
+        if (self.drag != null) return;
+        const notes = app.project.notes(index);
+        if (in.escape) edits.selectAll(notes, false);
+        if (in.delete) self.editItem(app, .delete);
+        const arrow = in.arrow orelse return;
+        const along: i64 = if (in.shift) bar_ticks else self.snapTicks();
+        const across: i32 = if (in.shift) 12 else 1;
+        const moved = switch (arrow) {
+            .left => edits.shift(notes, null, -along, 0),
+            .right => edits.shift(notes, null, along, 0),
+            .up => edits.shift(notes, null, 0, across),
+            .down => edits.shift(notes, null, 0, -across),
+        };
+        if (moved) app.dirty = true;
+    }
+
+    /// The editing shortcuts with Ctrl.
+    pub fn command(self: *Piano, app: *App, which: @import("../input.zig").Command) void {
+        self.editItem(app, switch (which) {
+            .select_all => .select_all,
+            .cut => .cut,
+            .copy => .copy,
+            .paste => .paste,
+            .duplicate => .duplicate,
+            else => return,
+        });
+    }
+
+    pub fn editItem(self: *Piano, app: *App, item: EditItem) void {
+        const index = app.pianoChannel() orelse return;
+        self.release(app);
+        const notes = app.project.notes(index);
+        const changed = switch (item) {
+            .select_all => blk: {
+                edits.selectAll(notes, true);
+                break :blk false;
+            },
+            .copy, .cut => blk: {
+                const count = edits.copy(app.gpa, &self.clipboard, notes) catch |err| {
+                    app.fail("Can't copy: {s}", .{@errorName(err)});
+                    break :blk false;
+                };
+                break :blk item == .cut and count > 0 and edits.deleteSelected(app.project, index);
+            },
+            .paste => edits.paste(app.project, index, self.clipboard.items) catch |err| blk: {
+                app.fail("Can't paste: {s}", .{@errorName(err)});
+                break :blk false;
+            },
+            .duplicate => edits.duplicate(app.project, index) catch |err| blk: {
+                app.fail("Can't duplicate: {s}", .{@errorName(err)});
+                break :blk false;
+            },
+            .delete => edits.deleteSelected(app.project, index),
+        };
+        if (changed) app.dirty = true;
+    }
+
+    /// Pressing and dragging along the ruler moves the pattern's playhead.
+    fn seeking(self: *Piano, app: *App, layout: Layout) void {
+        const ui = &app.ui;
+        const id: Id = .{ .kind = .ruler, .index = 1 };
+        if (ui.pressed(layout.ruler)) {
+            if (app.project.mode != .pattern) app.setMode(.pattern);
+            ui.active = id;
+            ui.grab_value = -1;
+        }
+        if (!ui.active.eql(id) or !ui.input.left_down) return;
+        const last = app.project.currentPattern().length() - 1;
+        const tick = @min(snap.floor(self.tickAt(layout.grid, ui.input.mouse.x), snaps[self.snap_index].ticks), last);
+        // Only when it moves: holding still mustn't pin the playhead while playing.
+        if (@as(f64, @floatFromInt(tick)) != ui.grab_value) {
+            ui.grab_value = @floatFromInt(tick);
+            app.seek(tick);
+        }
     }
 
     /// The wheel scrolls keys; with Shift, time; with Ctrl it zooms around the mouse.
     fn scrolling(self: *Piano, app: *App, layout: Layout) void {
         const ui = &app.ui;
-        const over_grid = ui.over(layout.grid) or ui.over(layout.velocity);
+        const over_grid = ui.over(layout.grid) or ui.over(layout.velocity) or ui.over(layout.ruler);
         if (over_grid or ui.over(layout.keys)) {
             const in = ui.input;
             if (in.ctrl and over_grid) {
@@ -189,25 +479,40 @@ pub const Piano = struct {
         self.drag = null;
     }
 
-    fn keys(self: *Piano, app: *App, layout: Layout, slot: u8) void {
+    fn keyboardKeys(self: *Piano, app: *App, layout: Layout, slot: u8, color: rl.Color) void {
         const ui = &app.ui;
         if (ui.pressed(layout.keys)) ui.active = .{ .kind = .keys };
         if (ui.active.kind == .keys and ui.input.left_down) self.sound(app, slot, self.keyAt(layout.grid, ui.input.mouse.y));
 
-        ui.pushClip(layout.keys);
+        const area = layout.keys;
+        ui.pushClip(area);
         defer ui.popClip();
+        paint.fill(area, theme.color.key_white);
+        const black_width = @round(area.width * metrics.black_share);
         var key = self.keyAt(layout.grid, layout.grid.y);
         while (true) : (key -= 1) {
             const y = self.yOf(layout.grid, key);
-            if (y > layout.keys.y + layout.keys.height) break;
-            const black = isBlack(key);
+            if (y > area.y + area.height) break;
             const held = if (self.audition) |playing| playing.key == key else false;
-            const color = if (held) theme.color.accent else if (black) theme.color.hover else theme.color.soft;
-            const width: f32 = if (black) metrics.black_key else metrics.white_key;
-            paint.rounded(.{ .x = layout.keys.x, .y = y + 1, .width = width, .height = metrics.key_height - 2 }, theme.radius.small, color);
-            if (key % 12 == 0) {
-                var buffer: [8]u8 = undefined;
-                app.ui.fonts.draw(.caption, noteName(&buffer, key), layout.keys.x + metrics.white_key + theme.space.xs, y + 2, theme.color.soft);
+            if (isBlack(key)) {
+                // Rounded on the right only: the left corners lie outside the clip.
+                const r = theme.radius.small;
+                paint.rounded(.{ .x = area.x - r, .y = y + 1, .width = black_width + r, .height = metrics.key_height - 2 }, r, if (held) color else theme.color.key_black);
+                // Where the two white keys beside it meet.
+                paint.fill(.{ .x = area.x + black_width, .y = y + @round(metrics.key_height / 2.0), .width = area.width - black_width, .height = 1 }, theme.color.key_edge);
+            } else {
+                if (held) paint.fill(.{ .x = area.x, .y = y, .width = area.width, .height = metrics.key_height }, color);
+                // B meets C, and E meets F, without a black key between.
+                if (key % 12 == 0 or key % 12 == 5) paint.fill(.{ .x = area.x, .y = y + metrics.key_height - 1, .width = area.width, .height = 1 }, theme.color.key_edge);
+                if (key % 12 == 0) {
+                    var buffer: [8]u8 = undefined;
+                    ui.fonts.drawIn(.caption, noteName(&buffer, key), .{
+                        .x = area.x,
+                        .y = y,
+                        .width = area.width - theme.space.xs - 2,
+                        .height = metrics.key_height,
+                    }, theme.color.key_name, .right);
+                }
             }
             if (key == 0) break;
         }
@@ -215,77 +520,190 @@ pub const Piano = struct {
 
     fn edit(self: *Piano, app: *App, layout: Layout, index: usize, slot: u8) void {
         const ui = &app.ui;
-        const mouse = ui.input.mouse;
-        const step = snaps[self.snap_index].ticks;
+        const in = ui.input;
+        const grid = layout.grid;
 
-        // The button went up: the note stays where it is.
-        if (!ui.input.left_down and (self.drag != null or ui.active.kind == .keys or self.audition != null)) self.release(app);
-
-        if (ui.pressed(layout.grid)) {
-            const tick = self.tickAt(layout.grid, mouse.x);
-            const key = self.keyAt(layout.grid, mouse.y);
-            if (self.noteAt(app, layout.grid, index, mouse)) |n| {
-                const note = app.project.notes(index)[n];
-                const area = self.noteRect(layout.grid, note);
-                // The right end stretches; short notes keep half of themselves to be moved by.
-                const edge = @min(metrics.resize_edge, area.width / 2);
-                self.drag = if (mouse.x >= area.x + area.width - edge)
-                    .{ .kind = .resize, .note = n }
-                else
-                    .{ .kind = .move, .note = n, .offset = tick - @as(f64, @floatFromInt(note.tick)) };
-                self.last_length = note.length;
-                self.sound(app, slot, note.key);
-                ui.active = .{ .kind = .note };
-            } else {
-                const start = @min(snap.floor(tick, step), max_ticks - self.last_length);
-                if (app.project.addNote(index, .{ .tick = start, .length = self.last_length, .key = key })) |n| {
-                    app.dirty = true;
-                    self.drag = .{ .kind = .move, .note = n, .offset = tick - @as(f64, @floatFromInt(start)) };
-                    self.sound(app, slot, key);
-                    ui.active = .{ .kind = .note };
-                } else |err| app.fail("Can't add a note: {s}", .{@errorName(err)});
-            }
+        // The button went up: a slice cuts, anything else stays where it is.
+        if (!in.left_down and (self.drag != null or ui.active.kind == .keys or self.audition != null)) {
+            if (self.drag) |drag| if (drag == .slice) {
+                const cut = edits.slice(app.project, index, drag.slice.tick, drag.slice.key, self.keyAt(grid, in.mouse.y)) catch |err| blk: {
+                    app.fail("Can't slice: {s}", .{@errorName(err)});
+                    break :blk false;
+                };
+                if (cut) app.dirty = true;
+            };
+            self.release(app);
         }
 
-        if (self.drag) |drag| if (ui.input.left_down and ui.active.kind == .note and drag.note < app.project.notes(index).len) {
-            const note = &app.project.notes(index)[drag.note];
-            const before = note.*;
-            const tick = self.tickAt(layout.grid, mouse.x);
-            switch (drag.kind) {
-                .move => {
-                    // Snapped where it starts, so a grabbed note keeps its place on the grid
-                    // until it has travelled half a step.
-                    const wanted = tick - drag.offset;
-                    const moved = @abs(wanted - @as(f64, @floatFromInt(note.tick)));
-                    if (moved >= @as(f64, @floatFromInt(step)) / 2) note.tick = @min(snap.round(wanted, step), max_ticks - note.length);
-                    note.key = self.keyAt(layout.grid, mouse.y);
-                    if (note.key != before.key) self.sound(app, slot, note.key);
-                },
-                .resize => {
-                    const end = snap.round(tick, step);
-                    const shortest = if (step > 1) step else min_length;
-                    note.length = std.math.clamp(end -| note.tick, shortest, max_ticks - note.tick);
-                    self.last_length = note.length;
-                },
-            }
-            if (!std.meta.eql(before, note.*)) app.dirty = true;
-        };
+        if (ui.pressed(grid)) self.press(app, grid, index, slot);
+        if (self.drag) |drag| if (in.left_down and ui.active.kind == .note) self.dragging(app, grid, index, slot, drag);
 
-        if (ui.input.right_pressed and ui.over(layout.grid)) ui.active = .{ .kind = .erase };
-        if (ui.active.kind == .erase and ui.input.right_down) {
-            var n = app.project.notes(index).len;
-            while (n > 0) {
-                n -= 1;
-                const area = paint.intersect(layout.grid, self.noteRect(layout.grid, app.project.notes(index)[n]));
-                if (!ui.stroked(area)) continue;
-                app.project.removeNote(index, n);
-                self.drag = null;
-                app.dirty = true;
-            }
+        // Right click erases, whatever the tool.
+        if (in.right_pressed and ui.over(grid)) {
+            ui.active = .{ .kind = .erase };
+            self.drag = null;
         }
-        if (ui.over(layout.grid) and ui.active.kind == .none) {
+        if (ui.active.kind == .erase and in.right_down) self.stroke(app, grid, index, .erase);
+
+        if (ui.over(grid) and ui.active.kind == .none) {
             var buffer: [8]u8 = undefined;
-            ui.tooltip("{s}", .{noteName(&buffer, self.keyAt(layout.grid, mouse.y))});
+            ui.tooltip("{s}", .{noteName(&buffer, self.keyAt(grid, in.mouse.y))});
+        }
+    }
+
+    fn press(self: *Piano, app: *App, grid: Rect, index: usize, slot: u8) void {
+        const ui = &app.ui;
+        const in = ui.input;
+        const mouse = in.mouse;
+        const tick = self.tickAt(grid, mouse.x);
+        const key = self.keyAt(grid, mouse.y);
+        const notes = app.project.notes(index);
+        const hit = self.noteAt(app, grid, index, mouse);
+        ui.active = .{ .kind = .note };
+
+        // A box with Ctrl, whatever the tool, and with the select tool off the notes.
+        if (in.ctrl or (self.tool == .select and hit == null)) {
+            if (!in.shift) edits.selectAll(notes, false);
+            self.drag = .{ .box = .{ .from = mouse, .add = in.shift } };
+            return;
+        }
+        switch (self.tool) {
+            .erase => return self.startStroke(app, grid, index, .erase),
+            .mute => return self.startStroke(app, grid, index, if (hit) |n| (if (notes[n].muted) .unmute else .mute) else .mute),
+            .slice => {
+                self.drag = .{ .slice = .{ .tick = snap.round(tick, self.snapTicks()), .key = key } };
+                return;
+            },
+            .draw, .paint, .select => {},
+        }
+
+        if (hit) |n| {
+            if (self.tool == .select) {
+                // Shift adds to the selection, or takes a selected note out of it.
+                if (in.shift and notes[n].selected) {
+                    notes[n].selected = false;
+                    self.drag = null;
+                    ui.active = .none;
+                    return;
+                }
+                if (!notes[n].selected and !in.shift) edits.selectAll(notes, false);
+                notes[n].selected = true;
+            }
+            const note = notes[n];
+            const area = self.noteRect(grid, note);
+            // The right end stretches; short notes keep half of themselves to be moved by.
+            const edge = @min(metrics.resize_edge, area.width / 2);
+            self.drag = if (mouse.x >= area.x + area.width - edge)
+                .{ .resize = .{ .note = n, .group = note.selected } }
+            else
+                .{ .move = .{ .note = n, .group = note.selected, .offset = tick - @as(f64, @floatFromInt(note.tick)), .tick = note.tick, .key = note.key } };
+            self.last_length = note.length;
+            self.sound(app, slot, note.key);
+            return;
+        }
+
+        // Off the notes, the draw and paint tools make one.
+        edits.selectAll(notes, false);
+        const start = @min(snap.floor(tick, self.snapTicks()), max_ticks - self.last_length);
+        const n = app.project.addNote(index, .{ .tick = start, .length = self.last_length, .key = key }) catch |err| {
+            app.fail("Can't add a note: {s}", .{@errorName(err)});
+            ui.active = .none;
+            return;
+        };
+        app.dirty = true;
+        self.sound(app, slot, key);
+        self.drag = if (self.tool == .paint)
+            .{ .paint = .{ .next = start + self.last_length } }
+        else
+            .{ .move = .{ .note = n, .group = false, .offset = tick - @as(f64, @floatFromInt(start)), .tick = start, .key = key } };
+    }
+
+    fn dragging(self: *Piano, app: *App, grid: Rect, index: usize, slot: u8, drag: Drag) void {
+        const mouse = app.ui.input.mouse;
+        const step = self.snapTicks();
+        const notes = app.project.notes(index);
+        const tick = self.tickAt(grid, mouse.x);
+        switch (drag) {
+            .move => |grab| {
+                if (grab.note >= notes.len) return;
+                const note = notes[grab.note];
+                // Snapped where it starts, so a grabbed note keeps its place on the grid until it
+                // has travelled half a step.
+                const wanted = tick - grab.offset;
+                const at = if (@abs(wanted - @as(f64, @floatFromInt(note.tick))) >= @as(f64, @floatFromInt(step)) / 2) snap.round(wanted, step) else note.tick;
+                const ticks = @as(i64, at) - grab.tick;
+                const keys = @as(i32, self.keyAt(grid, mouse.y)) - grab.key;
+                const only: ?usize = if (grab.group) null else grab.note;
+                if (!edits.shift(notes, only, ticks - grab.ticks, keys - grab.keys)) return;
+                var moved = grab;
+                moved.ticks = @as(i64, notes[grab.note].tick) - grab.tick;
+                moved.keys = @as(i32, notes[grab.note].key) - grab.key;
+                self.drag = .{ .move = moved };
+                app.dirty = true;
+                if (moved.keys != grab.keys) self.sound(app, slot, notes[grab.note].key);
+            },
+            .resize => |grab| {
+                if (grab.note >= notes.len) return;
+                const note = notes[grab.note];
+                const shortest = if (step > 1) step else min_length;
+                const length = std.math.clamp(snap.round(tick, step) -| note.tick, shortest, max_ticks - note.tick);
+                if (length == note.length) return;
+                const by = @as(i64, length) - note.length;
+                for (notes, 0..) |*other, i| {
+                    if (i != grab.note and !(grab.group and other.selected)) continue;
+                    other.length = @intCast(std.math.clamp(@as(i64, other.length) + by, shortest, max_ticks - other.tick));
+                    // Stretched, a step becomes a note that ends.
+                    other.one_shot = false;
+                }
+                self.last_length = length;
+                app.dirty = true;
+            },
+            .paint => |row| {
+                const at = snap.floor(tick, step);
+                if (at < row.next or at + self.last_length > max_ticks) return;
+                const key = self.keyAt(grid, mouse.y);
+                _ = app.project.addNote(index, .{ .tick = at, .length = self.last_length, .key = key }) catch return;
+                self.drag = .{ .paint = .{ .next = at + self.last_length } };
+                self.sound(app, slot, key);
+                app.dirty = true;
+            },
+            .box => |box| {
+                const area = boxRect(box.from, mouse);
+                for (notes) |*note| {
+                    if (rl.checkCollisionRecs(area, self.noteRect(grid, note.*))) note.selected = true else if (!box.add) note.selected = false;
+                }
+            },
+            .stroke => |action| self.stroke(app, grid, index, action),
+            .slice => {},
+        }
+    }
+
+    fn boxRect(a: rl.Vector2, b: rl.Vector2) Rect {
+        return .{ .x = @min(a.x, b.x), .y = @min(a.y, b.y), .width = @abs(a.x - b.x), .height = @abs(a.y - b.y) };
+    }
+
+    fn startStroke(self: *Piano, app: *App, grid: Rect, index: usize, action: Stroke) void {
+        self.drag = .{ .stroke = action };
+        self.stroke(app, grid, index, action);
+    }
+
+    /// Erases, mutes or unmutes the notes the held button's stroke passes this frame.
+    fn stroke(self: *const Piano, app: *App, grid: Rect, index: usize, action: Stroke) void {
+        const ui = &app.ui;
+        var n = app.project.notes(index).len;
+        while (n > 0) {
+            n -= 1;
+            const note = &app.project.notes(index)[n];
+            if (!ui.stroked(paint.intersect(grid, self.noteRect(grid, note.*)))) continue;
+            switch (action) {
+                .erase => app.project.removeNote(index, n),
+                .mute, .unmute => {
+                    const muted = action == .mute;
+                    if (note.muted == muted) continue;
+                    note.muted = muted;
+                },
+            }
+            app.dirty = true;
         }
     }
 
@@ -309,7 +727,10 @@ pub const Piano = struct {
         const mouse = ui.input.mouse;
         const from = if (ui.input.left_pressed) mouse.x else ui.last_mouse.x;
         const level = std.math.clamp((lane.y + lane.height - mouse.y) / lane.height, 0.01, 1);
+        // With a selection, only the selected notes.
+        const only_selected = edits.anySelected(app.project.notes(index));
         for (app.project.notes(index)) |*note| {
+            if (only_selected and !note.selected) continue;
             const x = self.xOf(layout.grid, note.tick);
             if (x < @min(from, mouse.x) - metrics.velocity_reach or x > @max(from, mouse.x) + metrics.velocity_reach) continue;
             if (note.velocity != level) app.dirty = true;
@@ -329,11 +750,14 @@ pub const Piano = struct {
             if (!isBlack(key)) {
                 paint.fill(.{ .x = grid.x, .y = y, .width = grid.width, .height = metrics.key_height }, paint.faded(theme.color.text, theme.opacity.lane));
             }
+            if (key % 12 == 0) {
+                paint.fill(.{ .x = grid.x, .y = y + metrics.key_height - 1, .width = grid.width, .height = 1 }, paint.faded(theme.color.text, theme.opacity.octave));
+            }
             if (key == 0) break;
         }
         ui.popClip();
 
-        const both: Rect = .{ .x = grid.x, .y = grid.y, .width = grid.width, .height = layout.velocity.y + layout.velocity.height - grid.y };
+        const both: Rect = .{ .x = grid.x, .y = grid.y, .width = grid.width, .height = grid.height };
         ui.pushClip(both);
         defer ui.popClip();
         // Beats, and the snap's own lines where they are far enough apart to tell.
@@ -362,13 +786,16 @@ pub const Piano = struct {
         const ui = &app.ui;
         const grid = layout.grid;
         const lane = layout.velocity;
-        ui.fonts.draw(.label, "Vel", layout.keys.x + theme.space.xs, lane.y, theme.color.soft);
-        paint.fill(.{ .x = lane.x, .y = lane.y + lane.height - 1, .width = lane.width, .height = 1 }, theme.color.line);
-
+        const mouse = ui.input.mouse;
         ui.pushClip(grid);
         for (app.project.notes(index)) |note| {
             const area = self.noteRect(grid, note);
-            paint.rounded(area, theme.radius.small, color);
+            if (note.selected) {
+                const ring = metrics.ring;
+                paint.outline(.{ .x = area.x - ring, .y = area.y - ring, .width = area.width + 2 * ring, .height = area.height + 2 * ring }, theme.radius.small + ring, ring, theme.color.accent);
+            }
+            // A muted note is only its outline.
+            if (note.muted) paint.outline(area, theme.radius.small, metrics.muted_line, color) else paint.rounded(area, theme.radius.small, color);
             if (area.width >= metrics.named_width) {
                 var buffer: [8]u8 = undefined;
                 ui.fonts.drawIn(.caption, noteName(&buffer, note.key), .{
@@ -376,26 +803,99 @@ pub const Piano = struct {
                     .y = area.y,
                     .width = area.width - theme.space.xs,
                     .height = area.height,
-                }, theme.color.widget, .left);
+                }, if (note.muted) color else theme.color.widget, .left);
             }
         }
-        if (app.playing and app.project.mode == .pattern) {
-            const x = grid.x + @as(f32, @floatCast(app.tick / ppq)) * self.beat_width - self.scroll_x;
-            paint.fill(.{ .x = x, .y = grid.y, .width = metrics.playhead, .height = grid.height }, theme.color.accent);
+        if (self.drag) |drag| switch (drag) {
+            .box => |box| {
+                const area = boxRect(box.from, mouse);
+                paint.fill(area, paint.faded(theme.color.accent, theme.opacity.box));
+                paint.outline(area, 0, 1, paint.faded(theme.color.accent, theme.opacity.box_edge));
+            },
+            .slice => |cut| {
+                const key = self.keyAt(grid, mouse.y);
+                const top = self.yOf(grid, @max(key, cut.key));
+                const bottom = self.yOf(grid, @min(key, cut.key)) + metrics.key_height;
+                paint.fill(.{ .x = self.xOf(grid, cut.tick) - metrics.slice_line / 2.0, .y = top, .width = metrics.slice_line, .height = bottom - top }, theme.color.accent);
+            },
+            else => {},
+        };
+        if (app.project.mode == .pattern) {
+            const x = self.playheadX(app, grid);
+            paint.fill(.{ .x = x - metrics.playhead / 2.0, .y = grid.y, .width = metrics.playhead, .height = grid.height }, theme.color.accent);
         }
         ui.popClip();
 
+        if (!self.lane_open) return;
+        paint.fill(.{ .x = lane.x, .y = lane.y + lane.height - 1, .width = lane.width, .height = 1 }, theme.color.line);
+
         // Stems may stick out of the lane by their dot.
-        const stems: Rect = .{ .x = lane.x, .y = lane.y - metrics.velocity_dot, .width = lane.width, .height = lane.height + metrics.velocity_dot };
+        const stems: Rect = .{ .x = lane.x, .y = lane.y - metrics.velocity_dot - metrics.ring, .width = lane.width, .height = lane.height + metrics.velocity_dot + metrics.ring };
         ui.pushClip(stems);
         defer ui.popClip();
         for (app.project.notes(index)) |note| {
             const x = self.xOf(grid, note.tick) + metrics.velocity_dot;
             const height = note.velocity * (lane.height - metrics.velocity_dot);
             const top = lane.y + lane.height - height;
-            paint.fill(.{ .x = x - metrics.velocity_stem / 2.0, .y = top, .width = metrics.velocity_stem, .height = height }, color);
-            paint.circle(x, top, metrics.velocity_dot, color);
+            const shade = if (note.muted) paint.faded(color, theme.opacity.muted) else color;
+            paint.fill(.{ .x = x - metrics.velocity_stem / 2.0, .y = top, .width = metrics.velocity_stem, .height = height }, shade);
+            if (note.selected) paint.circle(x, top, metrics.velocity_dot + metrics.ring, theme.color.accent);
+            paint.circle(x, top, metrics.velocity_dot, shade);
         }
+    }
+
+    fn playheadX(self: *const Piano, app: *const App, grid: Rect) f32 {
+        return @round(grid.x + @as(f32, @floatCast(app.tick / ppq)) * self.beat_width - self.scroll_x);
+    }
+
+    /// Bar numbers and beats over the grid, and the playhead's head.
+    fn drawRuler(self: *const Piano, app: *App, layout: Layout) void {
+        const ui = &app.ui;
+        const ruler = layout.ruler;
+        ui.pushClip(ruler);
+        defer ui.popClip();
+        const bottom = ruler.y + ruler.height;
+        paint.fill(.{ .x = ruler.x, .y = bottom - 1, .width = ruler.width, .height = 1 }, theme.color.hover);
+        var tick = snap.floor(self.tickAt(layout.grid, ruler.x), ppq);
+        while (self.xOf(layout.grid, tick) <= ruler.x + ruler.width) : (tick += ppq) {
+            const x = @round(self.xOf(layout.grid, tick));
+            if (tick % bar_ticks == 0) {
+                paint.fill(.{ .x = x, .y = ruler.y + theme.space.xs, .width = 1, .height = ruler.height - theme.space.xs }, theme.color.hover);
+                var buffer: [12]u8 = undefined;
+                ui.fonts.drawIn(.label, text.format(&buffer, "{d}", .{tick / bar_ticks + 1}), .{
+                    .x = x + theme.space.xs + 1,
+                    .y = ruler.y + theme.space.xs,
+                    .width = self.beat_width * 4,
+                    .height = ruler.height - theme.space.xs - metrics.ruler_tick,
+                }, theme.color.soft, .left);
+            } else {
+                paint.fill(.{ .x = x, .y = bottom - metrics.ruler_tick, .width = 1, .height = metrics.ruler_tick }, theme.color.hover);
+            }
+        }
+        if (app.project.mode != .pattern) return;
+        const x = self.playheadX(app, layout.grid);
+        const half = metrics.head_width / 2.0;
+        rl.drawTriangle(.{ .x = x - half, .y = bottom - metrics.head_height }, .{ .x = x, .y = bottom }, .{ .x = x + half, .y = bottom - metrics.head_height }, theme.color.accent);
+    }
+
+    /// The lane's fold button and name, and a line to the right edge.
+    fn drawLaneBar(self: *const Piano, app: *App, layout: Layout) void {
+        const ui = &app.ui;
+        const toggle = layout.laneToggle();
+        _ = button.frame(ui, toggle, .ghost);
+        const chevron: Rect = .{
+            .x = toggle.x + (metrics.lane_toggle - metrics.lane_chevron) / 2,
+            .y = toggle.y + (toggle.height - metrics.lane_chevron) / 2,
+            .width = metrics.lane_chevron,
+            .height = metrics.lane_chevron,
+        };
+        icons.draw(if (self.lane_open) .down else .next, chevron, theme.color.soft);
+        const label: Rect = .{ .x = toggle.x + metrics.lane_toggle, .y = toggle.y, .width = toggle.width - metrics.lane_toggle, .height = toggle.height };
+        ui.fonts.drawIn(.strong, "Velocity", label, theme.color.text, .left);
+        if (ui.over(toggle)) ui.tooltip("{s}", .{if (self.lane_open) "Fold the lane away" else "Show the lane"});
+        const right = layout.lane_bar.x + layout.lane_bar.width;
+        const from = toggle.x + toggle.width + theme.space.s;
+        paint.fill(.{ .x = from, .y = toggle.y + toggle.height / 2, .width = right - from, .height = 1 }, theme.color.line);
     }
 
     fn isBlack(key: u8) bool {

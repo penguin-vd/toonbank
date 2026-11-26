@@ -139,11 +139,6 @@ pub const Browser = struct {
         self.* = undefined;
     }
 
-    /// Reads the folder shown again.
-    pub fn refresh(self: *Browser) void {
-        self.read();
-    }
-
     /// The file being dragged, for the label that follows the mouse.
     pub fn draggedName(self: *const Browser) ?[:0]const u8 {
         return if (self.dragging) self.entries[self.held.?].name else null;

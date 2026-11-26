@@ -28,6 +28,12 @@ pub const Palette = struct {
     warn: Color,
     alert: Color,
     shadow: Color,
+    /// The piano roll's keyboard.
+    key_white: Color,
+    key_black: Color,
+    /// Between white keys, and C's name on its key.
+    key_edge: Color,
+    key_name: Color,
     channels: [6]Color,
 };
 
@@ -45,6 +51,10 @@ pub const mono: Palette = .{
     .warn = hex(0xe5c15a),
     .alert = hex(0xf0685c),
     .shadow = hex(0x000000),
+    .key_white = hex(0xc9c9c9),
+    .key_black = hex(0x161616),
+    .key_edge = hex(0x8c8c8c),
+    .key_name = hex(0x4a4a4a),
     .channels = .{
         hex(0xe0918a), // coral
         hex(0xd6b273), // amber
@@ -76,6 +86,12 @@ pub const opacity = struct {
     pub const shadow = 0.09;
     /// The lanes of white keys in the piano roll.
     pub const lane = 0.025;
+    /// The line under each octave's C in the piano roll.
+    pub const octave = 0.06;
+    /// Inside the selection box.
+    pub const box = 0.06;
+    /// Its edge.
+    pub const box_edge = 0.6;
     /// Grid lines finer than a bar.
     pub const faint = 0.45;
     /// Over what lies past a pattern's end.
@@ -272,16 +288,43 @@ pub const playlist = struct {
 };
 
 pub const piano = struct {
-    pub const default_width = 900;
-    pub const default_height = 460;
-    pub const min_width = 520;
-    pub const min_height = 260;
+    pub const default_width = 960;
+    pub const default_height = 520;
+    pub const min_width = 680;
+    pub const min_height = 300;
     pub const pad = space.s + 2;
-    pub const keys_width = 58;
-    pub const key_height = 18;
-    pub const white_key = 28;
-    pub const black_key = 18;
-    pub const velocity_height = 70;
+    /// The keyboard, and the gap between it and the grid.
+    pub const keys_width = 56;
+    pub const keys_gap = space.s;
+    pub const key_height = 22;
+    /// A black key's length, as a part of a white one's.
+    pub const black_share = 0.6;
+    /// Between a note and its row's edges.
+    pub const note_inset = 2;
+    pub const ruler_height = 24;
+    pub const ruler_tick = 5;
+    /// The playhead's head on the ruler.
+    pub const head_width = 12;
+    pub const head_height = 8;
+    /// The bar that names the lane and folds it.
+    pub const lane_bar = 30;
+    pub const lane_toggle = 24;
+    pub const lane_toggle_width = 96;
+    pub const lane_chevron = 10;
+    pub const channel_width = 140;
+    pub const tool = 28;
+    pub const tool_gap = 2;
+    pub const tool_icon = 14;
+    pub const edit_width = 70;
+    /// The pattern's name shows in the title bar only with this much room.
+    pub const pattern_min = 56;
+    /// The selection's ring, outside the note.
+    pub const ring = 1.5;
+    /// A muted note's outline.
+    pub const muted_line = 1.5;
+    /// The slice tool's line.
+    pub const slice_line = 2;
+    pub const velocity_height = 72;
     pub const velocity_stem = 2;
     pub const velocity_dot = 4;
     /// How near a stem the mouse must pass to set it.
@@ -330,6 +373,19 @@ pub const tooltip = struct {
     pub const pad = space.s;
     pub const height = 24;
     pub const offset = 14;
+};
+
+pub const dropdown = struct {
+    pub const height = 28;
+    pub const width = 150;
+    /// For lists with shortcuts beside their items.
+    pub const wide = 190;
+    pub const row_height = 26;
+    pub const pad = space.xs;
+    pub const gap = space.xs;
+    pub const text_pad = space.s + 2;
+    pub const caption_gap = 6;
+    pub const chevron = 8;
 };
 
 pub const dialog = struct {

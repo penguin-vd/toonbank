@@ -3,7 +3,7 @@
 const rl = @import("raylib");
 
 /// A shortcut with Ctrl.
-pub const Command = enum { new, open, save, save_as, undo, redo };
+pub const Command = enum { new, open, save, save_as, undo, redo, select_all, cut, copy, paste, duplicate };
 
 pub const Input = struct {
     mouse: rl.Vector2 = .{ .x = -1, .y = -1 },
@@ -23,6 +23,8 @@ pub const Input = struct {
     backspace: bool = false,
     escape: bool = false,
     enter: bool = false,
+    /// An arrow key, pressed or repeating.
+    arrow: ?enum { left, right, up, down } = null,
     command: ?Command = null,
     /// Characters typed this frame.
     typed: [16]u21 = undefined,
@@ -50,6 +52,7 @@ pub const Input = struct {
             .backspace = rl.isKeyPressed(.backspace) or rl.isKeyPressedRepeat(.backspace),
             .escape = rl.isKeyPressed(.escape),
             .enter = rl.isKeyPressed(.enter),
+            .arrow = readArrow(),
             .time = rl.getTime(),
             .dt = rl.getFrameTime(),
         };
@@ -63,7 +66,20 @@ pub const Input = struct {
         return self;
     }
 
+    fn readArrow() @FieldType(Input, "arrow") {
+        const keys = [_]struct { rl.KeyboardKey, @typeInfo(@FieldType(Input, "arrow")).optional.child }{
+            .{ .left, .left }, .{ .right, .right }, .{ .up, .up }, .{ .down, .down },
+        };
+        for (keys) |pair| if (rl.isKeyPressed(pair[0]) or rl.isKeyPressedRepeat(pair[0])) return pair[1];
+        return null;
+    }
+
     fn shortcut(shift: bool) ?Command {
+        if (rl.isKeyPressed(.a)) return .select_all;
+        if (rl.isKeyPressed(.x)) return .cut;
+        if (rl.isKeyPressed(.c)) return .copy;
+        if (rl.isKeyPressed(.v)) return .paste;
+        if (rl.isKeyPressed(.b) or rl.isKeyPressedRepeat(.b)) return .duplicate;
         if (rl.isKeyPressed(.s)) return if (shift) .save_as else .save;
         if (rl.isKeyPressed(.o)) return .open;
         if (rl.isKeyPressed(.n)) return .new;

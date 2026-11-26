@@ -1,11 +1,12 @@
 //! The widgets: which are open, where, and in what order. The browser is a fixed panel down the
-//! left. The others float: each opens on top, in the middle of the room beside the browser, at its
-//! default size. Where it is moved or resized to lasts until it is closed.
+//! left, always open. The others float: each opens on top, in the middle of the room beside the
+//! browser, at its default size. Where it is moved or resized to lasts until it is closed.
 
 const std = @import("std");
 const rl = @import("raylib");
 const theme = @import("theme.zig");
 const window = @import("components/window.zig");
+const piano = @import("views/piano.zig");
 const Ui = @import("ui.zig").Ui;
 
 const Rect = rl.Rectangle;
@@ -26,7 +27,7 @@ pub const WindowId = enum {
         };
     }
 
-    /// A fixed one stays in its place, under the floating ones.
+    /// A fixed one stays in its place, under the floating ones, and is always open.
     pub fn fixed(self: WindowId) bool {
         return self == .browser;
     }
@@ -49,21 +50,26 @@ pub const WindowId = enum {
         };
     }
 
-    /// Whether its title bar holds controls of its own.
-    fn hasControls(self: WindowId) bool {
-        return self == .playlist or self == .piano;
+    /// Whether `point` is on a control of its own in its title bar, where a press doesn't move it.
+    fn onControl(self: WindowId, at: Rect, point: rl.Vector2) bool {
+        return switch (self) {
+            .playlist => rl.checkCollisionPointRec(point, window.controls(at)),
+            .piano => rl.checkCollisionPointRec(point, piano.Bar.init(at).controls()) or
+                rl.checkCollisionPointRec(point, window.controls(at)),
+            .browser, .channels => false,
+        };
     }
 };
 
 const count = std.enums.values(WindowId).len;
 
+/// The widgets that open and close, in the dock's order.
+pub const floating = [_]WindowId{ .channels, .playlist, .piano };
+
 pub const Window = struct {
     open: bool = false,
     /// Where the user put it. Null is the middle, at the default size.
     placed: ?Rect = null,
-    /// Whether the browser was open when this opened: its middle is the room beside it. Kept, so
-    /// opening or closing the browser moves nothing.
-    beside_browser: bool = true,
 };
 
 const Grab = struct {
@@ -90,7 +96,7 @@ pub const Desktop = struct {
     pub fn rect(self: *const Desktop, id: WindowId, area: Rect) Rect {
         if (id.fixed()) return panel(area);
         const w = self.windows.get(id);
-        const wanted = w.placed orelse centred(id, if (w.beside_browser) besidePanel(area) else area);
+        const wanted = w.placed orelse centred(id, besidePanel(area));
         const min = id.minSize();
         const width = std.math.clamp(wanted.width, min.x, @max(min.x, area.width));
         const height = std.math.clamp(wanted.height, min.y, @max(min.y, area.height));
@@ -136,13 +142,15 @@ pub const Desktop = struct {
     }
 
     pub fn close(self: *Desktop, id: WindowId) void {
+        if (id.fixed()) return;
         self.windows.getPtr(id).open = false;
     }
 
     /// Opens a closed widget on top, or closes an open one.
     pub fn toggle(self: *Desktop, id: WindowId) void {
+        if (id.fixed()) return;
         if (self.isOpen(id)) return self.close(id);
-        self.windows.set(id, .{ .open = true, .beside_browser = self.isOpen(.browser) });
+        self.windows.set(id, .{ .open = true });
         self.raise(id);
     }
 
@@ -221,7 +229,7 @@ pub const Desktop = struct {
         const kind: @FieldType(Grab, "kind") = if (on(mouse, window.resizeGrip(at)))
             .resize
         else if (on(mouse, window.titleBar(at)) and !on(mouse, window.closeButton(at)) and
-            !(id.hasControls() and on(mouse, window.controls(at))))
+            !id.onControl(at, mouse))
             .move
         else
             return;

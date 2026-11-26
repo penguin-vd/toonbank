@@ -19,6 +19,7 @@ const channels = @import("ui/views/channels.zig");
 const playlist = @import("ui/views/playlist.zig");
 const piano = @import("ui/views/piano.zig");
 const dialogs = @import("ui/dialogs.zig");
+const dropdown = @import("ui/components/dropdown.zig");
 
 const Rect = rl.Rectangle;
 const WindowId = desktop.WindowId;
@@ -226,7 +227,7 @@ const Probe = struct {
     }
 
     fn roll(self: *Probe) piano.Layout {
-        return .init(self.content(.piano));
+        return .init(self.content(.piano), self.app.piano.lane_open);
     }
 
     /// A point on the piano roll, just into `tick` on `key`'s row.
@@ -398,7 +399,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     p.click(window.closeButton(p.rect(.channels)));
     p.frames(1);
     try expect(!p.app.desktop.isOpen(.channels), "the close button closes");
-    p.click(bar.switches[@backingInt(WindowId.channels)]);
+    p.click(bar.switchOf(.channels));
     p.frames(1);
     try expect(p.app.desktop.isOpen(.channels), "and the dock opens it again");
 
@@ -577,6 +578,16 @@ fn saving(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:
     try expect(p.app.message_is_error and p.app.message_len > 0, "and it is reported");
     p.app.message_len = 0;
 
+    // The next start opens it again.
+    {
+        var other: core.project.Project = try .init(project.gpa);
+        defer other.deinit();
+        var next: App = try .init(project.gpa, p.io, p.app.engine, &other, settings);
+        defer next.deinit();
+        try expect(next.reopenLast() and std.mem.eql(u8, next.projectName(), "demo"), "the last project opens at the next start");
+        next.loader.forget();
+    }
+
     // Quitting.
     p.app.request(.quit);
     try expect(p.app.quit, "nothing to save: quit at once");
@@ -597,7 +608,6 @@ fn remembering(gpa: std.mem.Allocator, p: *Probe) !void {
     p.pause();
     p.app.toggleWidget(.playlist);
     p.app.toggleWidget(.channels);
-    p.app.toggleWidget(.browser);
     p.frames(1);
 
     var project: core.project.Project = try .init(gpa);
@@ -640,13 +650,11 @@ fn openings(p: *Probe, bar: dock.Layout) !void {
     p.drag(corner, .{ .x = corner.x + 60, .y = corner.y - 60 }, .left);
     try expect(std.meta.eql(p.rect(.browser), panel), "the browser can't be moved or resized");
     p.click(window.closeButton(panel));
+    p.app.toggleWidget(.browser);
     p.frames(1);
-    try expect(!p.app.desktop.isOpen(.browser) and std.meta.eql(p.rect(.channels), channels_at_start), "closing it moves nothing");
-    p.click(bar.switches[@backingInt(WindowId.browser)]);
-    p.frames(1);
-    try expect(p.app.desktop.isOpen(.browser) and std.meta.eql(p.rect(.channels), channels_at_start), "nor does opening it");
+    try expect(p.app.desktop.isOpen(.browser), "nor closed");
 
-    const toggle = bar.switches[@backingInt(WindowId.playlist)];
+    const toggle = bar.switchOf(.playlist);
     p.click(toggle);
     const first = p.rect(.playlist);
     try expect(p.app.desktop.front() == .playlist and centredIn(first, beside), "a widget opens on top, in the middle");
@@ -659,12 +667,6 @@ fn openings(p: *Probe, bar: dock.Layout) !void {
     try expect(std.meta.eql(p.rect(.channels), channels_at_start), "closing one leaves the others alone");
     p.click(toggle);
     try expect(std.meta.eql(p.rect(.playlist), first), "and opening it again starts from the middle");
-
-    // Without the browser, the middle is the whole window's.
-    p.click(window.closeButton(panel));
-    p.click(bar.switches[@backingInt(WindowId.piano)]);
-    p.frames(1);
-    try expect(centredIn(p.rect(.piano), area), "the whole window's middle while the browser is closed");
 }
 
 fn centredIn(r: Rect, area: Rect) bool {
@@ -717,6 +719,13 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.frames(2);
     try expect(p.app.desktop.front() == .piano and p.app.selected == 0, "a channel's button opens it on that channel");
 
+    // The channel's steps are notes on C5 here; erasing them clears the steps.
+    const steps_shown = project.notes(0).len;
+    try expect(steps_shown > 0 and project.notes(0)[0].one_shot and project.notes(0)[0].key == 60, "steps are one-shot notes on C5");
+    p.pause();
+    p.drag(p.onKey(0, 60), p.onKey(4 * ppq - 10, 60), .right);
+    try expect(project.notes(0).len == 0 and !project.step(0, 0), "erasing them in the piano roll clears the steps");
+
     // Drawing, moving, stretching, velocity and erasing.
     p.pause();
     p.peak = 0;
@@ -728,15 +737,15 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     try expect(p.peak > 0, "and sounds it");
     p.frame(.{ .left_released = true });
     p.pause();
-    p.drag(p.onKey(ppq, 62), p.onKey(3 * ppq, 65), .left);
-    try expect(project.notes(0)[0].tick == 3 * ppq and project.notes(0)[0].key == 65, "a note moves in time and pitch");
+    p.drag(p.onKey(ppq, 62), p.onKey(3 * ppq, 64), .left);
+    try expect(project.notes(0)[0].tick == 3 * ppq and project.notes(0)[0].key == 64, "a note moves in time and pitch");
     p.pause();
-    const note_end = p.onKey(3 * ppq + ppq / 4, 65);
-    p.drag(.{ .x = note_end.x - 5, .y = note_end.y }, .{ .x = p.onKey(4 * ppq, 65).x - 2, .y = note_end.y }, .left);
+    const note_end = p.onKey(3 * ppq + ppq / 4, 64);
+    p.drag(.{ .x = note_end.x - 5, .y = note_end.y }, .{ .x = p.onKey(4 * ppq, 64).x - 2, .y = note_end.y }, .left);
     try expect(project.notes(0)[0].length == ppq, "a note stretches by its right end");
     const lane = p.roll().velocity;
     p.pause();
-    p.clickAt(.{ .x = p.onKey(3 * ppq, 65).x + 2, .y = lane.y + lane.height * 0.75 });
+    p.clickAt(.{ .x = p.onKey(3 * ppq, 64).x + 2, .y = lane.y + lane.height * 0.75 });
     try expect(@abs(project.notes(0)[0].velocity - 0.25) < 0.02, "the lane below sets velocity");
     p.clickAt(p.onKey(bar_ticks, 60));
     try expect(project.currentPattern().length() == 2 * bar_ticks, "a note past the bar lengthens the pattern");
@@ -748,6 +757,57 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     const scrolled = p.app.piano.scroll_y;
     p.wheel(p.roll().grid, 2);
     try expect(p.app.piano.scroll_y < scrolled, "the wheel scrolls the keys");
+
+    // The title bar moves the widget beside its controls, not on them.
+    p.pause();
+    const before = p.rect(.piano);
+    const tool_at = paint.middleOf(piano.Bar.init(before).tools[0]);
+    p.drag(tool_at, .{ .x = tool_at.x - 30, .y = tool_at.y + 20 }, .left);
+    try expect(std.meta.eql(p.rect(.piano), before), "a press on a tool doesn't move the piano roll");
+    p.pause();
+    const gap: rl.Vector2 = .{ .x = piano.Bar.init(before).pattern.x + piano.Bar.init(before).pattern.width - 4, .y = before.y + 10 };
+    p.drag(gap, .{ .x = gap.x - 30, .y = gap.y + 20 }, .left);
+    try expect(p.rect(.piano).x == before.x - 30, "but the rest of its title bar does");
+    p.app.desktop.windows.getPtr(.piano).placed = before;
+    p.app.piano.tool = .draw;
+
+    // The snap and channel dropdowns, the ruler and the folding lane.
+    p.pause();
+    const snap_at = p.app.piano.snapButton(&p.app.ui, p.rect(.piano));
+    p.click(snap_at);
+    try expect(p.app.dropdownOpen(.piano_snap), "the snap button opens its list");
+    const snap_list = p.app.dialog.dropdown.rect(width, height);
+    p.click(dropdown.List.row(snap_list, 2));
+    p.frames(1);
+    try expect(p.app.piano.snap_index == 2 and p.app.dialog == .none, "a pick from the list sets the snap");
+    p.click(snap_at);
+    p.clickAt(.{ .x = 2, .y = 2 });
+    p.frames(1);
+    try expect(p.app.dialog == .none and p.app.piano.snap_index == 2, "a click elsewhere closes the list");
+    p.app.piano.snap_index = 4;
+    p.pause();
+    p.click(piano.Bar.init(p.rect(.piano)).channel);
+    try expect(p.app.dropdownOpen(.piano_channel), "the channel button opens its list");
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 1));
+    p.frames(1);
+    try expect(p.app.selected == 1, "a pick switches channel");
+    p.pause();
+    p.click(piano.Bar.init(p.rect(.piano)).channel);
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 0));
+    p.frames(1);
+    try expect(p.app.selected == 0, "and back");
+    p.pause();
+    const ruler = p.roll().ruler;
+    p.clickAt(.{ .x = p.app.piano.xOf(p.roll().grid, 2 * ppq + ppq / 8), .y = ruler.y + ruler.height / 2 });
+    p.frames(3);
+    try expect(p.app.tick >= 2 * ppq and p.app.tick < 2 * ppq + ppq / 4, "a click on the ruler moves the playhead, on the snap");
+    p.pause();
+    const grid_before = p.roll().grid.height;
+    p.click(p.roll().laneToggle());
+    try expect(!p.app.piano.lane_open and p.roll().grid.height > grid_before, "the lane folds away and the grid grows");
+    p.click(p.roll().laneToggle());
+    try expect(p.app.piano.lane_open, "and comes back");
+    try pianoTools(p, project);
     p.click(window.closeButton(p.rect(.piano)));
 
     // Song mode plays the playlist, and the ruler seeks in it.
@@ -766,6 +826,101 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.click(bar.mode);
     p.frames(2);
     try expect(project.mode == .pattern, "and back to the pattern");
+}
+
+/// The piano roll's tools, selection, clipboard and keys, on channel 0.
+fn pianoTools(p: *Probe, project: *core.project.Project) !void {
+    const notes = struct {
+        fn count(pr: *core.project.Project, what: enum { all, selected, muted }) usize {
+            var n: usize = 0;
+            for (pr.notes(0)) |note| n += @intFromBool(switch (what) {
+                .all => true,
+                .selected => note.selected,
+                .muted => note.muted,
+            });
+            return n;
+        }
+    };
+    const bar_of = struct {
+        fn tool(pr: *Probe, which: piano.Tool) Rect {
+            return piano.Bar.init(pr.rect(.piano)).tools[@backingInt(which)];
+        }
+    };
+    // Room for the rows used here, even in the smallest window.
+    p.click(p.roll().laneToggle());
+    p.app.piano.centred = false;
+    p.pause();
+    p.frame(.{ .command = .select_all });
+    p.frame(.{ .delete = true });
+    try expect(project.notes(0).len == 0, "Ctrl+A and Delete clear the piano roll");
+
+    p.app.piano.last_length = ppq / 4;
+    for ([_]u8{ 57, 59, 61 }, 0..) |key, i| {
+        p.pause();
+        p.clickAt(p.onKey(@intCast(i * ppq), key));
+    }
+    try expect(notes.count(project, .all) == 3, "the draw tool draws");
+
+    p.click(bar_of.tool(p, .paint));
+    try expect(p.app.piano.tool == .paint, "a tool button picks its tool");
+    p.pause();
+    p.drag(p.onKey(0, 64), p.onKey(2 * ppq, 64), .left);
+    try expect(notes.count(project, .all) >= 5, "the paint tool lays a row of notes");
+    p.click(bar_of.tool(p, .erase));
+    p.pause();
+    p.drag(p.onKey(0, 64), p.onKey(3 * ppq, 64), .left);
+    try expect(notes.count(project, .all) == 3, "the erase tool erases with the left button");
+
+    p.click(bar_of.tool(p, .select));
+    p.pause();
+    const corner = p.onKey(0, 62);
+    p.drag(.{ .x = corner.x, .y = corner.y - 6 }, p.onKey(3 * ppq, 56), .left);
+    try expect(notes.count(project, .selected) == 3, "the select tool selects with a box");
+    p.frame(.{ .arrow = .up });
+    p.frame(.{ .arrow = .right });
+    try expect(project.notes(0)[0].key == 58 and project.notes(0)[0].tick == ppq / 4, "the arrows move the selection on the snap");
+    p.frame(.{ .arrow = .up, .shift = true });
+    try expect(project.notes(0)[0].key == 70, "and by octaves with Shift");
+    p.frame(.{ .arrow = .down, .shift = true });
+
+    p.frame(.{ .command = .copy });
+    p.frame(.{ .command = .paste });
+    try expect(notes.count(project, .all) == 6 and notes.count(project, .selected) == 3, "copy and paste, the copy selected");
+    p.frame(.{ .command = .duplicate });
+    try expect(notes.count(project, .all) == 9 and project.notes(0)[6].tick == ppq / 4 + 3 * ppq, "duplicate puts the copy just after");
+    p.frame(.{ .delete = true });
+    p.frame(.{ .delete = true }); // the pasted copies are no longer selected
+    try expect(notes.count(project, .all) == 6, "Delete takes the selection away");
+    p.frame(.{ .escape = true });
+    try expect(notes.count(project, .selected) == 0, "Escape deselects");
+
+    p.click(bar_of.tool(p, .mute));
+    p.pause();
+    p.clickAt(p.onKey(ppq / 4, 58));
+    try expect(notes.count(project, .muted) == 2, "the mute tool mutes the notes it touches");
+    p.pause();
+    p.clickAt(p.onKey(ppq / 4, 58));
+    try expect(notes.count(project, .muted) == 0, "and unmutes muted ones");
+
+    p.typeText("p");
+    try expect(p.app.piano.tool == .draw, "a tool's letter picks it");
+    p.app.piano.last_length = ppq;
+    p.pause();
+    p.clickAt(p.onKey(6 * ppq, 57));
+    p.typeText("c");
+    p.pause();
+    p.clickAt(p.onKey(6 * ppq + ppq / 2, 57));
+    try expect(notes.count(project, .all) == 8, "the slice tool cuts a note in two");
+
+    p.pause();
+    p.click(piano.Bar.init(p.rect(.piano)).edit);
+    try expect(p.app.dropdownOpen(.piano_edit), "the edit button opens its menu");
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), @backingInt(piano.EditItem.select_all)));
+    p.frames(1);
+    try expect(notes.count(project, .selected) == 8, "the menu does what the keys do");
+    p.frame(.{ .escape = true });
+    p.typeText("p");
+    p.click(p.roll().laneToggle());
 }
 
 /// Pictures of a small arrangement playing: the window as it starts, and with the piano roll.
@@ -821,6 +976,10 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.click(p.row(0).piano);
     p.frames(2);
     p.app.piano.centred = false;
+    // A selection and a muted note, to be seen.
+    for (project.notes(0)[5..8]) |*note| note.selected = true;
+    project.notes(0)[3].muted = true;
+    p.app.dirty = true;
     p.click(bar.play);
     p.frames(40);
     p.mouse = p.onKey(ppq, 70);
@@ -830,6 +989,18 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-piano.png", .{stem}, 0);
     p.frame(.{});
     p.click(bar.stop);
+    // With the channel list open.
+    p.click(piano.Bar.init(p.rect(.piano)).channel);
+    p.mouse = paint.middleOf(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 1));
+    p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-dropdown.png", .{stem}, 0);
+    p.frame(.{});
+    p.frame(.{ .escape = true });
+    // And the snap list.
+    p.click(p.app.piano.snapButton(&p.app.ui, p.rect(.piano)));
+    p.mouse = paint.middleOf(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 8));
+    p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-snap.png", .{stem}, 0);
+    p.frame(.{});
+    p.frame(.{ .escape = true });
     p.click(window.closeButton(p.rect(.piano)));
     project.current = 0;
     p.app.dirty = true;

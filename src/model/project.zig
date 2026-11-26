@@ -9,7 +9,6 @@ const RenderGraph = graph_zig.RenderGraph;
 const ChannelParams = graph_zig.ChannelParams;
 const NoteEvent = graph_zig.NoteEvent;
 const max_channels = graph_zig.max_channels;
-const steps_per_bar = graph_zig.steps_per_bar;
 const step_ticks = graph_zig.step_ticks;
 const bar_ticks = time.bar_ticks;
 
@@ -46,6 +45,21 @@ pub const Note = struct {
     pan: f32 = 0,
     /// In cents.
     fine_pitch: f32 = 0,
+    /// Plays its whole sample, however long the note is: what a step in the channels widget makes.
+    one_shot: bool = false,
+    /// Kept, but silent.
+    muted: bool = false,
+    /// Chosen in the piano roll. Only a view of the song: not saved, compared or played.
+    selected: bool = false,
+
+    /// Whether two notes are the same part of the song, selected or not.
+    pub fn same(a: Note, b: Note) bool {
+        var x = a;
+        var y = b;
+        x.selected = false;
+        y.selected = false;
+        return std.meta.eql(x, y);
+    }
 };
 
 /// `ticks` rounded up to whole bars.
@@ -53,11 +67,9 @@ pub fn wholeBars(ticks: u32) u32 {
     return (ticks + bar_ticks - 1) / bar_ticks * bar_ticks;
 }
 
-/// Per channel, indexed by slot: one bar of steps, which repeats over the pattern's length, and
-/// notes, which set that length.
+/// Per channel, indexed by slot: its notes, which set the pattern's length. A step in the
+/// channels widget is a one-shot note on the root key, a step long, in the first bar.
 pub const Pattern = struct {
-    /// One bit per step.
-    steps: [max_channels]u16 = @splat(0),
     notes: [max_channels]std.ArrayList(Note) = @splat(.empty),
 
     fn deinit(self: *Pattern, gpa: std.mem.Allocator) void {
@@ -172,7 +184,7 @@ pub const Project = struct {
         try copy.clips.appendSlice(gpa, self.clips.items);
         try copy.patterns.ensureTotalCapacity(gpa, self.patterns.items.len);
         for (self.patterns.items) |*pattern| {
-            copy.patterns.appendAssumeCapacity(.{ .steps = pattern.steps });
+            copy.patterns.appendAssumeCapacity(.{});
             const into = &copy.patterns.items[copy.patterns.items.len - 1];
             for (&into.notes, pattern.notes) |*list, from| try list.appendSlice(gpa, from.items);
         }
@@ -196,10 +208,9 @@ pub const Project = struct {
             if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.path, y.path)) return false;
         }
         for (a.patterns.items, b.patterns.items) |*x, *y| {
-            if (!std.mem.eql(u16, &x.steps, &y.steps)) return false;
             for (x.notes, y.notes) |left, right| {
                 if (left.items.len != right.items.len) return false;
-                for (left.items, right.items) |l, r| if (!std.meta.eql(l, r)) return false;
+                for (left.items, right.items) |l, r| if (!l.same(r)) return false;
             }
         }
         return true;
@@ -221,7 +232,6 @@ pub const Project = struct {
     pub fn removeChannel(self: *Project, index: usize) void {
         const channel = self.channels.orderedRemove(index);
         for (self.patterns.items) |*pattern| {
-            pattern.steps[channel.slot] = 0;
             pattern.notes[channel.slot].clearAndFree(self.gpa);
         }
         self.freeChannel(channel);
@@ -231,15 +241,28 @@ pub const Project = struct {
         return &self.patterns.items[self.current];
     }
 
+    /// Whether a note starts on step `s` of the first bar.
     pub fn step(self: *const Project, index: usize, s: usize) bool {
-        const slot = self.channels.items[index].slot;
-        return self.currentPattern().steps[slot] & bit(s) != 0;
+        const tick: u32 = @intCast(s * step_ticks);
+        for (self.notes(index)) |note| if (note.tick == tick) return true;
+        return false;
     }
 
-    /// Returns whether it changed anything.
+    /// On: a one-shot note on the root key. Off: every note starting there. Returns whether it
+    /// changed anything.
     pub fn setStep(self: *Project, index: usize, s: usize, on: bool) bool {
         if (self.step(index, s) == on) return false;
-        self.currentPattern().steps[self.channels.items[index].slot] ^= bit(s);
+        const tick: u32 = @intCast(s * step_ticks);
+        if (on) {
+            _ = self.addNote(index, .{ .tick = tick, .length = step_ticks, .key = graph_zig.root_key, .one_shot = true }) catch return false;
+            return true;
+        }
+        const list = &self.currentPattern().notes[self.channels.items[index].slot];
+        var n = list.items.len;
+        while (n > 0) {
+            n -= 1;
+            if (list.items[n].tick == tick) _ = list.orderedRemove(n);
+        }
         return true;
     }
 
@@ -353,23 +376,15 @@ pub const Project = struct {
         from: u32,
         end: u32,
     ) !void {
-        const length = pattern.length();
         for (self.channels.items) |channel| {
-            var bar: u32 = 0;
-            while (bar < length) : (bar += bar_ticks) {
-                for (0..steps_per_bar) |s| {
-                    if (pattern.steps[channel.slot] & bit(s) == 0) continue;
-                    const tick = from + bar + @as(u32, @intCast(s)) * step_ticks;
-                    if (tick < end) try events.append(gpa, .{ .tick = tick, .slot = channel.slot });
-                }
-            }
             for (pattern.notes[channel.slot].items) |note| {
                 const tick = from + note.tick;
-                if (tick >= end) continue;
+                if (tick >= end or note.muted) continue;
+                // A one-shot plays on past the clip's end, as a whole sample does.
                 try events.append(gpa, .{
                     .tick = tick,
                     .slot = channel.slot,
-                    .length = @min(note.length, end - tick),
+                    .length = if (note.one_shot) 0 else @min(note.length, end - tick),
                     .key = note.key,
                     .velocity = note.velocity,
                     .pan = note.pan,
@@ -390,10 +405,6 @@ pub const Project = struct {
         self.gpa.free(channel.name);
         self.gpa.free(channel.path);
         if (channel.sample) |sample| sample.release(self.gpa);
-    }
-
-    fn bit(s: usize) u16 {
-        return @as(u16, 1) << @intCast(s);
     }
 };
 
@@ -432,7 +443,7 @@ test "compiles the current pattern's steps into sorted events" {
     try testing.expectEqual(0, empty.events.len);
 }
 
-test "notes lengthen a pattern by whole bars, and its steps repeat over them" {
+test "notes lengthen a pattern by whole bars; steps are notes in the first bar" {
     const sample = try testSample();
     defer sample.release(testing.allocator);
     var project: Project = try .init(testing.allocator);
@@ -450,12 +461,33 @@ test "notes lengthen a pattern by whole bars, and its steps repeat over them" {
     try testing.expectEqualSlices(NoteEvent, &.{
         .{ .tick = 0, .slot = 0 },
         .{ .tick = 0, .slot = 0, .length = bar_ticks, .key = 64 },
-        .{ .tick = bar_ticks, .slot = 0 },
         .{ .tick = bar_ticks + 10, .slot = 0, .length = 100, .key = 67, .velocity = 0.5 },
     }, graph.events);
 
-    project.removeNote(c, 1);
+    project.removeNote(c, 2);
     try testing.expectEqual(bar_ticks, project.currentPattern().length());
+    // Clearing a step clears whatever starts there.
+    try testing.expect(project.setStep(c, 0, false));
+    try testing.expectEqual(0, project.notes(c).len);
+}
+
+test "muted notes are silent, and selection is no change" {
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    const c = try project.addChannel("c", "", null);
+    _ = try project.addNote(c, .{ .tick = 0, .length = 10, .key = 60, .muted = true });
+    _ = try project.addNote(c, .{ .tick = 5, .length = 10, .key = 62 });
+    const graph = try project.compile(testing.allocator);
+    defer graph.destroy(testing.allocator);
+    try testing.expectEqual(1, graph.events.len);
+    try testing.expectEqual(62, graph.events[0].key);
+
+    var copy = try project.clone(testing.allocator);
+    defer copy.deinit();
+    project.notes(c)[1].selected = true;
+    try testing.expect(project.sameContent(&copy));
+    project.notes(c)[1].muted = true;
+    try testing.expect(!project.sameContent(&copy));
 }
 
 test "a song places clips, repeating and cutting their patterns" {

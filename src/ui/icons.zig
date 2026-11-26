@@ -3,7 +3,7 @@
 const rl = @import("raylib");
 const paint = @import("paint.zig");
 
-pub const Icon = enum { play, stop, previous, next, plus, close, search, folder, sound, browser, channels, playlist, piano };
+pub const Icon = enum { play, stop, previous, next, down, plus, draw, paint, select, slice, erase, mute, close, search, folder, sound, browser, channels, playlist, piano };
 
 const grid = 14.0;
 /// Line weight on the grid.
@@ -16,6 +16,39 @@ pub fn draw(icon: Icon, area: rl.Rectangle, color: rl.Color) void {
         .stop => pen.box(3, 3, 8, 8, 1.5),
         .previous => pen.path(&.{ .{ 9, 3 }, .{ 5, 7 }, .{ 9, 11 } }),
         .next => pen.path(&.{ .{ 5, 3 }, .{ 9, 7 }, .{ 5, 11 } }),
+        .down => pen.path(&.{ .{ 3, 5 }, .{ 7, 9 }, .{ 11, 5 } }),
+        // The piano roll's tools.
+        .draw => pen.path(&.{ .{ 2, 12 }, .{ 3, 9 }, .{ 10, 2 }, .{ 12, 4 }, .{ 5, 11 }, .{ 2, 12 } }),
+        // A roller.
+        .paint => {
+            pen.path(&.{ .{ 3, 3 }, .{ 10, 3 }, .{ 10, 6 }, .{ 3, 6 }, .{ 3, 3 } });
+            pen.path(&.{ .{ 10, 4.5 }, .{ 12, 4.5 }, .{ 12, 8 }, .{ 7, 8 }, .{ 7, 12 } });
+        },
+        // The corners of a box.
+        .select => {
+            pen.path(&.{ .{ 2.5, 5 }, .{ 2.5, 2.5 }, .{ 5, 2.5 } });
+            pen.path(&.{ .{ 9, 2.5 }, .{ 11.5, 2.5 }, .{ 11.5, 5 } });
+            pen.path(&.{ .{ 11.5, 9 }, .{ 11.5, 11.5 }, .{ 9, 11.5 } });
+            pen.path(&.{ .{ 5, 11.5 }, .{ 2.5, 11.5 }, .{ 2.5, 9 } });
+        },
+        // A cut between two halves.
+        .slice => {
+            pen.path(&.{ .{ 7, 1.5 }, .{ 7, 12.5 } });
+            pen.path(&.{ .{ 3, 4.5 }, .{ 5, 7 }, .{ 3, 9.5 } });
+            pen.path(&.{ .{ 11, 4.5 }, .{ 9, 7 }, .{ 11, 9.5 } });
+        },
+        // A bin.
+        .erase => {
+            pen.path(&.{ .{ 2.5, 4 }, .{ 11.5, 4 } });
+            pen.path(&.{ .{ 5, 4 }, .{ 5, 2.5 }, .{ 9, 2.5 }, .{ 9, 4 } });
+            pen.path(&.{ .{ 4, 4 }, .{ 5, 12 }, .{ 9, 12 }, .{ 10, 4 } });
+        },
+        // A speaker, crossed out.
+        .mute => {
+            pen.path(&.{ .{ 2, 5 }, .{ 4.5, 5 }, .{ 7.5, 2.5 }, .{ 7.5, 11.5 }, .{ 4.5, 9 }, .{ 2, 9 }, .{ 2, 5 } });
+            pen.path(&.{ .{ 9.5, 5 }, .{ 12.5, 9 } });
+            pen.path(&.{ .{ 12.5, 5 }, .{ 9.5, 9 } });
+        },
         .plus => {
             pen.path(&.{ .{ 7, 2.5 }, .{ 7, 11.5 } });
             pen.path(&.{ .{ 2.5, 7 }, .{ 11.5, 7 } });

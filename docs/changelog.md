@@ -28,6 +28,16 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   Ctrl+Z and Ctrl+Y undo and redo. Which widgets were open is remembered.
 - The window draws at the monitor's refresh rate (V-sync) instead of 60 fps; the meters' tooltip
   shows the frame rate.
+- Piano roll, round 1: tools in the title bar (draw, paint, select, slice, erase, mute, with FL
+  Studio's letters), a selection box (also Ctrl+drag), moving and stretching the selection
+  together, the arrows to move it (Shift: by bars and octaves), Ctrl+A, X, C, V and B and Delete,
+  also from an Edit menu. Snap and channel are dropdowns (the playlist's snap too), a ruler moves
+  the playhead, the velocity lane folds away, and the keyboard looks like one, with taller rows.
+  The piano roll's snap goes from a bar to 1/64, with dotted and triplet values.
+- The browser is always open: no close button and no switch in the dock. The project last open
+  opens again at the start, unless the command line names a project or samples.
+- A step in the channel rack is a note on C5 in the piano roll, editable like any other. Projects
+  are saved as version 2; version 1's steps open as notes in every bar they repeated in.
 - `CLAUDE.md`, and doka's hooks: `scripts/setup.sh` turns on a pre-commit (format, changelog,
   tests, probe), and Claude Code formats the Zig files it edits.
 
@@ -37,8 +47,16 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   is undoable without code of its own, and a drag or stroke is one step.
 - Saving and undo (milestone 6) came before the mixer and the .flp import.
 
-- A pattern's steps are one bar that repeats over its length; its notes set the length, in whole
-  bars. A step plays its whole sample, a drawn note ends where it ends.
+- A pattern's notes set its length, in whole bars. A step is a one-shot note: it plays its whole
+  sample, while a drawn note ends where it ends; stretching a step makes it a note that ends.
+  Steps no longer repeat over a longer pattern.
+- The piano roll's selection is a flag on each note, left out of saving and of comparing
+  projects: it follows the notes through every edit and undo without bookkeeping of its own.
+- No scale highlighting or chord stamps in the piano roll: the owner doesn't use them.
+- A widget opens at its default size each time, rather than as it was last resized: simpler, and
+  the owner didn't need it.
+- Widgets are refined one at a time, when they start to matter; the playlist's tools and colours
+  wait for their own round.
 - Keys are named as in FL Studio: 60, where a sample plays at its own pitch, is C5.
 - When a pattern or song changes length during playback, ticks keep counting and the loop gets a
   new origin, so sounding notes keep their ends and the playhead its place.

@@ -1,5 +1,5 @@
-//! What toonbank remembers between runs, in `state.json` beside the config: for now only which
-//! widgets were open. It is toonbank's own file; a missing or broken one is simply forgotten.
+//! What toonbank remembers between runs, in `state.json` beside the config: which widgets were
+//! open, and the project's file. It is toonbank's own file; a missing or broken one is simply forgotten.
 //! Does file I/O: UI side only.
 
 const std = @import("std");
@@ -9,6 +9,8 @@ pub const file_name = "state.json";
 pub const State = struct {
     /// The names of the open widgets.
     open: []const []const u8 = &.{},
+    /// The file of the project last open, if it had one.
+    project: ?[]const u8 = null,
 };
 
 /// Null if there is none that reads. The result lives in `arena`.
@@ -41,10 +43,11 @@ test "keeps what it is given, and shrugs off a broken file" {
     defer arena.deinit();
 
     try std.testing.expectEqual(null, load(arena.allocator(), std.testing.io, path));
-    try save(gpa, std.testing.io, path, .{ .open = &.{ "channels", "playlist" } });
+    try save(gpa, std.testing.io, path, .{ .open = &.{ "channels", "playlist" }, .project = "/songs/a.toonbank" });
     const back = load(arena.allocator(), std.testing.io, path).?;
     try std.testing.expectEqual(2, back.open.len);
     try std.testing.expectEqualStrings("playlist", back.open[1]);
+    try std.testing.expectEqualStrings("/songs/a.toonbank", back.project.?);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = "{" });
     try std.testing.expectEqual(null, load(arena.allocator(), std.testing.io, path));
 }

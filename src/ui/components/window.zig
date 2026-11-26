@@ -52,8 +52,8 @@ pub fn resizeGrip(area: Rect) Rect {
     };
 }
 
-/// Draws the frame. Returns whether the close button was clicked.
-pub fn frame(ui: *Ui, area: Rect, title: []const u8) bool {
+/// Draws the frame, with a close button if `closable`. Returns whether it was clicked.
+pub fn frame(ui: *Ui, area: Rect, title: []const u8, closable: bool) bool {
     paint.shadow(area, theme.radius.widget);
     paint.rounded(area, theme.radius.widget, theme.color.widget);
     ui.fonts.drawIn(.title, title, .{
@@ -62,7 +62,7 @@ pub fn frame(ui: *Ui, area: Rect, title: []const u8) bool {
         .width = area.width - metrics.title_pad - metrics.close - 2 * metrics.close_inset,
         .height = metrics.title_height,
     }, theme.color.text, .left);
-    return button.icon(ui, closeButton(area), .ghost, .close, metrics.close / 2);
+    return closable and button.icon(ui, closeButton(area), .ghost, .close, metrics.close / 2);
 }
 
 /// Two short diagonal strokes in the corner, shown while it can be grabbed. Draw it last.
