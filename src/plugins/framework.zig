@@ -9,12 +9,22 @@
 //! - `pub fn init(gpa, sample_rate, values) !P` and `pub fn deinit(*P, gpa)`, on activation
 //! - `pub fn set(*P, index, value)`: a parameter in its own units, never mid-block
 //! - `pub fn reset(*P)` and `pub fn process(*P, left, right)`, in place, never allocating
+//! - optionally `pub const View`, its window: `width`, `height`, `accent` and
+//!   `draw(*gui.Ui, values)`; the framework opens it in the host's window (CLAP's gui
+//!   extension, X11), turns it on the host's timer, and sends its knobs' moves to the host as
+//!   parameter events with gestures, as any plugin's own window does
 //!
 //! The same code runs linked into toonbank (through its CLAP host, without `dlopen`) and as a
 //! `.clap` file for other hosts (`src/clap_export.zig`).
 
 const std = @import("std");
 const c = @import("clap");
+const SpscQueue = @import("../util/spsc.zig").SpscQueue;
+const gui = struct {
+    const font = @import("gui/font.zig");
+    const widgets = @import("gui/widgets.zig");
+    const window = @import("gui/window.zig");
+};
 
 pub const Info = struct {
     /// Reverse-DNS, as CLAP asks: "nl.toonbank.reverb".
@@ -48,6 +58,19 @@ pub const Param = struct {
     pub fn valueOf(self: Param, plain: f64) f64 {
         if (!self.log) return std.math.clamp(plain, self.min, self.max);
         return self.min * std.math.pow(f64, self.max / self.min, std.math.clamp(plain, 0, 1));
+    }
+
+    /// Where a knob for it stands at `value`: 0 to 1, by ratio when `log`.
+    pub fn position(self: Param, value: f64) f64 {
+        if (self.log) return self.plainOf(value);
+        if (self.max <= self.min) return 0;
+        return (std.math.clamp(value, self.min, self.max) - self.min) / (self.max - self.min);
+    }
+
+    /// The value a knob for it gives at `at` (0 to 1).
+    pub fn valueAt(self: Param, at: f64) f64 {
+        if (self.log) return self.valueOf(at);
+        return self.min + std.math.clamp(at, 0, 1) * (self.max - self.min);
     }
 
     fn plainMin(self: Param) f64 {
@@ -119,9 +142,75 @@ fn Descriptor(comptime P: type) type {
     };
 }
 
-/// One running plugin of type `P`, behind CLAP's `clap_plugin`.
-fn Plugin(comptime P: type) type {
+/// A knob moved in a plugin's window, on its way to the audio thread and the host.
+const GuiEdit = struct {
+    index: u32,
+    /// In the parameter's own units.
+    value: f64,
+    kind: gui.widgets.Edit.Kind,
+};
+
+/// How often a window looks for the mouse and draws, in milliseconds.
+const frame_ms = 16;
+
+/// A plugin's open window: its fonts, its pixels, and the X11 window showing them. Main thread.
+fn Gui(comptime P: type) type {
+    const View = P.View;
+    return struct {
+        const Self = @This();
+        const a = std.heap.c_allocator;
+
+        fonts: gui.font.Fonts,
+        pixels: []u32,
+        canvas: gui.widgets.Canvas,
+        ui: gui.widgets.Ui,
+        window: ?gui.window.Window = null,
+        timer: ?c.clap_id = null,
+        /// The values last drawn, to draw again when the host changes one.
+        drawn: [P.params.len]f64 = @splat(std.math.nan(f64)),
+
+        fn create() !*Self {
+            const self = try a.create(Self);
+            errdefer a.destroy(self);
+            self.fonts = try .init(a);
+            errdefer self.fonts.deinit(a);
+            self.pixels = try a.alloc(u32, View.width * View.height);
+            self.canvas = .{ .width = View.width, .height = View.height, .pixels = self.pixels, .fonts = &self.fonts };
+            self.ui = .{ .canvas = &self.canvas, .input = .{}, .accent = View.accent };
+            self.window = null;
+            self.timer = null;
+            self.drawn = @splat(std.math.nan(f64));
+            return self;
+        }
+
+        fn destroy(self: *Self) void {
+            if (self.window) |*w| w.close();
+            a.free(self.pixels);
+            self.fonts.deinit(a);
+            a.destroy(self);
+        }
+
+        /// One frame: the mouse, the drawing, and the knobs' moves for `send`.
+        fn frame(self: *Self, values: [P.params.len]f64, plugin: anytype) void {
+            const w = &(self.window orelse return);
+            w.poll();
+            const changed = !std.mem.eql(u8, std.mem.asBytes(&values), std.mem.asBytes(&self.drawn));
+            if (!w.damaged and !changed) return;
+            self.ui.input = w.input;
+            View.draw(&self.ui, &values);
+            self.drawn = values;
+            w.present();
+            w.input.settle();
+            w.damaged = false;
+            for (self.ui.takeEdits()) |e| plugin.guiEdit(e);
+        }
+    };
+}
+
+/// One running plugin of type `P`, behind CLAP's `clap_plugin`. Public for tests.
+pub fn Plugin(comptime P: type) type {
     const count = P.params.len;
+    const has_view = @hasDecl(P, "View");
     return struct {
         const Self = @This();
         const a = std.heap.c_allocator;
@@ -134,8 +223,13 @@ fn Plugin(comptime P: type) type {
         /// Set by the main thread when `values` changed under the audio thread's feet.
         reload: std.atomic.Value(bool) = .init(false),
         dsp: ?P = null,
+        /// Knob moves in its window, for the audio thread to apply and tell the host.
+        gui_edits: SpscQueue(GuiEdit, 256) = .{},
+        window: if (has_view) ?*Gui(P) else void = if (has_view) null else {},
+        host_timers: ?*const c.clap_host_timer_support_t = null,
+        host_params: ?*const c.clap_host_params_t = null,
 
-        fn of(plugin: [*c]const c.clap_plugin_t) *Self {
+        pub fn of(plugin: [*c]const c.clap_plugin_t) *Self {
             return @alignCast(@fieldParentPtr("clap", @constCast(@as(*const c.clap_plugin_t, plugin))));
         }
 
@@ -182,12 +276,21 @@ fn Plugin(comptime P: type) type {
             return out;
         }
 
-        fn init(_: [*c]const c.clap_plugin_t) callconv(.c) bool {
+        fn hostExtension(self: *Self, comptime T: type, id: [:0]const u8) ?*const T {
+            const found = self.host.get_extension.?(self.host, id) orelse return null;
+            return @ptrCast(@alignCast(found));
+        }
+
+        fn init(plugin: [*c]const c.clap_plugin_t) callconv(.c) bool {
+            const self = of(plugin);
+            self.host_timers = self.hostExtension(c.clap_host_timer_support_t, "clap.timer-support");
+            self.host_params = self.hostExtension(c.clap_host_params_t, "clap.params");
             return true;
         }
 
         fn destroy(plugin: [*c]const c.clap_plugin_t) callconv(.c) void {
             const self = of(plugin);
+            if (has_view) closeGui(self);
             if (self.dsp) |*dsp| dsp.deinit(a);
             a.destroy(self);
         }
@@ -250,6 +353,7 @@ fn Plugin(comptime P: type) type {
             if (self.reload.swap(false, .acq_rel)) {
                 for (0..count) |i| dsp.set(i, self.value(i));
             }
+            self.sendGuiEdits(p.out_events, dsp);
 
             // The sound up to each change, then the change, on its exact frame.
             var at: u32 = 0;
@@ -269,14 +373,184 @@ fn Plugin(comptime P: type) type {
             return c.CLAP_PROCESS_CONTINUE;
         }
 
+        /// Applies the window's knob moves and tells the host, gestures and all. The audio
+        /// thread in a block, or the main thread in a flush.
+        fn sendGuiEdits(self: *Self, out: [*c]const c.clap_output_events_t, dsp: ?*P) void {
+            while (self.gui_edits.pop()) |e| {
+                if (dsp) |d| d.set(e.index, e.value);
+                if (out == null) continue;
+                const id = P.params[e.index].id;
+                const plain = P.params[e.index].plainOf(e.value);
+                const gesture = struct {
+                    fn event(kind: u16, param: u32) c.clap_event_param_gesture_t {
+                        return .{ .header = .{ .size = @sizeOf(c.clap_event_param_gesture_t), .time = 0, .space_id = c.CLAP_CORE_EVENT_SPACE_ID, .type = kind, .flags = 0 }, .param_id = param };
+                    }
+                };
+                if (e.kind == .begin) {
+                    const begin = gesture.event(c.CLAP_EVENT_PARAM_GESTURE_BEGIN, id);
+                    _ = out.*.try_push.?(out, &begin.header);
+                }
+                const change: c.clap_event_param_value_t = .{
+                    .header = .{ .size = @sizeOf(c.clap_event_param_value_t), .time = 0, .space_id = c.CLAP_CORE_EVENT_SPACE_ID, .type = c.CLAP_EVENT_PARAM_VALUE, .flags = 0 },
+                    .param_id = id,
+                    .cookie = null,
+                    .note_id = -1,
+                    .port_index = -1,
+                    .channel = -1,
+                    .key = -1,
+                    .value = plain,
+                };
+                _ = out.*.try_push.?(out, &change.header);
+                if (e.kind == .end) {
+                    const end = gesture.event(c.CLAP_EVENT_PARAM_GESTURE_END, id);
+                    _ = out.*.try_push.?(out, &end.header);
+                }
+            }
+        }
+
+        /// A knob moved in the window: shown at once, heard from the next block. Main thread.
+        pub fn guiEdit(self: *Self, e: gui.widgets.Edit) void {
+            const value_now = P.params[e.index].valueAt(e.value);
+            self.store(e.index, value_now);
+            _ = self.gui_edits.push(.{ .index = e.index, .value = value_now, .kind = e.kind });
+            if (self.host_params) |params| params.request_flush.?(self.host);
+        }
+
+        fn closeGui(self: *Self) void {
+            const g = self.window orelse return;
+            if (g.timer) |id| if (self.host_timers) |timers| {
+                _ = timers.unregister_timer.?(self.host, id);
+            };
+            g.destroy();
+            self.window = null;
+        }
+
         fn getExtension(_: [*c]const c.clap_plugin_t, id: [*c]const u8) callconv(.c) ?*const anyopaque {
             if (id == null) return null;
             const name = std.mem.span(id);
             if (std.mem.eql(u8, name, "clap.params")) return &params_ext;
             if (std.mem.eql(u8, name, "clap.state")) return &state_ext;
             if (std.mem.eql(u8, name, "clap.audio-ports")) return &ports_ext;
+            if (has_view and std.mem.eql(u8, name, "clap.gui")) return &gui_ext;
+            if (has_view and std.mem.eql(u8, name, "clap.timer-support")) return &timer_ext;
             return null;
         }
+
+        const window_api = "x11";
+
+        const gui_ext: c.clap_plugin_gui_t = if (has_view) .{
+            .is_api_supported = struct {
+                fn f(_: [*c]const c.clap_plugin_t, api: [*c]const u8, floating: bool) callconv(.c) bool {
+                    return !floating and api != null and std.mem.eql(u8, std.mem.span(api), window_api);
+                }
+            }.f,
+            .get_preferred_api = struct {
+                fn f(_: [*c]const c.clap_plugin_t, api: [*c][*c]const u8, floating: [*c]bool) callconv(.c) bool {
+                    if (api == null or floating == null) return false;
+                    api.* = window_api;
+                    floating.* = false;
+                    return true;
+                }
+            }.f,
+            .create = struct {
+                fn f(plugin: [*c]const c.clap_plugin_t, api: [*c]const u8, floating: bool) callconv(.c) bool {
+                    const self = of(plugin);
+                    if (floating or api == null or !std.mem.eql(u8, std.mem.span(api), window_api)) return false;
+                    if (self.window != null) return false;
+                    self.window = Gui(P).create() catch return false;
+                    return true;
+                }
+            }.f,
+            .destroy = struct {
+                fn f(plugin: [*c]const c.clap_plugin_t) callconv(.c) void {
+                    closeGui(of(plugin));
+                }
+            }.f,
+            .set_scale = struct {
+                fn f(_: [*c]const c.clap_plugin_t, _: f64) callconv(.c) bool {
+                    return false;
+                }
+            }.f,
+            .get_size = struct {
+                fn f(_: [*c]const c.clap_plugin_t, w: [*c]u32, h: [*c]u32) callconv(.c) bool {
+                    if (w == null or h == null) return false;
+                    w.* = P.View.width;
+                    h.* = P.View.height;
+                    return true;
+                }
+            }.f,
+            .can_resize = struct {
+                fn f(_: [*c]const c.clap_plugin_t) callconv(.c) bool {
+                    return false;
+                }
+            }.f,
+            .get_resize_hints = struct {
+                fn f(_: [*c]const c.clap_plugin_t, _: [*c]c.clap_gui_resize_hints_t) callconv(.c) bool {
+                    return false;
+                }
+            }.f,
+            .adjust_size = struct {
+                fn f(_: [*c]const c.clap_plugin_t, w: [*c]u32, h: [*c]u32) callconv(.c) bool {
+                    if (w == null or h == null) return false;
+                    w.* = P.View.width;
+                    h.* = P.View.height;
+                    return true;
+                }
+            }.f,
+            .set_size = struct {
+                fn f(_: [*c]const c.clap_plugin_t, w: u32, h: u32) callconv(.c) bool {
+                    return w == P.View.width and h == P.View.height;
+                }
+            }.f,
+            .set_parent = struct {
+                fn f(plugin: [*c]const c.clap_plugin_t, parent: [*c]const c.clap_window_t) callconv(.c) bool {
+                    const self = of(plugin);
+                    const g = self.window orelse return false;
+                    if (parent == null or g.window != null) return false;
+                    g.window = gui.window.Window.open(parent.*.unnamed_0.x11, P.View.width, P.View.height, g.pixels) catch return false;
+                    if (self.host_timers) |timers| {
+                        var id: c.clap_id = 0;
+                        if (timers.register_timer.?(self.host, frame_ms, &id)) g.timer = id;
+                    }
+                    return true;
+                }
+            }.f,
+            .set_transient = struct {
+                fn f(_: [*c]const c.clap_plugin_t, _: [*c]const c.clap_window_t) callconv(.c) bool {
+                    return false;
+                }
+            }.f,
+            .suggest_title = struct {
+                fn f(_: [*c]const c.clap_plugin_t, _: [*c]const u8) callconv(.c) void {}
+            }.f,
+            .show = struct {
+                fn f(plugin: [*c]const c.clap_plugin_t) callconv(.c) bool {
+                    const g = of(plugin).window orelse return false;
+                    const w = &(g.window orelse return false);
+                    w.show();
+                    return true;
+                }
+            }.f,
+            .hide = struct {
+                fn f(plugin: [*c]const c.clap_plugin_t) callconv(.c) bool {
+                    const g = of(plugin).window orelse return false;
+                    const w = &(g.window orelse return false);
+                    w.hide();
+                    return true;
+                }
+            }.f,
+        } else undefined;
+
+        const timer_ext: c.clap_plugin_timer_support_t = .{
+            .on_timer = struct {
+                fn f(plugin: [*c]const c.clap_plugin_t, _: c.clap_id) callconv(.c) void {
+                    if (!has_view) return;
+                    const self = of(plugin);
+                    const g = self.window orelse return;
+                    g.frame(self.currentValues(), self);
+                }
+            }.f,
+        };
 
         const params_ext: c.clap_plugin_params_t = .{
             .count = struct {
@@ -331,10 +605,9 @@ fn Plugin(comptime P: type) type {
                 }
             }.f,
             .flush = struct {
-                fn f(plugin: [*c]const c.clap_plugin_t, in: [*c]const c.clap_input_events_t, _: [*c]const c.clap_output_events_t) callconv(.c) void {
+                fn f(plugin: [*c]const c.clap_plugin_t, in: [*c]const c.clap_input_events_t, out: [*c]const c.clap_output_events_t) callconv(.c) void {
                     const self = of(plugin);
-                    if (in == null) return;
-                    const n = in.*.size.?(in);
+                    const n = if (in != null) in.*.size.?(in) else 0;
                     for (0..n) |e| {
                         const event = in.*.get.?(in, @intCast(e));
                         if (event == null) continue;
@@ -343,6 +616,8 @@ fn Plugin(comptime P: type) type {
                         const i = indexOf(change.param_id) orelse continue;
                         self.store(i, P.params[i].valueOf(change.value));
                     }
+                    // Not playing: the window's moves go to the host from here.
+                    self.sendGuiEdits(out, null);
                     self.reload.store(true, .release);
                 }
             }.f,

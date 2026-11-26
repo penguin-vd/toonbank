@@ -37,7 +37,23 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const clap_module = clap.createModule();
-    core.addImport("clap", clap_module);
+    // Xlib's declarations, for the windows plugins draw their own editors in: toonbank's
+    // (`ui/plugin_window.zig`) and our own plugins' (`plugins/gui/window.zig`, which loads libX11
+    // only when a window opens, so the core links nothing new).
+    const x11 = b.addTranslateC(.{
+        .root_source_file = b.path("src/ui/x11_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const x11_mod = x11.createModule();
+    // stb_truetype, for the text in our plugins' windows.
+    const stb = b.addTranslateC(.{
+        .root_source_file = b.path("src/plugins/gui/stb_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const stb_mod = stb.createModule();
+    addPluginDeps(b, core, clap_module, x11_mod, stb_mod);
     core.addCSourceFile(.{ .file = b.path("vendor/dr_libs/dr_wav.c") });
 
     // JACK (served by pipewire-jack).
@@ -54,14 +70,6 @@ pub fn build(b: *std.Build) void {
         .optimize = .fast,
     });
     hoistSystemLibs(b, raylib_dep.artifact("raylib"), raylib_dep.module("raylib"));
-
-    // Xlib, for the windows plugins draw their own editors in.
-    const x11 = b.addTranslateC(.{
-        .root_source_file = b.path("src/ui/x11_c.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const x11_mod = x11.createModule();
 
     const root = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -97,7 +105,7 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
         .use_lld = use_lld,
     });
-    own_clap.root_module.addImport("clap", clap_module);
+    addPluginDeps(b, own_clap.root_module, clap_module, x11_mod, stb_mod);
     const install_clap = b.addInstallFileWithDir(own_clap.getEmittedBin(), .{ .custom = "clap" }, "toonbank.clap");
     b.getInstallStep().dependOn(&install_clap.step);
 
@@ -168,6 +176,15 @@ pub fn build(b: *std.Build) void {
         }
         test_step.dependOn(&run.step);
     }
+}
+
+/// What our own plugins need, linked into toonbank (the core) or built as `toonbank.clap`.
+fn addPluginDeps(b: *std.Build, module: *std.Build.Module, clap: *std.Build.Module, x11: *std.Build.Module, stb: *std.Build.Module) void {
+    module.addImport("clap", clap);
+    module.addImport("x11", x11);
+    module.addImport("stb_truetype", stb);
+    module.addCSourceFile(.{ .file = b.path("vendor/stb/stb_truetype.c") });
+    addFonts(b, module);
 }
 
 // `@embedFile("Geist-Regular.ttf")` in src/ui/text.zig.

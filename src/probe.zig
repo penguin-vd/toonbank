@@ -587,7 +587,7 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     try expect(reverb.kind == .plugin and reverb.plugin.?.instance != null and std.mem.eql(u8, reverb.plugin.?.name, "Toony Reverb"), "the reverb is offered as built in, and starts");
     try expect(p.app.engine.mixer.effects[2][0].settings.plugin == reverb.plugin, "and the engine runs it");
     const sound = reverb.plugin.?.instance.?;
-    try expect(sound.params().len == 6, "with its six parameters");
+    try expect(sound.params().len == 9, "with its nine parameters");
     var text: [64]u8 = undefined;
     try expect(std.mem.eql(u8, sound.display(&text, 1, sound.value(1)), "2.50 s"), "shown in their units");
     p.click(mixer.Panel.name(mixer.Panel.of(content, &p.app, 2).effect(0)));
@@ -599,8 +599,19 @@ fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     p.clickAt(.{ .x = track.x + track.width * 0.2, .y = track.y + track.height / 2 });
     p.frames(2);
     try expect(sound.value(0) != before and p.app.unsaved(), "a slider changes it");
-    try expect(!sound.hasEditor(), "it has no window of its own, so no Window button");
     try picture(p, shot, "reverb");
+    // Its own window, like any plugin's: opened from the Window button, drawn by the plugin.
+    try expect(sound.hasEditor(), "it has a window of its own");
+    p.pause();
+    p.click(sliders.window());
+    p.frames(10);
+    try expect(p.app.plugin_windows.isOpen(reverb.plugin.?) and p.app.message_len == 0, "the Window button opens it");
+    const reverb_size = p.app.plugin_windows.open.items[0].editor.size();
+    try expect(reverb_size.width == 680 and reverb_size.height == 440, "at the size it was designed at");
+    p.pause();
+    p.click(sliders.window());
+    p.frames(2);
+    try expect(!p.app.plugin_windows.isOpen(reverb.plugin.?), "and closes it again");
     p.app.desktop.close(.effect);
     p.pause();
     p.click(mixer.Panel.remove(mixer.Panel.of(content, &p.app, 2).effect(0)));

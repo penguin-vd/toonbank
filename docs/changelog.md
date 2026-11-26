@@ -66,6 +66,11 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   tries one. Milestone 5 (.flp import) is dropped.
 - The plugin scan runs in the background: the menus open at once and say when they are still
   looking for plugins.
+- Toony Reverb gets its own window (Window button), as designed: the room from above with
+  its first reflections and tail, the echoes over time, and nine knobs (drag, Shift for fine,
+  the wheel, double-click for the default). Its sound is new: reflections from a modelled
+  room, a denser 16-line tail that moves slowly, highs that fade faster than lows, and Early,
+  Low cut and Motion knobs.
 - Toony Reverb, our first own plugin: size, decay, damping, pre-delay, width and mix, in
   "Add effect" as built in. Our own plugins are the Toony series. The Window button only
   shows for a plugin with a window of its own. It is a CLAP plugin, linked into toonbank, and `zig build` also makes
@@ -120,9 +125,17 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - All of our own plugins are to be CLAP, the EQ and compressor too (owner, 2026-11-26). They
   live in `src/plugins` rather than a `plugins/` beside `src`, since a Zig module can't import
   beyond its root's folder and they share `src/dsp`. One `.clap` holds them all.
-- The reverb is a feedback delay network of eight lines (Householder mixing, a one-pole
-  damping filter in each, gains from the decay time) after a pre-delay and allpass
-  diffusers; every knob glides per sample, so it renders the same whatever the block size.
+- The reverb is a feedback delay network of sixteen lines (Hadamard mixing, an allpass and a
+  high shelf in each, gains from the decay time, lengths moving slowly) after a pre-delay and
+  allpass diffusers, beside early reflections from image sources of a shoebox room (up to
+  three bounces, with a delay between the ears) smoothed by six allpasses. Measured against
+  Dragonfly Hall: as dense, less ringing (Householder mixing and shorter lines rang, and the
+  reflections fed into the tail coloured it like a comb). Every knob glides per sample, so it
+  renders the same whatever the block size.
+- Our plugins draw their own windows in software (`src/plugins/gui`: shapes from distance
+  fields, Geist through stb_truetype) and show them in X11, loading libX11 only when a window
+  opens: the same window in toonbank and in other hosts, so ours get nothing external plugins
+  don't (owner, 2026-11-26). Knob moves reach the host as parameter events with gestures.
   A slow parameter (decay, damping) moves by ratio: the host sees a 0-to-1 position.
 - Undo keeps copies of the model rather than a list of commands: every edit, present and future,
   is undoable without code of its own, and a drag or stroke is one step.
