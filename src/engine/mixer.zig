@@ -7,6 +7,7 @@ const graph = @import("graph.zig");
 const gain_zig = @import("gain.zig");
 const effect = @import("effect.zig");
 const Transport = @import("../plugin/types.zig").Transport;
+const Workers = @import("workers.zig").Workers;
 
 const Gain = gain_zig.Gain;
 const InsertParams = graph.InsertParams;
@@ -24,6 +25,16 @@ pub const Mixer = struct {
     gains: [insert_count]Gain = @splat(.fixed(.{ 1, 1 })),
     routes: [insert_count]Route = graph.default_routes,
     order: [insert_count - 1]u8 = graph.default_order,
+    /// `order` in layers: first the inserts nothing sends into, then those only the first layer
+    /// sends into, and so on. The inserts of a layer run side by side.
+    layered: [insert_count - 1]u8 = graph.default_order,
+    /// Where each layer ends in `layered`.
+    layer_ends: [insert_count]u8 = .{insert_count - 1} ++ @as([insert_count - 1]u8, @splat(0)),
+    layer_count: usize = 1,
+    /// The layer and piece the workers run.
+    piece_layer: []const u8 = &.{},
+    piece_frames: usize = 0,
+    piece_transport: Transport = .{},
     /// Each send's level, the same left and right.
     sends: [insert_count][max_sends]Gain = @splat(@splat(.fixed(.{ 1, 1 }))),
     effects: [insert_count][effect.max_effects]effect.Processor = @splat(@splat(.{})),
@@ -46,6 +57,27 @@ pub const Mixer = struct {
         }
         self.routes = routes;
         self.order = order;
+        self.layer();
+    }
+
+    /// Sorts `order` into layers, keeping its order within each.
+    fn layer(self: *Mixer) void {
+        var depth: [insert_count]u8 = @splat(0);
+        var deepest: u8 = 0;
+        for (self.order) |i| for (self.routes[i].items()) |send| {
+            if (send.target == graph.master) continue;
+            depth[send.target] = @max(depth[send.target], depth[i] + 1);
+            deepest = @max(deepest, depth[send.target]);
+        };
+        var n: usize = 0;
+        for (0..@as(usize, deepest) + 1) |d| {
+            for (self.order) |i| if (depth[i] == d) {
+                self.layered[n] = i;
+                n += 1;
+            };
+            self.layer_ends[d] = @intCast(n);
+        }
+        self.layer_count = @as(usize, deepest) + 1;
     }
 
     pub fn setSend(self: *Mixer, insert: usize, send: usize, level: f32) void {
@@ -77,26 +109,42 @@ pub const Mixer = struct {
 
     /// Runs every insert into those it sends to, each before its targets, and the master into
     /// `left` and `right`.
-    pub fn mix(self: *Mixer, left: []f32, right: []f32, transport: Transport) void {
+    /// The inserts of a layer run side by side on `workers`; their sends are added after, in
+    /// order, so the sums don't depend on which finished first.
+    pub fn mix(self: *Mixer, left: []f32, right: []f32, transport: Transport, workers: ?*Workers) void {
         const frames = left.len;
         std.debug.assert(frames <= chunk and right.len == frames);
         const master = &self.buses[0];
-        for (self.order) |i| {
-            self.run(i, frames, transport);
-            for (self.routes[i].items(), 0..) |send, k| {
-                const gain = &self.sends[i][k];
-                const into = &self.buses[send.target];
-                for (0..frames) |f| {
-                    const g = gain.at(gain.elapsed + f + 1)[0];
-                    into[0][f] += self.buses[i][0][f] * g;
-                    into[1][f] += self.buses[i][1][f] * g;
-                }
-            }
-            for (&self.sends[i]) |*gain| gain.advance(frames);
+        var start: usize = 0;
+        for (self.layer_ends[0..self.layer_count]) |end| {
+            self.piece_layer = self.layered[start..end];
+            self.piece_frames = frames;
+            self.piece_transport = transport;
+            Workers.run(workers, @intCast(end - start), self, runTask);
+            for (self.layered[start..end]) |i| self.addSends(i, frames);
+            start = end;
         }
         self.run(0, frames, transport);
         @memcpy(left, master[0][0..frames]);
         @memcpy(right, master[1][0..frames]);
+    }
+
+    fn runTask(self: *Mixer, n: u32) void {
+        self.run(self.piece_layer[n], self.piece_frames, self.piece_transport);
+    }
+
+    /// Adds insert `i`'s output into the inserts it sends to.
+    fn addSends(self: *Mixer, i: usize, frames: usize) void {
+        for (self.routes[i].items(), 0..) |send, k| {
+            const gain = &self.sends[i][k];
+            const into = &self.buses[send.target];
+            for (0..frames) |f| {
+                const g = gain.at(gain.elapsed + f + 1)[0];
+                into[0][f] += self.buses[i][0][f] * g;
+                into[1][f] += self.buses[i][1][f] * g;
+            }
+        }
+        for (&self.sends[i]) |*gain| gain.advance(frames);
     }
 
     /// Runs insert `i`'s effects on its bus, then its fader and pan, and meters it.

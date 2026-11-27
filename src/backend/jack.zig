@@ -23,6 +23,10 @@ pub const Jack = struct {
     buffer_size: std.atomic.Value(u32),
     xruns: std.atomic.Value(u32) = .init(0),
     server_gone: std.atomic.Value(bool) = .init(false),
+    /// Real-time threads that run plugins and inserts beside the process callback.
+    workers: core.Workers = .{},
+    worker_threads: [core.workers.max_threads]c.jack_native_thread_t = undefined,
+    worker_count: usize = 0,
 
     /// Opens a client and its ports; no callbacks run before `activate`. JACK keeps `self`'s
     /// address, so it must not move until `close`.
@@ -67,6 +71,7 @@ pub const Jack = struct {
     }
 
     pub fn activate(self: *Jack) !void {
+        self.startWorkers(core.Workers.suggested());
         if (c.jack_activate(self.client) != 0) return error.JackActivate;
     }
 
@@ -123,8 +128,34 @@ pub const Jack = struct {
     /// Stops the callbacks and disconnects. The engine is the caller's again afterwards.
     pub fn close(self: *Jack) void {
         _ = c.jack_deactivate(self.client);
+        self.engine.workers = null;
+        self.workers.stop();
+        for (self.worker_threads[0..self.worker_count]) |thread| _ = c.jack_client_stop_thread(self.client, thread);
         _ = c.jack_client_close(self.client);
         self.* = undefined;
+    }
+
+    /// Starts `n` workers at just under the process callback's priority, real-time when JACK
+    /// is; the engine uses those that started.
+    fn startWorkers(self: *Jack, n: usize) void {
+        const realtime = c.jack_is_realtime(self.client);
+        const priority = @max(1, c.jack_client_real_time_priority(self.client) - 1);
+        for (0..@min(n, core.workers.max_threads)) |_| {
+            var thread: c.jack_native_thread_t = undefined;
+            if (c.jack_client_create_thread(self.client, &thread, priority, realtime, workerMain, &self.workers) != 0) {
+                std.log.warn("can't start more than {d} audio worker threads", .{self.worker_count});
+                break;
+            }
+            self.worker_threads[self.worker_count] = thread;
+            self.worker_count += 1;
+        }
+        if (self.worker_count > 0) self.engine.workers = &self.workers;
+    }
+
+    fn workerMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+        const workers: *core.Workers = @ptrCast(@alignCast(arg.?));
+        workers.loop();
+        return null;
     }
 
     // Real-time thread: no allocation, locks, I/O or logging, here or in anything it calls.

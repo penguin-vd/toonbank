@@ -10,6 +10,7 @@ const project_zig = @import("../model/project.zig");
 const Project = project_zig.Project;
 const Mode = project_zig.Mode;
 const plugin = @import("../plugin/plugin.zig");
+const Workers = @import("../engine/workers.zig").Workers;
 
 pub const Buffer = struct {
     left: []f32,
@@ -63,6 +64,8 @@ pub const Export = struct {
         block: usize = 1024,
         /// Count how long each block takes.
         timed: bool = false,
+        /// Threads that help with the plugins and inserts; the file is the same with any.
+        threads: usize = 0,
     };
 
     pub const max_block = 4096;
@@ -83,6 +86,7 @@ pub const Export = struct {
     length: u64,
     file: std.Io.File.Atomic,
     thread: std.Thread = undefined,
+    workers: Workers = .{},
     /// Frames rendered so far, ring-out included.
     frames: std.atomic.Value(u64) = .init(0),
     cancel: std.atomic.Value(bool) = .init(false),
@@ -101,6 +105,12 @@ pub const Export = struct {
     blocks: u64 = 0,
     block_total_ns: u64 = 0,
     block_worst_ns: u64 = 0,
+    /// The frame the worst block began at.
+    block_worst_at: u64 = 0,
+    /// Blocks that took longer than a sound card would give them.
+    late: u64 = 0,
+    /// Frames rendered so far, for `block_worst_at`.
+    rendered: u64 = 0,
 
     /// Compiles `mode` of `project` and starts rendering it to `path`, which is replaced once
     /// it is done. `project` may change afterwards; the graph holds what it needs.
@@ -125,6 +135,9 @@ pub const Export = struct {
             .file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .make_path = true }),
         };
         errdefer self.file.deinit(io);
+        errdefer self.workers.stop();
+        try self.workers.startPlain(options.threads);
+        engine.workers = &self.workers;
         // The queue is empty: these fit.
         std.debug.assert(engine.commands.push(.{ .set_graph = graph }));
         graph_owned = false;
@@ -137,6 +150,7 @@ pub const Export = struct {
     /// Waits for the thread. UI thread: the graph's references are let go here.
     pub fn deinit(self: *Export) void {
         self.thread.join();
+        self.workers.stop();
         self.engine.releaseGraphs(self.gpa);
         self.gpa.destroy(self.engine);
         self.file.deinit(self.io);
@@ -214,7 +228,13 @@ pub const Export = struct {
         const took = plugin.nanoseconds() -| began;
         self.blocks += 1;
         self.block_total_ns += took;
-        self.block_worst_ns = @max(self.block_worst_ns, took);
+        if (took > self.block_worst_ns) {
+            self.block_worst_ns = took;
+            self.block_worst_at = self.rendered;
+        }
+        const deadline = left.len * std.time.ns_per_s / self.sample_rate;
+        if (took > deadline) self.late += 1;
+        self.rendered += left.len;
     }
 
     fn measure(self: *Export, left: []const f32, right: []const f32) void {

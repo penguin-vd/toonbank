@@ -12,6 +12,7 @@ const chunk = @import("mixer.zig").chunk;
 const Note = @import("../plugin/types.zig").Note;
 const Control = @import("../plugin/types.zig").Control;
 const Transport = @import("../plugin/types.zig").Transport;
+const Workers = @import("workers.zig").Workers;
 
 const RenderGraph = graph_zig.RenderGraph;
 const slot_count = graph_zig.slot_count;
@@ -36,7 +37,14 @@ pub const Instruments = struct {
     count: usize = 0,
     pending: [slot_count][max_pending]Note = undefined,
     pending_count: [slot_count]u8 = @splat(0),
-    buffer: [2][chunk]f32 = undefined,
+    /// What each slot's plugin played this piece.
+    outputs: [slot_count][2][chunk]f32 = undefined,
+    /// The slots whose plugin plays this piece, one task each for the workers.
+    playing: [slot_count]u8 = undefined,
+    /// The piece the workers render.
+    piece_frames: usize = 0,
+    piece_transport: Transport = .{},
+    piece_graph: ?*const RenderGraph = null,
 
     fn queue(self: *Instruments, slot: u8, note: Note) void {
         const n = self.pending_count[slot];
@@ -131,7 +139,8 @@ pub const Instruments = struct {
         }
     }
 
-    /// Runs every plugin channel for `frames`, adding it into its insert's bus.
+    /// Runs every plugin channel for `frames`, the plugins side by side on `workers`, then
+    /// adds each into its insert's bus, in slot order whatever ran first.
     pub fn render(
         self: *Instruments,
         graph: *const RenderGraph,
@@ -140,26 +149,43 @@ pub const Instruments = struct {
         routes: *const [slot_count]u8,
         frames: usize,
         transport: Transport,
+        workers: ?*Workers,
     ) void {
+        var count: u32 = 0;
         for (graph.slots, 0..) |slot, s| {
             const plugin = slot.plugin orelse continue;
             if (plugin.instance == null) {
                 self.pending_count[s] = 0;
                 continue;
             }
-            const left = self.buffer[0][0..frames];
-            const right = self.buffer[1][0..frames];
-            @memset(left, 0);
-            @memset(right, 0);
-            plugin.run(left, right, self.pending[s][0..self.pending_count[s]], transport);
-            self.pending_count[s] = 0;
+            self.playing[count] = @intCast(s);
+            count += 1;
+        }
+        self.piece_graph = graph;
+        self.piece_frames = frames;
+        self.piece_transport = transport;
+        Workers.run(workers, count, self, renderSlot);
+
+        for (self.playing[0..count]) |s| {
             const bus = &buses[routes[s]];
             const gain = gains[s];
-            for (left, right, 0..) |l, r, f| {
+            for (self.outputs[s][0][0..frames], self.outputs[s][1][0..frames], 0..) |l, r, f| {
                 const g = gain.at(gain.elapsed + f + 1);
                 bus[0][f] += l * g[0];
                 bus[1][f] += r * g[1];
             }
         }
+    }
+
+    /// Task `i` of a piece: the `i`th playing slot's plugin. Any thread of the workers'.
+    fn renderSlot(self: *Instruments, i: u32) void {
+        const s = self.playing[i];
+        const frames = self.piece_frames;
+        const left = self.outputs[s][0][0..frames];
+        const right = self.outputs[s][1][0..frames];
+        @memset(left, 0);
+        @memset(right, 0);
+        self.piece_graph.?.slots[s].plugin.?.run(left, right, self.pending[s][0..self.pending_count[s]], self.piece_transport);
+        self.pending_count[s] = 0;
     }
 };

@@ -34,6 +34,7 @@ const usage =
     \\  --format 16|24|float  the samples (default 24)
     \\  --cut                 stop at the end instead of ringing out
     \\  --block <frames>      the block size to time, 1 to 4096 (default 256)
+    \\  --threads <n>         helper threads for the plugins (default: a core each but one)
     \\
 ;
 
@@ -52,6 +53,7 @@ const Options = struct {
     format: core.wav_writer.Format = .pcm24,
     ring_out: bool = true,
     block: usize = 256,
+    threads: ?usize = null,
 
     fn parse(arena: std.mem.Allocator, args: *std.process.Args.Iterator) !Options {
         var options: Options = .{};
@@ -75,6 +77,8 @@ const Options = struct {
                 options.format = if (std.mem.eql(u8, value, "16")) .pcm16 else if (std.mem.eql(u8, value, "24")) .pcm24 else if (std.mem.eql(u8, value, "float")) .float32 else return error.UnknownFormat;
             } else if (std.mem.eql(u8, arg, "--cut")) {
                 options.ring_out = false;
+            } else if (std.mem.eql(u8, arg, "--threads")) {
+                options.threads = try std.fmt.parseInt(usize, args.next() orelse return error.MissingValue, 10);
             } else if (std.mem.eql(u8, arg, "--block")) {
                 options.block = try std.fmt.parseInt(usize, args.next() orelse return error.MissingValue, 10);
                 if (options.block == 0 or options.block > core.offline.Export.max_block) return error.BadBlockSize;
@@ -107,7 +111,13 @@ fn describePlugin(init: std.process.Init, arena: std.mem.Allocator) !void {
 fn renderProject(init: std.process.Init, project: []const u8, out: []const u8, options: Options) !void {
     const home = init.environ_map.get("HOME") orelse ".";
     var report = core.render_file.run(init.gpa, init.io, project, out, .{
-        .render = .{ .format = options.format, .ring_out = options.ring_out, .block = options.block, .timed = true },
+        .render = .{
+            .format = options.format,
+            .ring_out = options.ring_out,
+            .block = options.block,
+            .timed = true,
+            .threads = options.threads orelse core.Workers.suggested(),
+        },
         .mode = options.mode,
         .home = home,
     }) catch |err| {

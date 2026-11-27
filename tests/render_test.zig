@@ -117,6 +117,14 @@ fn ownEffect(host: *core.plugin.Host, rig: *Rig, insert: usize, n: usize, set: ?
 
 /// Four channels with different rates, pitches and overlapping tails, and knobs turned mid-way.
 fn busyRender(block: usize) !core.offline.Buffer {
+    return busyRenderOn(block, 0);
+}
+
+/// `busyRender` with `threads` helping.
+fn busyRenderOn(block: usize, threads: usize) !core.offline.Buffer {
+    var workers: core.Workers = .{};
+    try workers.startPlain(threads);
+    defer workers.stop();
     // Outlives the project: our plugins' module stays open until their instances go.
     var host: core.plugin.Host = .{ .gpa = gpa };
     defer host.deinit();
@@ -141,6 +149,7 @@ fn busyRender(block: usize) !core.offline.Buffer {
     try ownEffect(&host, &rig, 2, 0, .{ .id = 3, .normalized = 0.75 });
     try ownEffect(&host, &rig, 0, 1, null);
     try ownEffect(&host, &rig, 7, 2, null);
+    rig.engine.workers = &workers;
     try rig.play();
 
     // Commands land on the same frames whatever the block size, so render in sections.
@@ -183,6 +192,17 @@ test "renders bit-identically whatever the block size" {
         try testing.expectEqualSlices(f32, reference.left, out.left);
         try testing.expectEqualSlices(f32, reference.right, out.right);
     }
+}
+
+test "renders bit-identically with threads helping, whatever the block size" {
+    var reference = try busyRender(40_000);
+    defer reference.deinit(gpa);
+    for ([_]usize{ 63, 256 }) |block| for ([_]usize{ 1, 3, 7 }) |threads| {
+        var out = try busyRenderOn(block, threads);
+        defer out.deinit(gpa);
+        try testing.expectEqualSlices(f32, reference.left, out.left);
+        try testing.expectEqualSlices(f32, reference.right, out.right);
+    };
 }
 
 test "resampling and pitch read the sample at the right speed" {

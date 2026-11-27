@@ -15,7 +15,7 @@ const Export = offline.Export;
 const Project = project_zig.Project;
 
 pub const Options = struct {
-    render: Export.Options = .{ .block = 256, .timed = true },
+    render: Export.Options = .{ .block = 256, .timed = true, .threads = 0 },
     /// The project's own mode if null.
     mode: ?project_zig.Mode = null,
     sample_rate: u32 = 48000,
@@ -36,6 +36,7 @@ pub const Report = struct {
     mode: project_zig.Mode,
     sample_rate: u32,
     block: usize,
+    threads: usize,
     frames: u64,
     tail: u64,
     peak: f32,
@@ -46,6 +47,8 @@ pub const Report = struct {
     blocks: u64,
     block_total_ns: u64,
     block_worst_ns: u64,
+    block_worst_at: u64,
+    late: u64,
     plugins: []const PluginTime,
     /// What couldn't be loaded or started; the render goes on without it.
     problems: []const []const u8,
@@ -67,7 +70,7 @@ pub const Report = struct {
         try w.print("  peak {d:.1} dBFS, RMS {d:.1} dBFS, {d} samples clipped\n", .{ decibels(self.peak), decibels(self.rms), self.clipped });
         const deadline = self.deadlineNs();
         const realtime = if (self.seconds > 0) length / self.seconds else 0;
-        try w.print("  rendered in {d:.2} s, {d:.1}x real time\n", .{ self.seconds, realtime });
+        try w.print("  rendered in {d:.2} s, {d:.1}x real time, with {d} helper threads\n", .{ self.seconds, realtime, self.threads });
         if (self.blocks > 0) {
             const average: f64 = @as(f64, @floatFromInt(self.block_total_ns)) / @as(f64, @floatFromInt(self.blocks));
             try w.print("  blocks of {d} frames ({d:.2} ms): average {d:.3} ms ({d:.0}%), worst {d:.3} ms ({d:.0}%)\n", .{
@@ -78,6 +81,7 @@ pub const Report = struct {
                 @as(f64, @floatFromInt(self.block_worst_ns)) / std.time.ns_per_ms,
                 @as(f64, @floatFromInt(self.block_worst_ns)) / deadline * 100,
             });
+            try w.print("  worst block at {d:.2} s; {d} of {d} blocks late\n", .{ @as(f64, @floatFromInt(self.block_worst_at)) / rate, self.late, self.blocks });
         }
         if (self.plugins.len > 0) try w.print("  plugins, per block: average, worst\n", .{});
         for (self.plugins) |p| {
@@ -159,6 +163,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, project_path: []const u8, out_pat
         .mode = mode,
         .sample_rate = options.sample_rate,
         .block = options.render.block,
+        .threads = options.render.threads,
         .frames = total,
         .tail = job.tail,
         .peak = job.peak,
@@ -168,6 +173,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, project_path: []const u8, out_pat
         .blocks = job.blocks,
         .block_total_ns = job.block_total_ns,
         .block_worst_ns = job.block_worst_ns,
+        .block_worst_at = job.block_worst_at,
+        .late = job.late,
         .plugins = &.{},
         .problems = &.{},
     };

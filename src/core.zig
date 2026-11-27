@@ -18,6 +18,8 @@ pub const graph = @import("engine/graph.zig");
 pub const sampler = @import("engine/sampler.zig");
 pub const effect = @import("engine/effect.zig");
 pub const Engine = @import("engine/engine.zig").Engine;
+pub const workers = @import("engine/workers.zig");
+pub const Workers = workers.Workers;
 pub const project = @import("model/project.zig");
 pub const notes = @import("model/notes.zig");
 pub const offline = @import("backend/offline.zig");
@@ -44,6 +46,7 @@ test {
     _ = time;
     _ = midi;
     _ = Engine;
+    _ = Workers;
     _ = effect;
     _ = project;
     _ = notes;

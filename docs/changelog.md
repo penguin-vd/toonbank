@@ -150,9 +150,21 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   took against the time a sound card gives them.
 - Fixed: a render whose two sides clipped on the same frame crashed while counting them
   (found by the first song Claude wrote as a project file).
+- Plugins run on all cores: each block, the plugin instruments, and the mixer's inserts that don't
+  feed each other, run side by side on real-time helper threads (a core each but one, seven on
+  an 8-core CPU). A stress project of 64 channels (32 Surge XT) went from 68% to 22% of the
+  block's time on average. `--render` takes `--threads N` and reports late blocks and when the
+  worst was.
 
 ### Decided
 
+- Helper threads add nothing of their own to the sound: each plugin or insert writes into its
+  own buffer and the audio thread sums them in a fixed order, so a render is bit-identical with
+  any number of threads (tested). The audio thread spins for its helpers, an exception to
+  "never wait" now written in `ARCHITECTURE.md`. What still spikes in the stress project is
+  Surge XT itself: every new voice makes a `std::random_device`, which asks the CPU's one
+  hardware random generator, so 32 Surges starting a note together queue there whatever the
+  threads.
 - Plugins are run through `Plugin.run`, which times them only when `profile` is set: by
   `--render` alone, so the app's audio thread never reads the clock. The report's times are
   this machine's, rendered faster than real time, so they compare plugins and blocks rather

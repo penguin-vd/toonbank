@@ -615,6 +615,7 @@ pub const App = struct {
         self.render = core.offline.Export.start(self.gpa, self.io, self.project, dialog.mode, self.engine.sample_rate, dialog.path(), .{
             .format = dialog.format,
             .ring_out = dialog.ring_out,
+            .threads = core.Workers.suggested(),
         }) catch |err| {
             dialog.phase = .failed;
             dialog.failure = err;

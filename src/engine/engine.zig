@@ -15,6 +15,7 @@ const Transport = @import("../plugin/types.zig").Transport;
 const Mixer = mixer_zig.Mixer;
 const graph_zig = @import("graph.zig");
 const RenderGraph = graph_zig.RenderGraph;
+const Workers = @import("workers.zig").Workers;
 
 pub const Engine = struct {
     /// How far the pitch wheel bends a sample either way, in semitones, as on most keyboards.
@@ -30,6 +31,8 @@ pub const Engine = struct {
     sampler: Sampler = .{},
     mixer: Mixer = .{},
     instruments: Instruments = .{},
+    /// Threads that run plugins and inserts side by side; the backend's. None: all here.
+    workers: ?*Workers = null,
 
     playing: bool = false,
     /// Frames the transport has run; only moves while playing.
@@ -353,9 +356,9 @@ pub const Engine = struct {
             self.mixer.clear(n);
             const transport = self.transportAt(running);
             // Before the sampler, which moves the channels' gain ramps on.
-            if (self.graph) |graph| self.instruments.render(graph, &self.mixer.buses, &self.sampler.gains, &self.sampler.routes, n, transport);
+            if (self.graph) |graph| self.instruments.render(graph, &self.mixer.buses, &self.sampler.gains, &self.sampler.routes, n, transport, self.workers);
             self.sampler.render(&self.mixer.buses, n);
-            self.mixer.mix(left[done..][0..n], right[done..][0..n], transport);
+            self.mixer.mix(left[done..][0..n], right[done..][0..n], transport, self.workers);
             if (running) {
                 self.position += n;
                 // Notes a later graph adds behind the playhead mustn't sound late.
