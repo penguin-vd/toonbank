@@ -157,6 +157,8 @@ pub const Channels = struct {
     mode: Mode = .routing,
     /// The plugins the open "Add" list offers, as indices into the plugin host's offers.
     choices: [dropdown.max_items]usize = undefined,
+    /// The item of "Add" that scans for plugins again.
+    rescan_item: ?usize = null,
 
     pub fn frame(self: *Channels, app: *App, rect: Rect) void {
         const ui = &app.ui;
@@ -167,16 +169,26 @@ pub const Channels = struct {
             const color = if (self.mode == mode) theme.color.accent else if (ui.over(area)) theme.color.text else theme.color.soft;
             ui.fonts.drawIn(.strong, label, area, color, .left);
         }
-        if (app.takePick(.channels_add)) |n| app.addInstrumentChannel(app.plugins.offers.items[self.choices[n]]);
+        if (app.takePick(.channels_add)) |n| {
+            if (n == self.rescan_item) app.rescanPlugins() else app.addInstrumentChannel(app.plugins.offers.items[self.choices[n]]);
+        }
         if (button.frame(ui, bar.add, if (app.dropdownOpen(.channels_add)) .raised else .ghost)) {
             app.scanPlugins();
             var menu: dropdown.List = .{ .owner = .channels_add, .anchor = bar.add, .width = theme.dropdown.wide };
             for (app.plugins.offers.items, 0..) |offer, k| {
-                if (offer.class.kind != .instrument or menu.count == dropdown.max_items) continue;
+                // The last item is the scan's.
+                if (offer.class.kind != .instrument or menu.count == dropdown.max_items - 1) continue;
                 self.choices[menu.count] = k;
                 menu.add(offer.class.label(), .{ .hint = offer.format().label() });
             }
-            if (menu.count == 0) menu.add(if (app.plugins.scanning()) "Looking for plugins…" else "No plugin instruments found", .{ .enabled = false });
+            self.rescan_item = null;
+            if (app.plugins.scanning()) {
+                menu.add("Looking for plugins…", .{ .enabled = false, .divided = menu.count > 0 });
+            } else {
+                if (menu.count == 0) menu.add("No plugin instruments found", .{ .enabled = false });
+                self.rescan_item = menu.count;
+                menu.add("Rescan plugins", .{ .divided = true });
+            }
             app.openDropdown(menu);
         }
         const plus = paint.inset(bar.add, theme.space.s);

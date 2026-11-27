@@ -39,7 +39,9 @@ const settings: Settings = .{
     .state_path = state_path,
     .home = "/nonexistent",
     .hidden_plugin_windows = true,
+    .plugin_cache = plugin_cache,
 };
+const plugin_cache = ".zig-cache/probe-plugins.json";
 /// With `--plugin-shots` (and `--plugins`, `--shot`): pictures of the plugins' own windows,
 /// which are shown on screen for a moment to be drawn.
 var plugin_shots = false;
@@ -73,6 +75,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Nothing from an earlier run: no saved projects, no remembered widgets.
     try std.Io.Dir.cwd().deleteTree(init.io, projects_folder);
+    std.Io.Dir.cwd().deleteFile(init.io, plugin_cache) catch {};
     try makeSamples(init.io);
 
     rl.setTraceLogLevel(.warning);
@@ -683,7 +686,34 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     }
     try expect(!p.app.plugins.scanning(), "and ends");
     p.click(mixer.Panel.of(content, &p.app, 1).effect(0));
-    try expect(p.app.plugins.offers.items.len > 0, "the plugin folder's plugins are found");
+    const found = p.app.plugins.offers.items.len;
+    try expect(found > 0, "the plugin folder's plugins are found");
+    {
+        // The next start has the list at once, and opens nothing that hasn't changed.
+        var next: core.plugin.Host = .{ .gpa = project.gpa, .describer = "/proc/self/exe", .cache_path = plugin_cache };
+        defer next.deinit();
+        next.startScan(p.io, p.app.settings.plugins);
+        try expect(next.offers.items.len == found, "the next start lists them from the cache, at once");
+        var checks: usize = 0;
+        while (next.scanning() and checks < 2000) : (checks += 1) {
+            next.poll();
+            std.Io.sleep(p.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        try expect(!next.scanning() and next.offers.items.len == found, "and checks them quickly, in the background");
+    }
+    {
+        const offered = p.app.dialog.dropdown;
+        try expect(std.mem.eql(u8, offered.items[offered.count - 1].label(), "Rescan plugins"), "the list ends with a rescan");
+        p.click(dropdown.List.row(offered.rect(width, height), offered.count - 1));
+        try expect(p.app.plugins.scanning(), "which scans again");
+        waited = 0;
+        while (p.app.plugins.scanning() and waited < 120 * 60) : (waited += 1) {
+            p.frames(1);
+            std.Io.sleep(p.io, .fromMilliseconds(16), .awake) catch {};
+        }
+        try expect(p.app.plugins.offers.items.len == found, "and finds them all again");
+        p.click(mixer.Panel.of(content, &p.app, 1).effect(0));
+    }
     const list = p.app.dialog.dropdown;
     try expect(list.count > p.app.plugins.ownOffers().len, "and offered after our own");
     // After our own plugins.

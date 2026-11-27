@@ -120,6 +120,8 @@ pub fn main(init: std.process.Init) !void {
         .state_path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(config) orelse ".", core.state.file_name }),
         .home = home,
         .plugins = if (options.plugins.items.len > 0) options.plugins.items else try core.plugin.standardFolders(arena, home),
+        // A run with folders of its own doesn't touch the list of the usual ones.
+        .plugin_cache = if (options.plugins.items.len > 0) null else try core.plugin.scan_cache.filePath(arena, init.environ_map.get("XDG_CACHE_HOME"), home),
     });
     defer app.deinit();
     // Plugins are scanned by this same program, in a process of its own.

@@ -52,5 +52,6 @@ test {
     _ = clap;
     _ = own_plugins;
     _ = plugin;
+    _ = plugin.scan_cache;
     _ = editor;
 }

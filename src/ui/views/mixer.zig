@@ -195,6 +195,8 @@ pub const Mixer = struct {
     /// The plugins the open "Add effect" list offers after our own, as indices into the
     /// plugin host's offers.
     plugin_choices: [dropdown.max_items]usize = undefined,
+    /// The item of "Add effect" that scans for plugins again.
+    rescan_item: ?usize = null,
 
     pub fn update(self: *Mixer, peaks: [insert_count][2]f32, dt: f32) void {
         for (&self.meters, peaks) |*pair, peak| {
@@ -237,7 +239,9 @@ pub const Mixer = struct {
         if (app.takePick(.mixer_effect)) |n| {
             // Our own come first, then the plugins found.
             const own = app.plugins.ownOffers();
-            if (n < own.len) app.addPluginEffect(i, own[n]) else app.addPluginEffect(i, app.plugins.offers.items[self.plugin_choices[n - own.len]]);
+            if (n == self.rescan_item) {
+                app.rescanPlugins();
+            } else if (n < own.len) app.addPluginEffect(i, own[n]) else app.addPluginEffect(i, app.plugins.offers.items[self.plugin_choices[n - own.len]]);
         }
         const at: Panel = .of(content, app, i);
 
@@ -334,12 +338,19 @@ pub const Mixer = struct {
             for (app.plugins.ownOffers()) |offer| menu.add(offer.class.label(), .{ .hint = "built in" });
             var n: usize = 0;
             for (app.plugins.offers.items, 0..) |offer, k| {
-                if (offer.class.kind == .instrument or menu.count == dropdown.max_items) continue;
+                // The last item is the scan's.
+                if (offer.class.kind == .instrument or menu.count == dropdown.max_items - 1) continue;
                 menu.add(offer.class.label(), .{ .hint = offer.format().label(), .divided = n == 0 });
                 self.plugin_choices[n] = k;
                 n += 1;
             }
-            if (app.plugins.scanning()) menu.add("Looking for plugins…", .{ .enabled = false, .divided = true });
+            self.rescan_item = null;
+            if (app.plugins.scanning()) {
+                menu.add("Looking for plugins…", .{ .enabled = false, .divided = true });
+            } else {
+                self.rescan_item = menu.count;
+                menu.add("Rescan plugins", .{ .divided = true });
+            }
             app.openDropdown(menu);
         }
     }

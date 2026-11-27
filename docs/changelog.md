@@ -141,9 +141,17 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   out after the end (one-shot samples play on, plugins get their note-offs) until half a second
   is quiet, at most 30 s, or is cut at the end. A bar shows how far it is and Cancel stops it;
   then its length, its peak, and a warning when 16 or 24 bits clip. Playback stops meanwhile.
+- The plugin list is kept between runs (`~/.cache/toonbank/plugins.json`): "Add effect" and
+  "Add" show it at once, and the scan in the background only opens plugin files that are new
+  or changed. "Rescan plugins" at the end of both lists opens them all again.
 
 ### Decided
 
+- A plugin file counts as unchanged by its size and change time; for a VST 3 bundle those of
+  the library inside, as the bundle's folder keeps its time when the library is replaced. A
+  file that failed to describe is kept as holding nothing, so a crashing plugin doesn't cost
+  every start a minute; "Rescan plugins" tries it again. The cache lives in `~/.cache`, not
+  beside the config: it can be thrown away.
 - A render plays the project's own plugins on a thread of its own, not copies: the live
   engine is told to hold (`Command.hold`; it lets its notes go, answers `held`, then plays
   nothing and reaches into no plugin until `unhold`). Every plugin is reset (switched off and

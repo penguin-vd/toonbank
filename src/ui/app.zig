@@ -58,6 +58,8 @@ pub const Settings = struct {
     plugins: []const []const u8 = &.{},
     /// Make plugins' editors without showing them: for the probe.
     hidden_plugin_windows: bool = false,
+    /// Where the plugin scan's results are kept between runs; null keeps none.
+    plugin_cache: ?[]const u8 = null,
 };
 
 pub const App = struct {
@@ -140,7 +142,7 @@ pub const App = struct {
             .history = try .init(gpa, project),
             .loader = .{ .gpa = gpa, .io = io },
             .browser = .init(gpa, io, settings.library),
-            .plugins = .{ .gpa = gpa },
+            .plugins = .{ .gpa = gpa, .cache_path = settings.plugin_cache },
             .plugin_windows = .{ .gpa = gpa, .hidden = settings.hidden_plugin_windows },
         };
         self.recallWidgets();
@@ -246,7 +248,8 @@ pub const App = struct {
         self.settle();
         self.flush();
         self.plugin_windows.update(self, input.left_pressed or input.right_pressed);
-        self.plugins.poll();
+        // A plugin list that is open picks by index: the new list waits for it to close.
+        if (self.dialog != .dropdown) self.plugins.poll();
         self.passPluginEdits();
         self.rememberWidgets();
         ui.end();
@@ -809,6 +812,11 @@ pub const App = struct {
 
     /// Lists the plugins in the plugin folders, the first time it is asked: in the background,
     /// each described in a process of its own (see `core.plugin.Host.describer`).
+    /// Opens every plugin file again, in the background.
+    pub fn rescanPlugins(self: *App) void {
+        self.plugins.rescan(self.io, self.settings.plugins);
+    }
+
     pub fn scanPlugins(self: *App) void {
         self.plugins.startScan(self.io, self.settings.plugins);
     }

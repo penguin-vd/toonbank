@@ -18,6 +18,7 @@ const vst2 = @import("vst2.zig");
 const clap = @import("clap.zig");
 const own = @import("../plugins/plugins.zig");
 const types = @import("types.zig");
+pub const scan_cache = @import("scan_cache.zig");
 
 pub const Param = types.Param;
 pub const Note = types.Note;
@@ -219,6 +220,10 @@ pub const Host = struct {
     scanner: ?*Scanner = null,
     /// Our own plugins, offered without a scan. Filled by `ownOffers`.
     own_offers: std.ArrayList(Offer) = .empty,
+    /// Where the background scan's results are kept between runs (`scan_cache`): the list is
+    /// there at once, and only new or changed files are opened. Null keeps nothing.
+    cache_path: ?[]const u8 = null,
+    io: ?std.Io = null,
 
     pub fn deinit(self: *Host) void {
         if (self.scanner) |scanner| scanner.stop();
@@ -290,14 +295,44 @@ pub const Host = struct {
 
     /// Lists the plugins in `folders`, once: in the background with a `describer`, else here
     /// and now. `poll` takes what the background scan found.
+    /// With a cache, what it holds is offered at once, and the background scan only opens the
+    /// files that changed since.
     pub fn startScan(self: *Host, io: std.Io, folders: []const []const u8) void {
         if (self.scanned or self.scanner != null) return;
-        const program = self.describer orelse return self.scan(io, folders);
-        self.scanner = Scanner.start(io, program, folders) catch |err| {
+        if (self.describer == null) return self.scan(io, folders);
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const known = if (self.cache_path) |path| scan_cache.load(arena.allocator(), io, path) else &.{};
+        if (self.offers.items.len == 0) for (known) |entry| for (entry.plugins) |line| {
+            if (parseLine(line)) |class| self.offer(entry.path, class);
+        };
+        self.startScanner(io, folders, known);
+    }
+
+    /// Opens every plugin file in `folders` again, in the background, changed or not; the list
+    /// stays as it is until the scan is done. Not while one is going.
+    pub fn rescan(self: *Host, io: std.Io, folders: []const []const u8) void {
+        if (self.scanner != null) return;
+        if (self.describer == null) {
+            self.clearOffers();
+            return self.scan(io, folders);
+        }
+        self.scanned = false;
+        self.startScanner(io, folders, &.{});
+    }
+
+    fn startScanner(self: *Host, io: std.Io, folders: []const []const u8, known: []const scan_cache.Entry) void {
+        self.io = io;
+        self.scanner = Scanner.start(io, self.describer.?, folders, known) catch |err| {
             std.log.warn("can't scan for plugins: {s}", .{@errorName(err)});
             self.scanned = true;
             return;
         };
+    }
+
+    fn clearOffers(self: *Host) void {
+        for (self.offers.items) |item| self.gpa.free(item.bundle);
+        self.offers.clearRetainingCapacity();
     }
 
     /// Whether the background scan is still going.
@@ -305,12 +340,18 @@ pub const Host = struct {
         return self.scanner != null;
     }
 
-    /// Takes the plugins the background scan found, once it is done. Every UI frame.
+    /// Takes the plugins the background scan found, once it is done, in place of the list, and
+    /// keeps them in the cache. Every UI frame, except while something holds an index into
+    /// `offers`.
     pub fn poll(self: *Host) void {
         const scanner = self.scanner orelse return;
         if (!scanner.done.load(.acquire)) return;
         scanner.thread.join();
-        for (scanner.found.items) |item| if (!self.offered(item.bundle)) self.offer(item.bundle, item.class);
+        self.clearOffers();
+        for (scanner.found.items) |item| self.offer(item.bundle, item.class);
+        if (self.cache_path) |path| scan_cache.save(self.gpa, self.io.?, path, scanner.seen.items) catch |err| {
+            std.log.warn("can't keep the plugin list in {s}: {s}", .{ path, @errorName(err) });
+        };
         scanner.destroy();
         self.scanner = null;
         self.scanned = true;
@@ -419,6 +460,12 @@ pub const Scanner = struct {
     io: std.Io,
     program: []u8,
     folders: [][]u8,
+    /// Holds `known` and `seen`.
+    arena: std.heap.ArenaAllocator = .init(a),
+    /// What the last scan saw: a file that hasn't changed since isn't opened again.
+    known: []const scan_cache.Entry = &.{},
+    /// Every plugin file this scan saw, for the cache.
+    seen: std.ArrayList(scan_cache.Entry) = .empty,
     /// The bundles' paths are owned.
     found: std.ArrayList(Offer) = .empty,
     done: std.atomic.Value(bool) = .init(false),
@@ -427,11 +474,12 @@ pub const Scanner = struct {
 
     const a = std.heap.c_allocator;
 
-    fn start(io: std.Io, program: []const u8, folders: []const []const u8) !*Scanner {
+    fn start(io: std.Io, program: []const u8, folders: []const []const u8, known: []const scan_cache.Entry) !*Scanner {
         const self = try a.create(Scanner);
         errdefer a.destroy(self);
         self.* = .{ .io = io, .program = try a.dupe(u8, program), .folders = try a.alloc([]u8, folders.len) };
         for (self.folders, folders) |*to, from| to.* = a.dupe(u8, from) catch &.{};
+        self.known = copyEntries(self.arena.allocator(), known) catch &.{};
         self.thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
             self.destroy();
             return err;
@@ -453,13 +501,36 @@ pub const Scanner = struct {
             const path = std.fs.path.join(a, &.{ folder, entry.name }) catch continue;
             defer a.free(path);
             if (Format.candidate(entry.name)) {
-                describeApart(self.io, self.program, path, &self.found) catch |err| {
-                    std.log.warn("can't open {s}: {s}", .{ path, @errorName(err) });
-                };
+                self.look(path) catch |err| std.log.warn("can't list {s}: {s}", .{ path, @errorName(err) });
             } else if (depth < max_depth and (entry.kind == .directory or entry.kind == .sym_link)) {
                 self.walk(path, depth + 1);
             }
         }
+    }
+
+    /// Lists the plugins in the file at `path`: from the last scan if it hasn't changed, else
+    /// by asking a process of its own.
+    fn look(self: *Scanner, path: []const u8) !void {
+        const arena = self.arena.allocator();
+        const print = fingerprint(self.io, path) orelse return;
+        if (scan_cache.find(self.known, path)) |old| if (old.same(print.size, print.modified)) {
+            for (old.plugins) |line| {
+                const class = parseLine(line) orelse continue;
+                try self.found.append(a, .{ .bundle = try a.dupe(u8, path), .class = class });
+            }
+            return self.seen.append(arena, old);
+        };
+        const before = self.found.items.len;
+        describeApart(self.io, self.program, path, &self.found) catch |err| {
+            std.log.warn("can't open {s}: {s}", .{ path, @errorName(err) });
+        };
+        const lines = try arena.alloc([]const u8, self.found.items.len - before);
+        for (lines, self.found.items[before..]) |*line, offer| {
+            var buffer: [256]u8 = undefined;
+            const written = try describeLine(&buffer, offer.class);
+            line.* = try arena.dupe(u8, written[0 .. written.len - 1]);
+        }
+        try self.seen.append(arena, .{ .path = try arena.dupe(u8, path), .size = print.size, .modified = print.modified, .plugins = lines });
     }
 
     /// When the host goes: waits for a scan that is done, else leaves it behind, told to stop.
@@ -471,6 +542,7 @@ pub const Scanner = struct {
     }
 
     fn destroy(self: *Scanner) void {
+        self.arena.deinit();
         for (self.found.items) |item| a.free(item.bundle);
         self.found.deinit(a);
         for (self.folders) |folder| a.free(folder);
@@ -479,6 +551,30 @@ pub const Scanner = struct {
         a.destroy(self);
     }
 };
+
+fn copyEntries(arena: std.mem.Allocator, entries: []const scan_cache.Entry) ![]const scan_cache.Entry {
+    const copies = try arena.alloc(scan_cache.Entry, entries.len);
+    for (copies, entries) |*copy, entry| {
+        const lines = try arena.alloc([]const u8, entry.plugins.len);
+        for (lines, entry.plugins) |*line, from| line.* = try arena.dupe(u8, from);
+        copy.* = .{ .path = try arena.dupe(u8, entry.path), .size = entry.size, .modified = entry.modified, .plugins = lines };
+    }
+    return copies;
+}
+
+/// What says a plugin file changed: the size and change time of its library (inside a VST 3
+/// bundle, whose folder keeps its time when the library is replaced), else of the file.
+fn fingerprint(io: std.Io, path: []const u8) ?struct { size: u64, modified: i64 } {
+    const cwd = std.Io.Dir.cwd();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const library = if (Format.of(path) == .vst3)
+        std.fmt.bufPrint(&buffer, "{s}/Contents/x86_64-linux/{s}.so", .{ std.mem.trimEnd(u8, path, "/"), std.fs.path.stem(path) }) catch path
+    else
+        path;
+    const stat = cwd.statFile(io, library, .{}) catch cwd.statFile(io, path, .{}) catch return null;
+    const nanoseconds = std.math.cast(i64, stat.mtime.nanoseconds) orelse std.math.maxInt(i64);
+    return .{ .size = stat.size, .modified = nanoseconds };
+}
 
 /// How long a plugin file may take to describe itself: through yabridge, Wine starts first.
 const describe_timeout: std.Io.Duration = .fromSeconds(60);
