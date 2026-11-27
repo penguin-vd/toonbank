@@ -445,11 +445,16 @@ pub const Project = struct {
     /// The current pattern or the song, as the engine plays it. The caller owns the graph until
     /// the engine takes it.
     pub fn compile(self: *const Project, gpa: std.mem.Allocator) !*RenderGraph {
+        return self.compileAs(gpa, self.mode);
+    }
+
+    /// `compile`, for the pattern or the song whichever the project is in.
+    pub fn compileAs(self: *const Project, gpa: std.mem.Allocator, mode: Mode) !*RenderGraph {
         if (!(self.bpm >= min_bpm and self.bpm <= max_bpm)) return error.TempoOutOfRange;
 
         var events: std.ArrayList(NoteEvent) = .empty;
         errdefer events.deinit(gpa);
-        const loop = switch (self.mode) {
+        const loop = switch (mode) {
             .pattern => blk: {
                 const pattern = self.currentPattern();
                 try self.place(gpa, &events, pattern, 0, pattern.length());
@@ -477,7 +482,7 @@ pub const Project = struct {
         const graph = try gpa.create(RenderGraph);
         errdefer gpa.destroy(graph);
         graph.* = .{
-            .mode = self.mode,
+            .mode = mode,
             .bpm = self.bpm,
             .loop_ticks = loop,
             .inserts = self.inserts,

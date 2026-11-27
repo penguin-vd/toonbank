@@ -1,8 +1,14 @@
-//! Renders the engine into memory, no audio device: for tests now, WAV export later.
+//! Renders the engine without an audio device: into memory for the tests, into a WAV file for
+//! the user.
 
 const std = @import("std");
 const Engine = @import("../engine/engine.zig").Engine;
 const midi = @import("../engine/midi.zig");
+const time = @import("../engine/time.zig");
+const wav = @import("../io/wav_writer.zig");
+const project_zig = @import("../model/project.zig");
+const Project = project_zig.Project;
+const Mode = project_zig.Mode;
 
 pub const Buffer = struct {
     left: []f32,
@@ -43,3 +49,150 @@ pub fn renderMidi(gpa: std.mem.Allocator, engine: *Engine, frames: usize, block_
     }
     return .{ .left = left, .right = right };
 }
+
+/// Renders a project's song or pattern into a WAV file on a thread of its own, once through,
+/// then lets it ring out. The plugins it plays must not be run by anyone else meanwhile: hold
+/// the live engine first (`Command.hold`).
+pub const Export = struct {
+    pub const Options = struct {
+        format: wav.Format = .pcm24,
+        /// Play on after the end until the sound dies away; else stop at the end.
+        ring_out: bool = true,
+    };
+
+    /// The longest ring-out.
+    pub const max_tail_seconds = 30;
+    /// Quiet this long ends the ring-out.
+    pub const quiet_seconds = 0.5;
+    /// Below this (-100 dB) counts as quiet.
+    pub const quiet_level: f32 = 1e-5;
+    /// Any size gives the same file.
+    const block = 1024;
+
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    engine: *Engine,
+    options: Options,
+    sample_rate: u32,
+    /// Frames of the song or pattern, without the ring-out.
+    length: u64,
+    file: std.Io.File.Atomic,
+    thread: std.Thread = undefined,
+    /// Frames rendered so far, ring-out included.
+    frames: std.atomic.Value(u64) = .init(0),
+    cancel: std.atomic.Value(bool) = .init(false),
+    finished: std.atomic.Value(bool) = .init(false),
+    /// What the thread came to. The rest is valid once `finished`.
+    result: anyerror!void = {},
+    /// The loudest sample, linear.
+    peak: f32 = 0,
+    /// Frames after the end.
+    tail: u64 = 0,
+
+    /// Compiles `mode` of `project` and starts rendering it to `path`, which is replaced once
+    /// it is done. `project` may change afterwards; the graph holds what it needs.
+    pub fn start(gpa: std.mem.Allocator, io: std.Io, project: *const Project, mode: Mode, sample_rate: u32, path: []const u8, options: Options) !*Export {
+        const graph = try project.compileAs(gpa, mode);
+        var graph_owned = true;
+        defer if (graph_owned) graph.destroy(gpa);
+        const engine = try gpa.create(Engine);
+        errdefer gpa.destroy(engine);
+        engine.* = .init(sample_rate);
+        const tempo: time.TempoMap = .{ .frames_per_tick = time.framesPerTick(graph.bpm, sample_rate) };
+        const self = try gpa.create(Export);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .engine = engine,
+            .options = options,
+            .sample_rate = sample_rate,
+            .length = tempo.frameOf(graph.loop_ticks),
+            .file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .make_path = true }),
+        };
+        errdefer self.file.deinit(io);
+        // The queue is empty: these fit.
+        std.debug.assert(engine.commands.push(.{ .set_graph = graph }));
+        graph_owned = false;
+        std.debug.assert(engine.commands.push(.play));
+        errdefer engine.releaseGraphs(gpa);
+        self.thread = try .spawn(.{}, run, .{self});
+        return self;
+    }
+
+    /// Waits for the thread. UI thread: the graph's references are let go here.
+    pub fn deinit(self: *Export) void {
+        self.thread.join();
+        self.engine.releaseGraphs(self.gpa);
+        self.gpa.destroy(self.engine);
+        self.file.deinit(self.io);
+        self.gpa.destroy(self);
+    }
+
+    pub fn done(self: *const Export) bool {
+        return self.finished.load(.acquire);
+    }
+
+    /// 0 to 1, the ring-out not counted.
+    pub fn progress(self: *const Export) f32 {
+        if (self.length == 0) return 1;
+        const frames = self.frames.load(.monotonic);
+        return @floatCast(@min(1, @as(f64, @floatFromInt(frames)) / @as(f64, @floatFromInt(self.length))));
+    }
+
+    fn run(self: *Export) void {
+        self.result = self.work();
+        self.finished.store(true, .release);
+    }
+
+    fn work(self: *Export) !void {
+        var buffer: [64 * 1024]u8 = undefined;
+        var file_writer = self.file.file.writer(self.io, &buffer);
+        const w = &file_writer.interface;
+        try w.writeAll(&wav.header(self.options.format, self.sample_rate, 0));
+        var encoder: wav.Encoder = .{ .format = self.options.format };
+        var left: [block]f32 = undefined;
+        var right: [block]f32 = undefined;
+
+        var frames: u64 = 0;
+        while (frames < self.length) {
+            if (self.cancel.load(.monotonic)) return error.Canceled;
+            const n: usize = @intCast(@min(block, self.length - frames));
+            self.engine.process(left[0..n], right[0..n]);
+            self.measure(left[0..n], right[0..n]);
+            try encoder.write(w, left[0..n], right[0..n]);
+            frames += n;
+            self.frames.store(frames, .monotonic);
+        }
+
+        if (self.options.ring_out) {
+            self.engine.finish();
+            const most: u64 = max_tail_seconds * @as(u64, self.sample_rate);
+            const quiet_frames: u64 = @intFromFloat(quiet_seconds * @as(f64, @floatFromInt(self.sample_rate)));
+            var quiet: u64 = 0;
+            while (self.tail < most and quiet < quiet_frames) {
+                if (self.cancel.load(.monotonic)) return error.Canceled;
+                const n: usize = @intCast(@min(block, most - self.tail));
+                self.engine.process(left[0..n], right[0..n]);
+                // Stops on the frame the quiet is long enough, whatever the block.
+                var kept: usize = 0;
+                while (kept < n and quiet < quiet_frames) : (kept += 1) {
+                    const loud = @max(@abs(left[kept]), @abs(right[kept])) >= quiet_level;
+                    quiet = if (loud) 0 else quiet + 1;
+                }
+                self.measure(left[0..kept], right[0..kept]);
+                try encoder.write(w, left[0..kept], right[0..kept]);
+                self.tail += kept;
+                self.frames.store(frames + self.tail, .monotonic);
+            }
+        }
+
+        try w.flush();
+        try self.file.file.writePositionalAll(self.io, &wav.header(self.options.format, self.sample_rate, frames + self.tail), 0);
+        try self.file.replace(self.io);
+    }
+
+    fn measure(self: *Export, left: []const f32, right: []const f32) void {
+        for (left, right) |l, r| self.peak = @max(self.peak, @abs(l), @abs(r));
+    }
+};

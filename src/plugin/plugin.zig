@@ -123,6 +123,13 @@ pub const Instance = union(Format) {
         };
     }
 
+    /// Forgets what it plays and its tails. UI thread, while no block runs it.
+    pub fn reset(self: Instance) void {
+        switch (self) {
+            inline else => |i| i.reset(),
+        }
+    }
+
     /// Audio thread.
     pub fn queueChange(self: Instance, id: u32, normalized: f64) void {
         switch (self) {

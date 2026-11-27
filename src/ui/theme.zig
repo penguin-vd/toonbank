@@ -494,6 +494,14 @@ pub const dialog = struct {
     pub const list_rows = 7;
     /// How dark the window gets behind a dialog.
     pub const dim = 0.6;
+    /// A row of options, with its name before them.
+    pub const option_row = 34;
+    pub const option_label = 64;
+    pub const option_width = 100;
+    pub const option_height = 26;
+    pub const option_gap = 2;
+    /// A progress bar.
+    pub const bar_height = 4;
 };
 
 pub const toast = struct {

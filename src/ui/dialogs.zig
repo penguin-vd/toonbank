@@ -11,10 +11,13 @@ const text = @import("text.zig");
 const button = @import("components/button.zig");
 const TextField = @import("components/text_field.zig").TextField;
 const dropdown = @import("components/dropdown.zig");
+const tab = @import("components/tab.zig");
 const Ui = @import("ui.zig").Ui;
 
 const Rect = rl.Rectangle;
 const extension = core.project_file.extension;
+const Format = core.wav_writer.Format;
+const Mode = core.project.Mode;
 const metrics = theme.dialog;
 
 /// What waits for unsaved changes to be dealt with.
@@ -25,6 +28,7 @@ pub const MenuItem = enum {
     open,
     save,
     save_as,
+    render,
     undo,
     redo,
 
@@ -34,6 +38,7 @@ pub const MenuItem = enum {
             .open => "Open\u{2026}",
             .save => "Save",
             .save_as => "Save as\u{2026}",
+            .render => "Render to WAV\u{2026}",
             .undo => "Undo",
             .redo => "Redo",
         };
@@ -45,6 +50,7 @@ pub const MenuItem = enum {
             .open => "Ctrl+O",
             .save => "Ctrl+S",
             .save_as => "Ctrl+Shift+S",
+            .render => "Ctrl+R",
             .undo => "Ctrl+Z",
             .redo => "Ctrl+Y",
         };
@@ -64,6 +70,10 @@ pub const Choice = union(enum) {
     discard: Action,
     /// An item of a dropdown's list.
     pick: usize,
+    /// Render to the path the render dialog holds.
+    render,
+    /// Stop the render under way.
+    cancel_render,
 };
 
 pub const SaveAs = struct {
@@ -138,6 +148,53 @@ pub const Open = struct {
     }
 };
 
+/// Rendering the song or a pattern to a WAV file: its settings, then how far it is, then what
+/// came of it. The app runs the render.
+pub const Render = struct {
+    /// Where renders go. Owned.
+    folder: []const u8,
+    name: TextField = .{ .icon = false },
+    mode: Mode,
+    /// The current pattern, counted from 0.
+    pattern: usize,
+    format: Format = .pcm24,
+    ring_out: bool = true,
+    /// Lengths of the song and the pattern, without a ring-out.
+    song_seconds: f64,
+    pattern_seconds: f64,
+    bpm: f64,
+    sample_rate: u32,
+    phase: Phase = .setup,
+    replacing: bool = false,
+    problem: ?[:0]const u8 = null,
+    path_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
+    /// While it renders, 0 to 1.
+    progress: f32 = 0,
+    /// Once done: the file's length and how much of it rang out, and its loudest sample.
+    seconds: f64 = 0,
+    tail_seconds: f64 = 0,
+    peak: f32 = 0,
+    failure: ?anyerror = null,
+
+    pub const Phase = enum { setup, rendering, done, failed };
+
+    pub fn path(self: *const Render) []const u8 {
+        return self.path_buffer[0..self.path_len];
+    }
+
+    pub fn shownName(self: *const Render) []const u8 {
+        return std.fs.path.stem(self.path());
+    }
+
+    pub fn length(self: *const Render) f64 {
+        return if (self.mode == .song) self.song_seconds else self.pattern_seconds;
+    }
+};
+
+/// The option rows of the render dialog.
+pub const RenderRow = enum { what, format, end };
+
 pub const Dialog = union(enum) {
     none,
     menu,
@@ -146,10 +203,12 @@ pub const Dialog = union(enum) {
     save_as: SaveAs,
     open: Open,
     unsaved: Action,
+    render: Render,
 
     pub fn deinit(self: *Dialog, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .save_as => |*save| gpa.free(save.folder),
+            .render => |*render| gpa.free(render.folder),
             .open => |*open| open.arena.deinit(),
             else => {},
         }
@@ -181,7 +240,7 @@ pub fn card(dialog: std.meta.Tag(Dialog), width: f32, height: f32) Rect {
         .save_as => metrics.line + metrics.field_height + metrics.line + metrics.button_height,
         .open => metrics.field_height + theme.space.s + metrics.list_rows * metrics.row_height + metrics.line,
         .unsaved => 2 * metrics.line + metrics.button_height,
-        .none, .menu, .dropdown => 0,
+        .none, .menu, .dropdown, .render => 0,
     };
     const tall = theme.widget.title_height + inner + metrics.pad;
     return .{
@@ -189,6 +248,47 @@ pub fn card(dialog: std.meta.Tag(Dialog), width: f32, height: f32) Rect {
         .y = @round((height - tall) / 2),
         .width = metrics.width,
         .height = tall,
+    };
+}
+
+/// The render dialog's card, as tall as its phase needs.
+pub fn renderCard(phase: Render.Phase, width: f32, height: f32) Rect {
+    const rows: f32 = @floatFromInt(std.enums.values(RenderRow).len);
+    const inner: f32 = switch (phase) {
+        .setup => metrics.line + metrics.field_height + theme.space.m + rows * metrics.option_row + metrics.line,
+        .rendering => metrics.line + progressGap() + metrics.line,
+        .done => 3 * metrics.line,
+        .failed => 2 * metrics.line,
+    };
+    const tall = theme.widget.title_height + inner + theme.space.xs + metrics.button_height + metrics.pad;
+    return .{
+        .x = @round((width - metrics.width) / 2),
+        .y = @round((height - tall) / 2),
+        .width = metrics.width,
+        .height = tall,
+    };
+}
+
+/// The bar and the room around it.
+fn progressGap() f32 {
+    return theme.space.s + metrics.bar_height + theme.space.l;
+}
+
+/// The name field of the render dialog.
+pub fn renderField(area: Rect) Rect {
+    const inner = body(area);
+    return .{ .x = inner.x, .y = inner.y + metrics.line, .width = inner.width, .height = metrics.field_height };
+}
+
+/// Option `n` of `row` in the render dialog.
+pub fn renderOption(area: Rect, which: RenderRow, n: usize) Rect {
+    const name = renderField(area);
+    const top = name.y + name.height + theme.space.m + @as(f32, @floatFromInt(@backingInt(which))) * metrics.option_row;
+    return .{
+        .x = name.x + metrics.option_label + @as(f32, @floatFromInt(n)) * (metrics.option_width + metrics.option_gap),
+        .y = top + (metrics.option_row - metrics.option_height) / 2,
+        .width = metrics.option_width,
+        .height = metrics.option_height,
     };
 }
 
@@ -358,4 +458,142 @@ pub fn drawOpen(ui: *Ui, area: Rect, open: *Open) Choice {
     ui.popClip();
     ui.fonts.drawIn(.label, open.folder, .{ .x = rows.x, .y = rows.y + rows.height, .width = rows.width, .height = metrics.line }, theme.color.soft, .left);
     return chosen;
+}
+
+/// `seconds` as m:ss.
+fn clock(buffer: []u8, seconds: f64) [:0]const u8 {
+    const whole: u64 = @intFromFloat(@max(0, @round(seconds)));
+    return text.format(buffer, "{d}:{d:0>2}", .{ whole / 60, whole % 60 });
+}
+
+pub fn drawRender(ui: *Ui, io: std.Io, area: Rect, render: *Render) Choice {
+    var title_buffer: [256]u8 = undefined;
+    const title: []const u8 = switch (render.phase) {
+        .setup => "Render to WAV",
+        .rendering => text.format(&title_buffer, "Rendering {s}", .{render.shownName()}),
+        .done => text.format(&title_buffer, "Rendered {s}", .{render.shownName()}),
+        .failed => text.format(&title_buffer, "Couldn't render {s}", .{render.shownName()}),
+    };
+    drawCard(ui, area, title);
+    const inner = body(area);
+    const lines = struct {
+        fn at(rect: Rect, n: f32) Rect {
+            return .{ .x = rect.x, .y = rect.y + n * metrics.line, .width = rect.width, .height = metrics.line };
+        }
+    };
+    var buffer: [std.fs.max_path_bytes + 64]u8 = undefined;
+    var other: [64]u8 = undefined;
+    var more: [64]u8 = undefined;
+    switch (render.phase) {
+        .setup => return drawRenderSetup(ui, io, area, render),
+        .rendering => {
+            const what = if (render.mode == .song) "Song" else text.format(&other, "Pattern {d}", .{render.pattern + 1});
+            ui.fonts.drawIn(.body, text.format(&buffer, "{s}, {s}", .{ what, render.format.label() }), lines.at(inner, 0), theme.color.text, .left);
+            const done = clock(&other, render.progress * render.length());
+            const total = clock(&more, render.length());
+            ui.fonts.drawIn(.body, text.format(&buffer, "{s} of {s}", .{ done, total }), lines.at(inner, 0), theme.color.soft, .right);
+            const bar: Rect = .{ .x = inner.x, .y = inner.y + metrics.line + theme.space.s, .width = inner.width, .height = metrics.bar_height };
+            paint.rounded(bar, metrics.bar_height / 2, theme.color.hover);
+            if (render.progress > 0) paint.rounded(.{ .x = bar.x, .y = bar.y, .width = @max(metrics.bar_height, bar.width * render.progress), .height = bar.height }, metrics.bar_height / 2, theme.color.text);
+            const note = lines.at(inner, 1);
+            ui.fonts.drawIn(.body, "Playback stops while it renders.", .{ .x = note.x, .y = note.y + progressGap(), .width = note.width, .height = note.height }, theme.color.soft, .left);
+            if (button.labelled(ui, choice(area, 0), .raised, "Cancel") or ui.input.escape) return .cancel_render;
+        },
+        .done => {
+            const length = clock(&other, render.seconds);
+            const summary = if (render.tail_seconds >= 0.05)
+                text.format(&buffer, "{s}, with {d:.1} s of ring-out", .{ length, render.tail_seconds })
+            else
+                text.format(&buffer, "{s}", .{length});
+            ui.fonts.drawIn(.body, summary, lines.at(inner, 0), theme.color.text, .left);
+            const db = if (render.peak > 0) 20 * std.math.log10(render.peak) else -std.math.inf(f32);
+            const clipped = render.peak > 1 and render.format != .float32;
+            const peak = if (std.math.isInf(db)) "Silent" else text.format(&more, "Peak {s}{d:.1} dB", .{ if (db > 0) "+" else "", db });
+            ui.fonts.drawIn(.body, peak, lines.at(inner, 0), if (clipped) theme.color.warn else theme.color.soft, .right);
+            ui.fonts.drawIn(.label, render.path(), lines.at(inner, 1), theme.color.soft, .left);
+            if (clipped) {
+                ui.fonts.drawIn(.body, text.format(&buffer, "Above 0 dB: it clips in {s}.", .{render.format.label()}), lines.at(inner, 2), theme.color.warn, .left);
+            }
+            if (button.labelled(ui, choice(area, 0), .accent, "Done") or ui.input.escape or ui.input.enter) return .close;
+        },
+        .failed => {
+            const why = render.failure orelse error.Unknown;
+            ui.fonts.drawIn(.body, text.format(&buffer, "Error: {s}", .{@errorName(why)}), lines.at(inner, 0), theme.color.warn, .left);
+            ui.fonts.drawIn(.label, render.path(), lines.at(inner, 1), theme.color.soft, .left);
+            if (button.labelled(ui, choice(area, 0), .accent, "Close") or ui.input.escape or ui.input.enter) return .close;
+        },
+    }
+    return .none;
+}
+
+fn drawRenderSetup(ui: *Ui, io: std.Io, area: Rect, render: *Render) Choice {
+    const inner = body(area);
+    var buffer: [std.fs.max_path_bytes + 16]u8 = undefined;
+    ui.fonts.drawIn(.label, text.format(&buffer, "In {s}", .{render.folder}), .{ .x = inner.x, .y = inner.y, .width = inner.width, .height = metrics.line }, theme.color.soft, .left);
+
+    const escape = ui.input.escape;
+    const enter = ui.input.enter;
+    if (escape) return .close;
+    const name_area = renderField(area);
+    if (render.name.frame(ui, .{ .kind = .name }, name_area, "Name")) {
+        render.replacing = false;
+        render.problem = null;
+    }
+
+    var pattern_buffer: [32]u8 = undefined;
+    const pattern = text.format(&pattern_buffer, "Pattern {d}", .{render.pattern + 1});
+    for (std.enums.values(RenderRow)) |which| {
+        const first = renderOption(area, which, 0);
+        const label = switch (which) {
+            .what => "What",
+            .format => "Format",
+            .end => "End",
+        };
+        ui.fonts.drawIn(.body, label, .{ .x = inner.x, .y = first.y, .width = metrics.option_label, .height = first.height }, theme.color.soft, .left);
+        switch (which) {
+            .what => for ([_]Mode{ .song, .pattern }, 0..) |mode, n| {
+                if (tab.draw(ui, renderOption(area, which, n), render.mode == mode, if (mode == .song) "Song" else pattern)) render.mode = mode;
+            },
+            .format => for (std.enums.values(Format), 0..) |format, n| {
+                if (tab.draw(ui, renderOption(area, which, n), render.format == format, format.label())) render.format = format;
+            },
+            .end => for ([_]bool{ true, false }, 0..) |ring, n| {
+                if (tab.draw(ui, renderOption(area, which, n), render.ring_out == ring, if (ring) "Ring out" else "Cut")) render.ring_out = ring;
+            },
+        }
+    }
+
+    const last = renderOption(area, .end, 0);
+    const message: Rect = .{ .x = inner.x, .y = last.y + last.height + (metrics.option_row - metrics.option_height) / 2, .width = inner.width, .height = metrics.line };
+    if (render.problem) |problem| {
+        ui.fonts.drawIn(.label, problem, message, theme.color.warn, .left);
+    } else {
+        var length: [16]u8 = undefined;
+        const rate = @as(f64, @floatFromInt(render.sample_rate)) / 1000;
+        ui.fonts.drawIn(.label, text.format(&buffer, "{s} at {d:.0} BPM, {d} kHz", .{ clock(&length, render.length()), render.bpm, rate }), message, theme.color.soft, .left);
+    }
+
+    if (button.labelled(ui, choice(area, 1), .raised, "Cancel")) return .close;
+    const confirmed = button.labelled(ui, choice(area, 0), .accent, if (render.replacing) "Replace" else "Render");
+    if (!confirmed and !enter) return .none;
+
+    const name = std.mem.trim(u8, render.name.text(), " ");
+    if (name.len == 0 or name[0] == '.' or std.mem.findScalar(u8, name, '/') != null) {
+        render.problem = "A name can't be empty, start with a dot or hold a slash.";
+        return .none;
+    }
+    const ending = if (std.ascii.endsWithIgnoreCase(name, ".wav")) "" else ".wav";
+    const written = std.fmt.bufPrint(&render.path_buffer, "{s}/{s}{s}", .{ render.folder, name, ending }) catch {
+        render.problem = "That name is too long.";
+        return .none;
+    };
+    render.path_len = written.len;
+    const taken = if (std.Io.Dir.cwd().statFile(io, written, .{})) |_| true else |_| false;
+    if (taken and !render.replacing) {
+        render.replacing = true;
+        render.problem = "A file with this name exists.";
+        ui.focus = .{ .kind = .name };
+        return .none;
+    }
+    return .render;
 }

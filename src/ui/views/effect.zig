@@ -11,7 +11,7 @@ const theme = @import("../theme.zig");
 const paint = @import("../paint.zig");
 const text = @import("../text.zig");
 const slider = @import("../components/slider.zig").slider;
-const button = @import("../components/button.zig");
+const tab = @import("../components/tab.zig");
 const window = @import("../components/window.zig");
 const TextField = @import("../components/text_field.zig").TextField;
 const mixer = @import("mixer.zig");
@@ -249,9 +249,7 @@ pub const Effect = struct {
 
         if (self.editor == null) return;
         for ([_]View{ .plugin, .parameters }, [_]Rect{ parts.plugin, parts.parameters }, [_][]const u8{ "Plugin", "Parameters" }) |view, area, label| {
-            const active = self.view == view;
-            if (button.frame(ui, area, if (active) .raised else .ghost)) self.view = view;
-            ui.fonts.drawIn(.strong, label, area, if (active) theme.color.text else theme.color.soft, .centre);
+            if (tab.draw(ui, area, self.view == view, label)) self.view = view;
         }
     }
 

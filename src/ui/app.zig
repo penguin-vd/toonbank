@@ -97,6 +97,10 @@ pub const App = struct {
     picked: ?struct { owner: dropdown.Owner, index: usize } = null,
     /// The user is done: close the window.
     quit: bool = false,
+    /// A render to WAV under way, while the render dialog is up.
+    render: ?*core.offline.Export = null,
+    /// The engine has been told to hold for a render, which starts once it says it does.
+    render_waiting: bool = false,
     /// Which widgets were open when last written down, one bit each.
     remembered: u16 = 0,
 
@@ -145,6 +149,10 @@ pub const App = struct {
 
     /// Leaves the engine's graphs alone: stop the backend, then `Engine.releaseGraphs`.
     pub fn deinit(self: *App) void {
+        if (self.render) |job| {
+            job.cancel.store(true, .monotonic);
+            job.deinit();
+        }
         self.loader.deinit();
         self.browser.deinit();
         self.piano.deinit(self.gpa);
@@ -168,6 +176,7 @@ pub const App = struct {
         const ui = &self.ui;
         ui.begin(input);
         self.takeEvents();
+        self.followRender();
         self.takeLoads();
         // A menu or dialog that was up as the frame began takes the keys and the mouse.
         const modal = self.dialog != .none;
@@ -457,6 +466,7 @@ pub const App = struct {
         return switch (self.dialog) {
             .menu => dialogs.menu(dock.area),
             .dropdown => |*list| list.rect(width, height),
+            .render => |*render| dialogs.renderCard(render.phase, width, height),
             else => dialogs.card(self.dialog, width, height),
         };
     }
@@ -491,6 +501,7 @@ pub const App = struct {
             .unsaved => |action| dialogs.drawUnsaved(ui, area, action, self.projectName()),
             .save_as => |*save| if (modal) dialogs.drawSaveAs(ui, self.io, area, save) else .none,
             .open => |*open| if (modal) dialogs.drawOpen(ui, area, open) else .none,
+            .render => |*render| if (modal) dialogs.drawRender(ui, self.io, area, render) else .none,
         };
         self.choose(choice);
     }
@@ -510,6 +521,7 @@ pub const App = struct {
                     .open => .open,
                     .save => .save,
                     .save_as => .save_as,
+                    .render => .render,
                     .undo => .undo,
                     .redo => .redo,
                 });
@@ -540,7 +552,113 @@ pub const App = struct {
                 self.dialog.deinit(self.gpa);
                 self.perform(action);
             },
+            .render => self.startRender(),
+            .cancel_render => self.cancelRender(),
         }
+    }
+
+    // Rendering to WAV.
+
+    /// Asks what to render, and where.
+    pub fn askRender(self: *App) void {
+        const projects = self.projectsFolder() orelse return;
+        defer self.gpa.free(projects);
+        const folder = std.fs.path.join(self.gpa, &.{ projects, "Renders" }) catch return;
+        const project = self.project;
+        const seconds_per_tick = 60 / (project.bpm * core.time.ppq);
+        self.dialog.deinit(self.gpa);
+        self.dialog = .{ .render = .{
+            .folder = folder,
+            .mode = project.mode,
+            .pattern = project.current,
+            .song_seconds = @as(f64, @floatFromInt(project.songLength())) * seconds_per_tick,
+            .pattern_seconds = @as(f64, @floatFromInt(project.currentPattern().length())) * seconds_per_tick,
+            .bpm = project.bpm,
+            .sample_rate = self.engine.sample_rate,
+        } };
+        self.dialog.render.name.set(self.projectName());
+        self.ui.focus = .{ .kind = .name };
+    }
+
+    /// Stops playback and holds the engine: the render plays the same plugins.
+    fn startRender(self: *App) void {
+        self.send(.hold);
+        self.render_waiting = true;
+        self.dialog.render.phase = .rendering;
+        self.dialog.render.progress = 0;
+    }
+
+    fn cancelRender(self: *App) void {
+        if (self.render) |job| {
+            // Its end is seen by `followRender`.
+            job.cancel.store(true, .monotonic);
+            return;
+        }
+        if (self.render_waiting) {
+            self.render_waiting = false;
+            self.send(.unhold);
+        }
+        self.dialog.deinit(self.gpa);
+    }
+
+    /// Starts the render once the engine holds.
+    fn beginRender(self: *App) void {
+        if (!self.render_waiting) return;
+        self.render_waiting = false;
+        if (self.dialog != .render) return self.send(.unhold);
+        const dialog = &self.dialog.render;
+        // From silence, as if the song had never played.
+        self.resetPlugins();
+        self.render = core.offline.Export.start(self.gpa, self.io, self.project, dialog.mode, self.engine.sample_rate, dialog.path(), .{
+            .format = dialog.format,
+            .ring_out = dialog.ring_out,
+        }) catch |err| {
+            dialog.phase = .failed;
+            dialog.failure = err;
+            self.send(.unhold);
+            return;
+        };
+    }
+
+    /// Shows how far the render is and, once it is done, what came of it.
+    fn followRender(self: *App) void {
+        const job = self.render orelse return;
+        const shown = if (self.dialog == .render) &self.dialog.render else null;
+        if (shown) |dialog| dialog.progress = job.progress();
+        if (!job.done()) return;
+        const rate: f64 = @floatFromInt(job.sample_rate);
+        const result = job.result;
+        const seconds = @as(f64, @floatFromInt(job.length + job.tail)) / rate;
+        const tail_seconds = @as(f64, @floatFromInt(job.tail)) / rate;
+        const peak = job.peak;
+        job.deinit();
+        self.render = null;
+        // What the render left in them mustn't sound when playback starts again.
+        self.resetPlugins();
+        self.send(.unhold);
+        const dialog = shown orelse return;
+        if (result) |_| {
+            dialog.phase = .done;
+            dialog.seconds = seconds;
+            dialog.tail_seconds = tail_seconds;
+            dialog.peak = peak;
+        } else |err| switch (err) {
+            error.Canceled => self.dialog.deinit(self.gpa),
+            else => {
+                dialog.phase = .failed;
+                dialog.failure = err;
+            },
+        }
+    }
+
+    /// Every plugin of the project forgets what it played. Only while the engine holds.
+    fn resetPlugins(self: *App) void {
+        for (self.project.channels.items) |channel| {
+            if (channel.plugin) |plugin| if (plugin.instance) |instance| instance.reset();
+        }
+        for (self.project.effects) |slots| for (slots) |settings| {
+            if (settings.plugin) |plugin| if (plugin.instance) |instance| instance.reset();
+        };
     }
 
     fn shortcut(self: *App, which: input_zig.Command) void {
@@ -549,6 +667,7 @@ pub const App = struct {
             .open => self.request(.open),
             .save => self.saveCommand(null),
             .save_as => self.askName(null),
+            .render => self.askRender(),
             .undo => self.undo(),
             .redo => self.redo(),
             // Editing belongs to the piano roll while it is in front.
@@ -927,6 +1046,7 @@ pub const App = struct {
             .graph_retired => |graph| graph.destroy(self.gpa),
             .midi_key => |key| self.midi_keys[key.key] = key.on,
             .midi_keys_up => self.midi_keys = @splat(false),
+            .held => self.beginRender(),
         };
         for (&self.dock.meters, peak) |*meter, p| meter.update(p, self.ui.input.dt);
         self.mixer.update(inserts, self.ui.input.dt);

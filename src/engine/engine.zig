@@ -51,6 +51,11 @@ pub const Engine = struct {
     /// Keys let go while the pedal is down, which sound until it comes up.
     sustained: [128]bool = @splat(false),
 
+    /// Told to hold: after this block it holds, once `held` has been sent.
+    holding: bool = false,
+    /// Plays nothing and touches no plugin until `unhold`.
+    held: bool = false,
+
     pub fn init(sample_rate: u32) Engine {
         return .{
             .sample_rate = sample_rate,
@@ -73,9 +78,16 @@ pub const Engine = struct {
 
         @memset(left, 0);
         @memset(right, 0);
-        self.render(left, right, input);
-
-        self.meter(left, right);
+        if (!self.held) {
+            self.render(left, right, input);
+            self.meter(left, right);
+            // The block that let the notes go has played: the plugins have heard it.
+            if (self.holding and self.events.push(.held)) {
+                self.holding = false;
+                self.held = true;
+                self.sampler.silence();
+            }
+        }
         self.flushRetired();
         self.sendStatus();
     }
@@ -87,6 +99,15 @@ pub const Engine = struct {
         self.mixer.setSampleRate(sample_rate);
         self.retime(self.bpm);
         self.sampler.silence();
+    }
+
+    /// Ends the song for an offline render, so it rings out instead of looping: the transport
+    /// stops, plugins' notes are let go and notes with a length fade, one-shot samples play on.
+    /// Call from the thread that runs `process`.
+    pub fn finish(self: *Engine) void {
+        self.playing = false;
+        self.sampler.releaseLengths();
+        self.instruments.release(null, false);
     }
 
     /// The playhead within the loop.
@@ -121,8 +142,25 @@ pub const Engine = struct {
             // One retired graph at a time: a further swap, and all that follows it, waits.
             if (command == .set_graph and self.retired != null) return;
             _ = self.commands.pop();
+            // Held, nothing that reaches into a plugin happens: they belong to another thread.
+            if (self.held) switch (command) {
+                .set_plugin_param, .set_instrument_param, .audition, .play => continue,
+                else => {},
+            };
             switch (command) {
                 .play => self.playing = true,
+                .hold => {
+                    self.playing = false;
+                    self.sampler.release(null);
+                    self.instruments.release(null, false);
+                    self.letGo(null);
+                    self.seek(0);
+                    if (!self.held) self.holding = true;
+                },
+                .unhold => {
+                    self.holding = false;
+                    self.held = false;
+                },
                 .stop => {
                     self.playing = false;
                     self.sampler.release(null);

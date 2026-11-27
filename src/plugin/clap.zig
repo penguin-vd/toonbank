@@ -497,6 +497,8 @@ pub const Instance = struct {
 
     // The audio thread's.
     started: bool = false,
+    /// It wouldn't activate again after a `reset`: it is left alone.
+    inactive: bool = false,
     steady: i64 = 0,
     inputs: [max_ports]c.clap_audio_buffer_t = undefined,
     outputs: [max_ports]c.clap_audio_buffer_t = undefined,
@@ -695,7 +697,7 @@ pub const Instance = struct {
             plugin.stop_processing.?(plugin);
             in_audio = false;
         }
-        plugin.deactivate.?(plugin);
+        if (!self.inactive) plugin.deactivate.?(plugin);
         plugin.destroy.?(plugin);
         self.freeParams(gpa);
         gpa.free(self.buffers);
@@ -838,9 +840,25 @@ pub const Instance = struct {
         };
     }
 
+    /// Forgets what it plays and its tails: deactivated and activated again. UI thread, while
+    /// no block runs it; the next block starts it processing again.
+    pub fn reset(self: *Instance) void {
+        const plugin = self.plugin;
+        if (self.started) {
+            in_audio = true;
+            plugin.stop_processing.?(plugin);
+            in_audio = false;
+            self.started = false;
+        }
+        if (!self.inactive) plugin.deactivate.?(plugin);
+        self.inactive = !plugin.activate.?(plugin, self.sample_rate, 1, max_block);
+        if (self.inactive) std.log.err("a CLAP plugin didn't activate again", .{});
+    }
+
     /// Runs `left` and `right` through the plugin in place, with `notes` for an instrument.
     pub fn process(self: *Instance, left: []f32, right: []f32, notes: []const Note, transport: Transport) void {
         std.debug.assert(left.len <= max_block and right.len == left.len);
+        if (self.inactive) return;
         in_audio = true;
         defer in_audio = false;
         const plugin = self.plugin;

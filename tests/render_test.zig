@@ -685,3 +685,108 @@ test "the pitch wheel bends a held sample from its frame on, without a jump, wha
         try testing.expectEqualSlices(f32, reference.left, out.left);
     }
 }
+
+test "a held engine plays nothing until it is let go, after letting its notes go" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    _ = try rig.channel(try ramp(48000, 40_000), &.{0});
+    try rig.play();
+    var first = try rig.render(512, 256);
+    first.deinit(gpa);
+    try rig.send(.hold);
+    var held = try rig.render(256, 256);
+    held.deinit(gpa);
+    var told = false;
+    while (rig.engine.events.pop()) |event| switch (event) {
+        .held => told = true,
+        .graph_retired => |graph| graph.destroy(gpa),
+        else => {},
+    };
+    try testing.expect(told and !rig.engine.playing);
+    // Play is ignored while held: nothing may reach a plugin.
+    try rig.send(.play);
+    var quiet = try rig.render(2048, 256);
+    defer quiet.deinit(gpa);
+    for (quiet.left) |x| try testing.expectEqual(0, x);
+    try rig.send(.unhold);
+    try rig.send(.play);
+    var again = try rig.render(256, 256);
+    defer again.deinit(gpa);
+    try testing.expect(again.left[0] != 0);
+}
+
+/// Renders `rig`'s project to a WAV file in `folder` and reads it back.
+fn exportTo(rig: *Rig, folder: []const u8, options: core.offline.Export.Options) !struct { sample: core.sample.Sample, length: u64, tail: u64 } {
+    const path = try std.fs.path.join(gpa, &.{ folder, "Renders", "out.wav" });
+    defer gpa.free(path);
+    const job = try core.offline.Export.start(gpa, testing.io, &rig.project, rig.project.mode, 48000, path, options);
+    var waited: u32 = 0;
+    while (!job.done()) : (waited += 1) {
+        if (waited == 20_000) {
+            job.cancel.store(true, .monotonic);
+            job.deinit();
+            return error.NeverFinished;
+        }
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const length = job.length;
+    const tail = job.tail;
+    const result = job.result;
+    job.deinit();
+    try result;
+    return .{ .sample = try core.sample.loadWav(gpa, testing.io, path), .length = length, .tail = tail };
+}
+
+test "a render to WAV holds what playback plays, then rings out until it is quiet" {
+    var host: core.plugin.Host = .{ .gpa = gpa };
+    defer host.deinit();
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    // The last step's sample runs past the end of the pattern, and a reverb rings on.
+    _ = try rig.channel(try ramp(48000, 30_000), &.{ 0, 15 });
+    try ownEffect(&host, &rig, 0, 2, null);
+    const length = 96_000; // a bar at 120 BPM
+    try rig.play();
+    var played = try rig.render(length, 256);
+    defer played.deinit(gpa);
+    _ = rig.drain();
+    // As the app does before a render: what playback left in the reverb is forgotten.
+    for (rig.project.effects[0]) |settings| if (settings.plugin) |plugin| plugin.instance.?.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(folder);
+    var file = try exportTo(&rig, folder, .{ .format = .float32 });
+    defer file.sample.deinit(gpa);
+    try testing.expectEqual(length, file.length);
+    try testing.expectEqualSlices(f32, played.left, file.sample.left[0..length]);
+    try testing.expectEqualSlices(f32, played.right, file.sample.right[0..length]);
+    // The sample plays on past the end (24 000 frames of it), then the reverb's tail, which
+    // ends quiet.
+    try testing.expect(file.tail > 24_000 and file.tail < core.offline.Export.max_tail_seconds * 48000);
+    try testing.expectEqual(length + file.tail, file.sample.left.len);
+    try testing.expect(file.sample.left[length + 1000] != 0);
+    const quiet = 24_000; // half a second
+    for (file.sample.left[file.sample.left.len - quiet ..]) |x| try testing.expect(@abs(x) < core.offline.Export.quiet_level);
+}
+
+test "a render cut at the end holds the pattern exactly, in 16 bits" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    _ = try rig.channel(try ramp(48000, 30_000), &.{ 0, 15 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(folder);
+    var file = try exportTo(&rig, folder, .{ .format = .pcm16, .ring_out = false });
+    defer file.sample.deinit(gpa);
+    try testing.expectEqual(0, file.tail);
+    try testing.expectEqual(96_000, file.sample.left.len);
+
+    try rig.play();
+    var played = try rig.render(96_000, 256);
+    defer played.deinit(gpa);
+    // Within the dither and a step.
+    for (played.left, file.sample.left) |want, got| try testing.expectApproxEqAbs(want, got, 2.0 / 32768.0);
+}

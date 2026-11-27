@@ -30,6 +30,10 @@ pub const Command = union(enum) {
     audition_end: u8,
     /// The slot a controller's notes play on: the selected channel's; null for none.
     set_midi_target: ?u8,
+    /// Stops, lets every note go and, after that block, plays nothing and leaves the plugins
+    /// alone until `unhold`: another thread may then run them. Answered by `held`.
+    hold,
+    unhold,
 };
 
 /// Audio → UI.
@@ -42,6 +46,8 @@ pub const Event = union(enum) {
     midi_key: struct { key: u8, on: bool },
     /// A controller let go of every key.
     midi_keys_up,
+    /// The engine holds, after `hold`: it won't touch a plugin until `unhold`. Never dropped.
+    held,
 };
 
 pub const Status = struct {

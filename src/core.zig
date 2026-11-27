@@ -6,6 +6,7 @@ pub const biquad = @import("dsp/biquad.zig");
 pub const compressor = @import("dsp/compressor.zig");
 pub const sample = @import("io/sample.zig");
 pub const loader = @import("io/loader.zig");
+pub const wav_writer = @import("io/wav_writer.zig");
 pub const config = @import("io/config.zig");
 pub const state = @import("io/state.zig");
 pub const project_file = @import("io/project_file.zig");
@@ -34,6 +35,7 @@ test {
     _ = compressor;
     _ = sample;
     _ = loader;
+    _ = wav_writer;
     _ = config;
     _ = state;
     _ = project_file;

@@ -136,9 +136,21 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - toonbank asks PipeWire for blocks of 256 frames (5.3 ms at 48 kHz) instead of its default
   1024 (21 ms), so a controller plays without a noticeable delay. `"buffer"` in config.json
   changes it (32 to 2048, or `null` for PipeWire's own); `PIPEWIRE_LATENCY` still wins.
+- Render to WAV, from the project menu or Ctrl+R: the song or the current pattern, once
+  through, in 16-bit, 24-bit or 32-bit float, into `Renders` in the projects folder. It rings
+  out after the end (one-shot samples play on, plugins get their note-offs) until half a second
+  is quiet, at most 30 s, or is cut at the end. A bar shows how far it is and Cancel stops it;
+  then its length, its peak, and a warning when 16 or 24 bits clip. Playback stops meanwhile.
 
 ### Decided
 
+- A render plays the project's own plugins on a thread of its own, not copies: the live
+  engine is told to hold (`Command.hold`; it lets its notes go, answers `held`, then plays
+  nothing and reaches into no plugin until `unhold`). Every plugin is reset (switched off and
+  on) before, so playback's tails don't leak in, and after. The file is the engine's output
+  at any block size, the same samples as playback (tested with Toony Reverb on the master),
+  and replaces an old one only once complete. 16 bits are dithered from a fixed seed, so a
+  render is repeatable.
 - A bend changes a voice's speed from that frame on, its place in the sample counted from
   there: no jump, and the same at any block size. A CLAP plugin of only CLAP notes gets no
   wheels (they'd have to become its own parameters); one that takes MIDI too gets them as MIDI.

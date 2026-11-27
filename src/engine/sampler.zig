@@ -161,6 +161,14 @@ pub const Sampler = struct {
         }
     }
 
+    /// Fades out the notes that have an end; one-shots play on to the end of their sample.
+    pub fn releaseLengths(self: *Sampler) void {
+        for (&self.voices) |*voice| {
+            if (voice.sample == null or voice.fade != null or voice.end == null) continue;
+            voice.fade = ramp_frames;
+        }
+    }
+
     /// Lets go of what a controller's `key` plays, on any slot, or of all it plays.
     pub fn releaseLive(self: *Sampler, key: ?u8) void {
         for (&self.voices) |*voice| {

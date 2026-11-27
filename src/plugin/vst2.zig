@@ -416,6 +416,15 @@ pub const Instance = struct {
         return params;
     }
 
+    /// Forgets what it plays and its tails, as a plugin does when switched off and on. UI
+    /// thread, while no block runs it.
+    pub fn reset(self: *Instance) void {
+        _ = self.dispatch(op.stop_process, 0, 0, null, 0);
+        _ = self.dispatch(op.mains_changed, 0, 0, null, 0);
+        _ = self.dispatch(op.mains_changed, 0, 1, null, 0);
+        _ = self.dispatch(op.start_process, 0, 0, null, 0);
+    }
+
     pub fn destroy(self: *Instance, gpa: std.mem.Allocator) void {
         if (self.editor_open) _ = self.dispatch(op.edit_close, 0, 0, null, 0);
         _ = self.dispatch(op.stop_process, 0, 0, null, 0);

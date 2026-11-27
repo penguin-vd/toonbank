@@ -852,6 +852,15 @@ pub const Instance = struct {
         return gpa.realloc(params, kept);
     }
 
+    /// Forgets what it plays and its tails, as a plugin does when switched off and on. UI
+    /// thread, while no block runs it.
+    pub fn reset(self: *Instance) void {
+        _ = call(self.processor, "setProcessing", .{0});
+        _ = call(self.component, "setActive", .{0});
+        _ = call(self.component, "setActive", .{1});
+        _ = call(self.processor, "setProcessing", .{1});
+    }
+
     pub fn destroy(self: *Instance, gpa: std.mem.Allocator) void {
         _ = call(self.processor, "setProcessing", .{0});
         _ = call(self.component, "setActive", .{0});

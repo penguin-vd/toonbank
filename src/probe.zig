@@ -476,6 +476,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try expect(p.app.message_len == 0, "nothing was reported as failing");
 
     try undoing(p, &project);
+    try rendering(p, bar, shot);
     try saving(p, &project, bar, shot);
     try remembering(gpa, p);
     // Last: it opens a project of its own.
@@ -933,6 +934,61 @@ fn undoing(p: *Probe, project: *core.project.Project) !void {
     p.frame(.{ .command = .undo });
     p.frames(2);
     try expect(project.channels.items.len == 2 and project.channels.items[0].sample != null, "and comes back with its sample");
+}
+
+/// Runs frames until the render dialog has left `phase`, bounded.
+fn awaitRender(p: *Probe, phase: dialogs.Render.Phase) !void {
+    for (0..10_000) |_| {
+        p.frame(.{});
+        if (p.app.dialog != .render or p.app.dialog.render.phase != phase) return;
+        try p.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.RenderStuck;
+}
+
+/// Rendering to WAV from the menu, and cancelling one.
+fn rendering(p: *Probe, bar: dock.Layout, shot: ?[:0]const u8) !void {
+    const menu = dialogs.menu(bar.area);
+    const path = projects_folder ++ "/Renders/Untitled.wav";
+    std.Io.Dir.cwd().deleteFile(p.io, path) catch {};
+    p.pause();
+    p.click(bar.project());
+    p.click(dialogs.menuItem(menu, .render));
+    try expect(p.app.dialog == .render, "the menu renders to WAV");
+    const setup = dialogs.renderCard(.setup, width, height);
+    p.click(dialogs.renderOption(setup, .format, 2));
+    try expect(p.app.dialog.render.format == .float32, "a click picks the format");
+    p.click(dialogs.renderOption(setup, .what, 0));
+    try expect(p.app.dialog.render.mode == .song, "and what to render");
+    p.click(dialogs.renderOption(setup, .what, 1));
+    try picture(p, shot, "render");
+    p.click(dialogs.choice(setup, 0));
+    try expect(p.app.dialog == .render and p.app.dialog.render.phase == .rendering, "render starts it");
+    p.frame(.{ .space = true });
+    try expect(!p.app.playing, "nothing plays meanwhile");
+    try picture(p, shot, "rendering");
+    try awaitRender(p, .rendering);
+    try expect(p.app.dialog == .render and p.app.dialog.render.phase == .done, "and it finishes");
+    try expect(p.app.render == null and !p.app.engine.held, "the engine plays again");
+    const stat = try std.Io.Dir.cwd().statFile(p.io, path, .{});
+    try expect(stat.size > core.wav_writer.header_bytes, "into the file");
+    try picture(p, shot, "rendered");
+    p.frame(.{ .enter = true });
+    try expect(p.app.dialog == .none, "enter closes it");
+
+    p.frame(.{ .command = .render });
+    try expect(p.app.dialog == .render, "Ctrl+R renders too");
+    p.frames(1);
+    p.frame(.{ .enter = true });
+    try expect(p.app.dialog.render.replacing, "a taken name asks before replacing");
+    p.frame(.{ .enter = true });
+    try expect(p.app.dialog.render.phase == .rendering, "and enter again replaces it");
+    p.frame(.{ .escape = true });
+    try awaitRender(p, .rendering);
+    try expect(p.app.dialog == .none and p.app.render == null, "escape cancels a render");
+    p.frames(2);
+    try expect(!p.app.engine.held, "and the engine plays again");
+    _ = try std.Io.Dir.cwd().statFile(p.io, path, .{});
 }
 
 /// Saving, opening, and not losing changes by accident.
