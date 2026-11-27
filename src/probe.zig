@@ -196,7 +196,7 @@ const Probe = struct {
     fn load(self: *Probe) !void {
         for (0..2000) |_| {
             self.frame(.{});
-            if (!self.app.loader.busy()) return self.frame(.{});
+            if (!self.app.loader.busy() and self.app.dialog != .loading) return self.frame(.{});
             try self.io.sleep(.fromMilliseconds(1), .awake);
         }
         return error.LoaderStuck;
@@ -1168,7 +1168,12 @@ fn saving(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:
     p.frames(1);
     try picture(p, shot, "open");
     const list = dialogs.card(.open, width, height);
-    p.click(dialogs.row(list, 0, 0));
+    p.mouse = paint.middleOf(dialogs.row(list, 0, 0));
+    p.frame(.{ .left_pressed = true, .left_down = true });
+    // The next frame shows it, and the one after opens it.
+    if (shot == null) p.frame(.{}) else try picture(p, shot, "opening");
+    try expect(p.app.dialog == .loading and p.app.dialog.loading.drawn and p.app.project_path == null, "opening says so on the screen first");
+    p.frame(.{ .left_released = true });
     try p.load();
     try expect(p.app.dialog == .none and std.mem.eql(u8, p.app.projectName(), "demo"), "a click opens one");
     try expect(project.channels.items.len == channels_count and project.bpm == tempo, "as it was saved");

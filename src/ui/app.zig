@@ -179,6 +179,14 @@ pub const App = struct {
         ui.begin(input);
         self.takeEvents();
         self.followRender();
+        // A project whose "Opening" has been on the screen for a frame opens now.
+        if (self.dialog == .loading and self.dialog.loading.drawn) {
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const path = buffer[0..self.dialog.loading.path_len];
+            @memcpy(path, self.dialog.loading.path());
+            self.dialog.deinit(self.gpa);
+            self.openProject(path);
+        }
         self.takeLoads();
         // A menu or dialog that was up as the frame began takes the keys and the mouse.
         const modal = self.dialog != .none;
@@ -505,6 +513,10 @@ pub const App = struct {
             .save_as => |*save| if (modal) dialogs.drawSaveAs(ui, self.io, area, save) else .none,
             .open => |*open| if (modal) dialogs.drawOpen(ui, area, open) else .none,
             .render => |*render| if (modal) dialogs.drawRender(ui, self.io, area, render) else .none,
+            .loading => |*loading| blk: {
+                dialogs.drawLoading(ui, area, loading);
+                break :blk .none;
+            },
         };
         self.choose(choice);
     }
@@ -541,7 +553,7 @@ pub const App = struct {
                 const kept = buffer[0..path.len];
                 @memcpy(kept, path);
                 self.dialog.deinit(self.gpa);
-                self.openProject(kept);
+                self.openLater(kept);
             },
             .pick => |n| {
                 self.picked = .{ .owner = self.dialog.dropdown.owner, .index = n };
@@ -705,6 +717,30 @@ pub const App = struct {
             } else false;
             if (was != self.desktop.isOpen(id)) self.desktop.toggle(id);
         }
+    }
+
+    /// Opens the project at `path` after a frame that says so: opening holds the window while
+    /// the plugins start.
+    pub fn openLater(self: *App, path: []const u8) void {
+        self.dialog.deinit(self.gpa);
+        var loading: dialogs.Loading = .{};
+        if (path.len > loading.path_buffer.len) return self.fail("That path is too long", .{});
+        @memcpy(loading.path_buffer[0..path.len], path);
+        loading.path_len = path.len;
+        self.dialog = .{ .loading = loading };
+    }
+
+    /// The project that was open last time, if its file is still there, opened after a frame
+    /// that says so. Says whether there is one.
+    pub fn reopenLastLater(self: *App) bool {
+        const path = self.settings.state_path orelse return false;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const state = core.state.load(arena.allocator(), self.io, path) orelse return false;
+        const last = state.project orelse return false;
+        std.Io.Dir.cwd().access(self.io, last, .{}) catch return false;
+        self.openLater(last);
+        return true;
     }
 
     /// Opens the project that was open last time, if its file is still there. Says whether it did.

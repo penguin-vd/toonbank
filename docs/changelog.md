@@ -158,6 +158,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - `zig build probe -- --load FILE` opens a project in the hidden window and times the opening, its
   samples, and the UI's frames while it plays with every widget open. The 64-channel stress
   project opens in 1.7 s (its 32 Surge XT instances) and draws in 3.6 ms a frame, 4.8 at worst.
+- Opening a project shows "Opening …" first, also at start: the window comes up before the last
+  project opens, instead of after. Its plugins start on the UI thread (CLAP and VST 3 say so), so
+  the window still waits while they do.
 
 ### Decided
 

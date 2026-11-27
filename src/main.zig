@@ -185,13 +185,19 @@ pub fn main(init: std.process.Init) !void {
     // Plugins are scanned by this same program, in a process of its own.
     app.plugins.describer = "/proc/self/exe";
 
+    // A project with samples or a tempo to add opens now, the window waiting; one alone opens
+    // once the window shows that it does.
+    const add_to = options.samples.items.len > 0 or options.bpm != null;
     if (options.project) |path| {
-        app.openProject(absolute(init.io, arena, path));
-        // It has said why.
-        if (app.project_path == null) std.process.exit(1);
+        const full = absolute(init.io, arena, path);
+        if (add_to) {
+            app.openProject(full);
+            // It has said why.
+            if (app.project_path == null) std.process.exit(1);
+        } else app.openLater(full);
     }
     // Without a project or samples, the last project opens again.
-    const reopened = options.project == null and options.samples.items.len == 0 and app.reopenLast();
+    if (options.project == null and !add_to) _ = app.reopenLastLater();
     if (options.bpm) |bpm| project.bpm = bpm;
     for (options.samples.items) |path| {
         addChannel(init.io, &project, absolute(init.io, arena, path)) catch |err| {
@@ -200,7 +206,8 @@ pub fn main(init: std.process.Init) !void {
         };
     }
     // Else what the command line set up is where it starts.
-    if (options.project == null and !reopened) try app.history.reset(&project);
+    // A project opened later resets it again; one that won't open leaves this.
+    if (options.project == null or !add_to) try app.history.reset(&project);
 
     var jack: Jack = undefined;
     jack.open(engine, "toonbank") catch |err| {

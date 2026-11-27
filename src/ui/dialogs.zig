@@ -192,6 +192,19 @@ pub const Render = struct {
     }
 };
 
+/// A project about to open: shown for a frame first, as opening holds the window while its
+/// plugins start.
+pub const Loading = struct {
+    path_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
+    /// It has been on the screen: the next frame opens it.
+    drawn: bool = false,
+
+    pub fn path(self: *const Loading) []const u8 {
+        return self.path_buffer[0..self.path_len];
+    }
+};
+
 /// The option rows of the render dialog.
 pub const RenderRow = enum { what, format, end };
 
@@ -204,6 +217,7 @@ pub const Dialog = union(enum) {
     open: Open,
     unsaved: Action,
     render: Render,
+    loading: Loading,
 
     pub fn deinit(self: *Dialog, gpa: std.mem.Allocator) void {
         switch (self.*) {
@@ -240,6 +254,7 @@ pub fn card(dialog: std.meta.Tag(Dialog), width: f32, height: f32) Rect {
         .save_as => metrics.line + metrics.field_height + metrics.line + metrics.button_height,
         .open => metrics.field_height + theme.space.s + metrics.list_rows * metrics.row_height + metrics.line,
         .unsaved => 2 * metrics.line + metrics.button_height,
+        .loading => metrics.line,
         .none, .menu, .dropdown, .render => 0,
     };
     const tall = theme.widget.title_height + inner + metrics.pad;
@@ -596,4 +611,13 @@ fn drawRenderSetup(ui: *Ui, io: std.Io, area: Rect, render: *Render) Choice {
         return .none;
     }
     return .render;
+}
+
+pub fn drawLoading(ui: *Ui, area: Rect, loading: *Loading) void {
+    var buffer: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const name = std.fs.path.stem(loading.path());
+    drawCard(ui, area, text.format(&buffer, "Opening {s}", .{name}));
+    const inner = body(area);
+    ui.fonts.drawIn(.body, "Loading its samples and starting its plugins\u{2026}", .{ .x = inner.x, .y = inner.y, .width = inner.width, .height = metrics.line }, theme.color.soft, .left);
+    loading.drawn = true;
 }
