@@ -161,6 +161,10 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - Opening a project shows "Opening …" first, also at start: the window comes up before the last
   project opens, instead of after. Its plugins start on the UI thread (CLAP and VST 3 say so), so
   the window still waits while they do.
+- Autosave: every minute, unsaved changes are copied to `autosave.toonbank` beside the config,
+  never over the project's own file. If toonbank didn't close properly, the next start offers
+  them back (Restore, under the project's name and unsaved, or Discard). Saving or a clean close
+  throws the copy away.
 
 ### Decided
 

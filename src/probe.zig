@@ -1208,6 +1208,8 @@ fn saving(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:
         next.loader.forget();
     }
 
+    try recovering(p, project, shot);
+
     // Quitting.
     p.app.request(.quit);
     try expect(p.app.quit, "nothing to save: quit at once");
@@ -1220,6 +1222,48 @@ fn saving(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:
     p.click(dialogs.choice(card, 0));
     try expect(p.app.quit and !p.app.unsaved(), "save, then quit");
     p.app.quit = false;
+}
+
+/// A run that ends without closing leaves its unsaved changes in the autosave, and the next
+/// start offers them back.
+fn recovering(p: *Probe, project: *core.project.Project, shot: ?[:0]const u8) !void {
+    const gpa = project.gpa;
+    const autosave = projects_folder ++ "/" ++ core.state.autosave_name;
+    _ = p.app.startSession(false);
+    const name = p.app.projectName();
+    p.app.setTempo(project.bpm + 3);
+    p.pause();
+    const tempo = project.bpm;
+    try expect(p.app.unsaved(), "an unsaved change");
+    p.app.writeAutosave();
+    _ = try std.Io.Dir.cwd().statFile(p.io, autosave, .{});
+    // It crashes: nothing is cleaned up.
+    p.app.running = false;
+
+    var other: core.project.Project = try .init(gpa);
+    defer other.deinit();
+    var next: Probe = .{ .io = p.io, .app = try .init(gpa, p.io, p.app.engine, &other, settings) };
+    defer next.app.deinit();
+    next.app.ui.fonts = p.app.ui.fonts;
+    const q = &next;
+    try expect(q.app.startSession(true) and q.app.dialog == .recover, "the next start offers the autosave");
+    try picture(q, shot, "recover");
+    q.click(dialogs.choice(dialogs.card(.recover, width, height), 0));
+    try q.load();
+    try expect(other.bpm == tempo, "restore brings the unsaved change back");
+    try expect(std.mem.eql(u8, q.app.projectName(), name) and q.app.unsaved(), "under the project's name, unsaved");
+    q.app.request(.quit);
+    q.frames(1);
+    try expect(q.app.dialog == .unsaved, "and still asks before quitting");
+    q.click(dialogs.choice(dialogs.card(.unsaved, width, height), 1));
+    q.app.deinit();
+    next.app = try .init(gpa, p.io, p.app.engine, &other, settings);
+    try expect(std.Io.Dir.cwd().statFile(p.io, autosave, .{}) == error.FileNotFound, "a clean close throws the autosave away");
+    try expect(!next.app.startSession(true), "and the next start asks nothing");
+    // As it was before: the change undone for the tests after.
+    p.frame(.{ .command = .undo });
+    p.pause();
+    try expect(!p.app.unsaved(), "the crashed run's change undone");
 }
 
 /// Which widgets were open comes back next time; where they were doesn't.

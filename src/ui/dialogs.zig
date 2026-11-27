@@ -74,6 +74,9 @@ pub const Choice = union(enum) {
     render,
     /// Stop the render under way.
     cancel_render,
+    /// From the crash question.
+    restore,
+    discard_autosave,
 };
 
 pub const SaveAs = struct {
@@ -199,9 +202,27 @@ pub const Loading = struct {
     path_len: usize = 0,
     /// It has been on the screen: the next frame opens it.
     drawn: bool = false,
+    /// An autosave being restored: the project it belongs to (empty for one without a file),
+    /// which it becomes, unsaved.
+    restore: bool = false,
+    restore_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    restore_len: usize = 0,
 
     pub fn path(self: *const Loading) []const u8 {
         return self.path_buffer[0..self.path_len];
+    }
+};
+
+/// After a crash: an autosave was left. Restore it, or throw it away.
+pub const Recover = struct {
+    /// The project it belongs to; empty for one without a file.
+    of_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    of_len: usize = 0,
+    /// How long ago it was written.
+    minutes: u64 = 0,
+
+    pub fn of(self: *const Recover) []const u8 {
+        return self.of_buffer[0..self.of_len];
     }
 };
 
@@ -218,6 +239,7 @@ pub const Dialog = union(enum) {
     unsaved: Action,
     render: Render,
     loading: Loading,
+    recover: Recover,
 
     pub fn deinit(self: *Dialog, gpa: std.mem.Allocator) void {
         switch (self.*) {
@@ -255,6 +277,7 @@ pub fn card(dialog: std.meta.Tag(Dialog), width: f32, height: f32) Rect {
         .open => metrics.field_height + theme.space.s + metrics.list_rows * metrics.row_height + metrics.line,
         .unsaved => 2 * metrics.line + metrics.button_height,
         .loading => metrics.line,
+        .recover => 2 * metrics.line + metrics.button_height,
         .none, .menu, .dropdown, .render => 0,
     };
     const tall = theme.widget.title_height + inner + metrics.pad;
@@ -620,4 +643,20 @@ pub fn drawLoading(ui: *Ui, area: Rect, loading: *Loading) void {
     const inner = body(area);
     ui.fonts.drawIn(.body, "Loading its samples and starting its plugins\u{2026}", .{ .x = inner.x, .y = inner.y, .width = inner.width, .height = metrics.line }, theme.color.soft, .left);
     loading.drawn = true;
+}
+
+pub fn drawRecover(ui: *Ui, area: Rect, recover: *const Recover) Choice {
+    drawCard(ui, area, "toonbank didn't close properly");
+    const inner = body(area);
+    var buffer: [std.fs.max_path_bytes + 64]u8 = undefined;
+    const name = if (recover.of_len == 0) "an untitled project" else std.fs.path.stem(recover.of());
+    const age = if (recover.minutes == 0)
+        text.format(&buffer, "Changes to {s} were autosaved less than a minute ago.", .{name})
+    else
+        text.format(&buffer, "Changes to {s} were autosaved {d} min ago.", .{ name, recover.minutes });
+    ui.fonts.drawIn(.body, age, .{ .x = inner.x, .y = inner.y, .width = inner.width, .height = metrics.line }, theme.color.text, .left);
+    ui.fonts.drawIn(.body, "Restore them, or throw them away?", .{ .x = inner.x, .y = inner.y + metrics.line, .width = inner.width, .height = metrics.line }, theme.color.soft, .left);
+    if (button.labelled(ui, choice(area, 0), .accent, "Restore") or ui.input.enter) return .restore;
+    if (button.labelled(ui, choice(area, 1), .raised, "Discard")) return .discard_autosave;
+    return .none;
 }

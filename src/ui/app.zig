@@ -103,6 +103,16 @@ pub const App = struct {
     render: ?*core.offline.Export = null,
     /// The engine has been told to hold for a render, which starts once it says it does.
     render_waiting: bool = false,
+
+    /// `startSession` was called: the state file says toonbank is running, and unsaved changes
+    /// are copied to the autosave.
+    running: bool = false,
+    /// The autosave holds unsaved changes, of `autosave_of` (owned; null without a file).
+    autosaved: bool = false,
+    autosave_of: ?[]u8 = null,
+    /// The history's state the autosave holds, and when it was last looked at.
+    autosaved_id: ?u64 = null,
+    autosave_time: f64 = 0,
     /// Which widgets were open when last written down, one bit each.
     remembered: u16 = 0,
 
@@ -151,6 +161,13 @@ pub const App = struct {
 
     /// Leaves the engine's graphs alone: stop the backend, then `Engine.releaseGraphs`.
     pub fn deinit(self: *App) void {
+        // A clean close: what wasn't saved was given up.
+        if (self.running) {
+            self.running = false;
+            self.dropAutosave();
+            self.writeState();
+        }
+        if (self.autosave_of) |of| self.gpa.free(of);
         if (self.render) |job| {
             job.cancel.store(true, .monotonic);
             job.deinit();
@@ -181,11 +198,16 @@ pub const App = struct {
         self.followRender();
         // A project whose "Opening" has been on the screen for a frame opens now.
         if (self.dialog == .loading and self.dialog.loading.drawn) {
-            var buffer: [std.fs.max_path_bytes]u8 = undefined;
-            const path = buffer[0..self.dialog.loading.path_len];
-            @memcpy(path, self.dialog.loading.path());
+            const loading = self.dialog.loading;
             self.dialog.deinit(self.gpa);
-            self.openProject(path);
+            self.openProject(loading.path());
+            // A restored autosave becomes the project it was of, with its changes unsaved.
+            if (loading.restore and self.project_path != null) {
+                self.gpa.free(self.project_path.?);
+                self.project_path = if (loading.restore_len > 0) self.gpa.dupe(u8, loading.restore_buffer[0..loading.restore_len]) catch null else null;
+                self.history.saved = std.math.maxInt(u64);
+                self.writeState();
+            }
         }
         self.takeLoads();
         // A menu or dialog that was up as the frame began takes the keys and the mouse.
@@ -254,6 +276,7 @@ pub const App = struct {
         ui.drawTooltip(width, height);
 
         self.settle();
+        self.autosave();
         self.flush();
         self.plugin_windows.update(self, input.left_pressed or input.right_pressed);
         // A plugin list that is open picks by index: the new list waits for it to close.
@@ -349,6 +372,7 @@ pub const App = struct {
         self.project_path = owned;
         self.history.markSaved();
         self.plugins_edited = false;
+        self.dropAutosave();
         self.writeState();
         self.notify("Saved {s}", .{self.projectName()});
         return true;
@@ -517,6 +541,7 @@ pub const App = struct {
                 dialogs.drawLoading(ui, area, loading);
                 break :blk .none;
             },
+            .recover => |*recover| if (modal) dialogs.drawRecover(ui, area, recover) else .none,
         };
         self.choose(choice);
     }
@@ -569,7 +594,102 @@ pub const App = struct {
             },
             .render => self.startRender(),
             .cancel_render => self.cancelRender(),
+            .restore => {
+                const recover = self.dialog.recover;
+                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const path = self.autosavePath(&buffer) orelse return self.dialog.deinit(self.gpa);
+                self.openLater(path);
+                if (self.dialog != .loading) return;
+                const loading = &self.dialog.loading;
+                loading.restore = true;
+                loading.restore_len = recover.of_len;
+                @memcpy(loading.restore_buffer[0..recover.of_len], recover.of());
+            },
+            .discard_autosave => {
+                self.dialog.deinit(self.gpa);
+                self.dropAutosave();
+                _ = self.reopenLastLater();
+            },
         }
+    }
+
+    // Autosave and crash recovery.
+
+    /// Notes in the state file that toonbank runs. If the last run didn't close properly and
+    /// left an autosave, it is kept, and with `offer` the user is asked about it. Says whether
+    /// they are.
+    pub fn startSession(self: *App, offer: bool) bool {
+        self.running = true;
+        defer self.writeState();
+        const state_path = self.settings.state_path orelse return false;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const last = core.state.load(arena.allocator(), self.io, state_path) orelse return false;
+        if (!last.running or !last.autosaved) return false;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = self.autosavePath(&buffer) orelse return false;
+        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch return false;
+        // Kept until the user chooses, should this run end badly too.
+        self.autosaved = true;
+        if (last.autosave_of) |of| self.autosave_of = self.gpa.dupe(u8, of) catch null;
+        if (!offer) return false;
+        var recover: dialogs.Recover = .{};
+        if (last.autosave_of) |of| if (of.len <= recover.of_buffer.len) {
+            @memcpy(recover.of_buffer[0..of.len], of);
+            recover.of_len = of.len;
+        };
+        const now = std.Io.Clock.real.now(self.io).nanoseconds;
+        const age: i96 = @max(0, now - stat.mtime.nanoseconds);
+        recover.minutes = @intCast(@divFloor(age, 60 * std.time.ns_per_s));
+        self.dialog.deinit(self.gpa);
+        self.dialog = .{ .recover = recover };
+        return true;
+    }
+
+    fn autosavePath(self: *const App, buffer: []u8) ?[]const u8 {
+        const state_path = self.settings.state_path orelse return null;
+        return std.fmt.bufPrint(buffer, "{s}/{s}", .{ std.fs.path.dirname(state_path) orelse ".", core.state.autosave_name }) catch null;
+    }
+
+    /// Every `autosave_seconds`, copies unsaved changes to the autosave.
+    fn autosave(self: *App) void {
+        if (!self.running) return;
+        const now = self.ui.input.time;
+        if (now - self.autosave_time < core.state.autosave_seconds) return;
+        self.autosave_time = now;
+        switch (self.dialog) {
+            .render, .loading, .recover => return,
+            else => {},
+        }
+        if (self.render != null or !self.unsaved()) return;
+        if (self.autosaved_id == self.history.present.id and !self.plugins_edited) return;
+        self.writeAutosave();
+    }
+
+    /// Copies the project as it is to the autosave, now.
+    pub fn writeAutosave(self: *App) void {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = self.autosavePath(&buffer) orelse return;
+        core.project_file.save(self.gpa, self.io, self.project, path, self.settings.home) catch |err| {
+            return std.log.warn("can't autosave to {s}: {s}", .{ path, @errorName(err) });
+        };
+        self.autosaved = true;
+        self.autosaved_id = self.history.present.id;
+        if (self.autosave_of) |of| self.gpa.free(of);
+        self.autosave_of = if (self.project_path) |p| self.gpa.dupe(u8, p) catch null else null;
+        self.writeState();
+    }
+
+    /// Throws the autosave away: its changes were saved, or given up.
+    fn dropAutosave(self: *App) void {
+        if (!self.autosaved) return;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        if (self.autosavePath(&buffer)) |path| std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+        self.autosaved = false;
+        self.autosaved_id = null;
+        if (self.autosave_of) |of| self.gpa.free(of);
+        self.autosave_of = null;
+        self.writeState();
     }
 
     // Rendering to WAV.
@@ -771,7 +891,13 @@ pub const App = struct {
             names[count] = @tagName(id);
             count += 1;
         }
-        core.state.save(self.gpa, self.io, path, .{ .open = names[0..count], .project = self.project_path }) catch |err| {
+        core.state.save(self.gpa, self.io, path, .{
+            .open = names[0..count],
+            .project = self.project_path,
+            .running = self.running,
+            .autosaved = self.autosaved,
+            .autosave_of = self.autosave_of,
+        }) catch |err| {
             std.log.warn("can't write {s}: {s}", .{ path, @errorName(err) });
         };
     }

@@ -197,7 +197,9 @@ pub fn main(init: std.process.Init) !void {
         } else app.openLater(full);
     }
     // Without a project or samples, the last project opens again.
-    if (options.project == null and !add_to) _ = app.reopenLastLater();
+    // After a crash, the autosave is offered first; restored or not, then the last project.
+    const asked = app.startSession(options.project == null and !add_to);
+    if (options.project == null and !add_to and !asked) _ = app.reopenLastLater();
     if (options.bpm) |bpm| project.bpm = bpm;
     for (options.samples.items) |path| {
         addChannel(init.io, &project, absolute(init.io, arena, path)) catch |err| {

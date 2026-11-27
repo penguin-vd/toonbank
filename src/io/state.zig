@@ -5,13 +5,28 @@
 const std = @import("std");
 
 pub const file_name = "state.json";
+/// Beside it: a copy of the project with unsaved changes, kept until they are saved or thrown
+/// away, for after a crash.
+pub const autosave_name = "autosave.toonbank";
+/// How often unsaved changes are copied there.
+pub const autosave_seconds = 60;
 
 pub const State = struct {
     /// The names of the open widgets.
     open: []const []const u8 = &.{},
     /// The file of the project last open, if it had one.
     project: ?[]const u8 = null,
+    /// toonbank is running: still set at the next start, it didn't close properly.
+    running: bool = false,
+    /// There is an autosave, of `autosave_of` (null for a project without a file yet).
+    autosaved: bool = false,
+    autosave_of: ?[]const u8 = null,
 };
+
+/// The autosave beside the state file at `state_path`. In `gpa`.
+pub fn autosavePath(gpa: std.mem.Allocator, state_path: []const u8) ![]u8 {
+    return std.fs.path.join(gpa, &.{ std.fs.path.dirname(state_path) orelse ".", autosave_name });
+}
 
 /// Null if there is none that reads. The result lives in `arena`.
 pub fn load(arena: std.mem.Allocator, io: std.Io, path: []const u8) ?State {
