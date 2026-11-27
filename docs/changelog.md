@@ -155,6 +155,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   an 8-core CPU). A stress project of 64 channels (32 Surge XT) went from 68% to 22% of the
   block's time on average. `--render` takes `--threads N` and reports late blocks and when the
   worst was.
+- `zig build probe -- --load FILE` opens a project in the hidden window and times the opening, its
+  samples, and the UI's frames while it plays with every widget open. The 64-channel stress
+  project opens in 1.7 s (its 32 Surge XT instances) and draws in 3.6 ms a frame, 4.8 at worst.
 
 ### Decided
 

@@ -34,6 +34,7 @@ zig build probe                                 # the UI in a hidden window, no 
 zig build probe -- --shot ui.png                # ... and keep a picture of it
 zig build probe -- --size 980x480               # ... at another window size (this is the smallest)
 zig build probe -- --plugins DIR                # ... and the plugin checks, with the VST 3s in DIR
+zig build probe -- --load song.toonbank         # time opening a project and the UI's frames while it plays
 zig build -Doptimize=safe                       # the build to actually use: a plain one is debug
 scripts/setup.sh                                # once per clone: git's pre-commit (format, changelog, test, probe)
 ```

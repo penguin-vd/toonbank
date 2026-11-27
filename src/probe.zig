@@ -58,8 +58,11 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(init.arena.allocator());
     _ = args.skip();
     var shot: ?[:0]const u8 = null;
+    var load: ?[]const u8 = null;
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--shot")) {
+        if (std.mem.eql(u8, arg, "--load")) {
+            load = args.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, arg, "--shot")) {
             shot = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--plugin-shots")) {
             plugin_shots = true;
@@ -87,6 +90,8 @@ pub fn main(init: std.process.Init) !void {
     var fonts: Fonts = try .load();
     defer fonts.unload();
 
+    // Timing a project of the user's: the app's own allocator, as the timing is the point.
+    if (load) |path| return timeLoad(std.heap.c_allocator, init.io, &fonts, path, shot);
     var debug: std.heap.DebugAllocator(.{}) = .init;
     {
         try run(debug.allocator(), init.io, &fonts, shot);
@@ -273,6 +278,78 @@ const Probe = struct {
         };
     }
 };
+
+/// `--load FILE`: opens a project in the hidden window as the app would, and times it: the
+/// opening, its samples, and the UI's frames while it plays with every widget open. The engine
+/// runs here between frames, with helpers as in the app, but outside the frames' time.
+fn timeLoad(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, path: []const u8, shot: ?[:0]const u8) !void {
+    var project: core.project.Project = try .init(gpa);
+    defer project.deinit();
+    const engine = try gpa.create(core.Engine);
+    defer gpa.destroy(engine);
+    engine.* = .init(sample_rate);
+    defer engine.releaseGraphs(gpa);
+    var workers: core.Workers = .{};
+    try workers.startPlain(core.Workers.suggested());
+    defer workers.stop();
+    engine.workers = &workers;
+
+    var probe: Probe = .{ .io = io, .app = try .init(gpa, io, engine, &project, settings) };
+    defer probe.app.deinit();
+    probe.app.ui.fonts = fonts;
+    probe.app.audio = .{ .sample_rate = sample_rate, .buffer_size = 256, .xruns = 0, .dsp_load = 4, .gone = false };
+    const p = &probe;
+    p.frames(2);
+
+    const began = core.plugin.nanoseconds();
+    p.app.openProject(path);
+    const opened = core.plugin.nanoseconds();
+    try p.load();
+    const loaded = core.plugin.nanoseconds();
+    try expect(std.mem.eql(u8, p.app.projectName(), std.fs.path.stem(path)), "the project opens");
+    const ms = struct {
+        fn of(ns: u64) f64 {
+            return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
+        }
+    };
+    std.debug.print("{s}: {d} channels\n  opened (file and plugins) in {d:.0} ms, samples decoded {d:.0} ms later\n", .{
+        path, project.channels.items.len, ms.of(opened - began), ms.of(loaded - opened),
+    });
+
+    // Every widget open, as busy as the screen gets, and playing.
+    p.layOut();
+    for ([_]WindowId{ .mixer, .piano }) |id| p.app.toggleWidget(id);
+    p.app.openPiano(0);
+    p.frame(.{ .space = true });
+    try expect(p.app.playing or p.app.engine.playing, "and plays");
+
+    const count = 600;
+    var times: [count]u64 = undefined;
+    var audio: u64 = 0;
+    for (&times, 0..) |*took, n| {
+        // The mouse wanders over the widgets, so hovers and tooltips are drawn too.
+        p.mouse = .{ .x = @floatFromInt(n * 7 % @as(usize, @intFromFloat(width))), .y = @floatFromInt(n * 3 % @as(usize, @intFromFloat(height))) };
+        var in: Input = .{ .mouse = p.mouse, .time = p.time };
+        if (n % 120 == 60) in.wheel = 1;
+        const start = core.plugin.nanoseconds();
+        rl.beginDrawing();
+        p.app.frame(in, width, height);
+        rl.endDrawing();
+        took.* = core.plugin.nanoseconds() - start;
+        const sound = core.plugin.nanoseconds();
+        p.app.engine.process(&p.left, &p.right);
+        audio += core.plugin.nanoseconds() - sound;
+        p.time += 1.0 / 60.0;
+    }
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+    var total: u64 = 0;
+    for (times) |t| total += t;
+    std.debug.print("  UI frames while playing: average {d:.2} ms, 99% under {d:.2} ms, worst {d:.2} ms (60 Hz gives 16.7, 144 Hz 6.9)\n", .{
+        ms.of(total / count), ms.of(times[count * 99 / 100]), ms.of(times[count - 1]),
+    });
+    std.debug.print("  audio between frames: {d:.2} ms per 1/60 s on average\n", .{ms.of(audio / count)});
+    if (shot) |_| try picture(p, shot, "loaded");
+}
 
 fn expect(ok: bool, what: []const u8) !void {
     if (ok) return;
