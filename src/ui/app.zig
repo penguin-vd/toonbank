@@ -12,6 +12,7 @@ const Ui = @import("ui.zig").Ui;
 const input_zig = @import("input.zig");
 const Input = input_zig.Input;
 const dialogs = @import("dialogs.zig");
+const settings_dialog = @import("settings_dialog.zig");
 const dropdown = @import("components/dropdown.zig");
 const desktop_zig = @import("desktop.zig");
 const dock_zig = @import("dock.zig");
@@ -54,8 +55,14 @@ pub const Settings = struct {
     /// Where which widgets are open, and the project's file, are remembered; null forgets them.
     state_path: ?[]const u8 = null,
     home: []const u8,
-    /// Where VST 3 and VST2 plugins are looked for.
+    /// Where plugins are looked for.
     plugins: []const []const u8 = &.{},
+    /// The config's plugin folders, looked in too; Settings changes them.
+    extra_plugins: []const []const u8 = &.{},
+    /// The config file Settings edits; null has no Settings.
+    config_path: ?[]const u8 = null,
+    /// The config's MIDI filter at the start (`config.File.midi`).
+    midi: ?[]const []const u8 = null,
     /// Make plugins' editors without showing them: for the probe.
     hidden_plugin_windows: bool = false,
     /// Where the plugin scan's results are kept between runs; null keeps none.
@@ -86,6 +93,16 @@ pub const App = struct {
     /// outside the undo history.
     plugins_edited: bool = false,
     audio: ?Audio = null,
+    /// `settings.plugins` and the extra folders. Owned, in `folders_arena`.
+    plugin_folders: []const []const u8 = &.{},
+    folders_arena: std.heap.ArenaAllocator,
+    /// The MIDI inputs to connect, as the config's `midi`. Owned, in `midi_arena`.
+    midi_filter: ?[]const []const u8 = null,
+    midi_arena: std.heap.ArenaAllocator,
+    /// Settings changed `midi_filter`: the backend should look at the connections again.
+    midi_changed: bool = false,
+    /// The controllers there are, as the backend last saw them.
+    midi_devices: core.midi.Devices = .{},
 
     history: History,
     /// The file the project came from or went to. Owned.
@@ -154,7 +171,13 @@ pub const App = struct {
             .browser = .init(gpa, io, settings.library),
             .plugins = .{ .gpa = gpa, .cache_path = settings.plugin_cache },
             .plugin_windows = .{ .gpa = gpa, .hidden = settings.hidden_plugin_windows },
+            .folders_arena = .init(gpa),
+            .midi_arena = .init(gpa),
         };
+        errdefer self.folders_arena.deinit();
+        errdefer self.midi_arena.deinit();
+        try self.setPluginFolders(settings.extra_plugins);
+        try self.setMidiFilter(settings.midi);
         self.recallWidgets();
         return self;
     }
@@ -178,6 +201,8 @@ pub const App = struct {
         self.history.deinit();
         self.dialog.deinit(self.gpa);
         if (self.project_path) |path| self.gpa.free(path);
+        self.folders_arena.deinit();
+        self.midi_arena.deinit();
         // The windows first: their editors go before their plugins can.
         self.plugin_windows.deinit();
         self.plugins.deinit();
@@ -210,6 +235,7 @@ pub const App = struct {
             }
         }
         self.takeLoads();
+        if (self.dialog == .settings) self.dialog.settings.layOut(&self.midi_devices);
         // A menu or dialog that was up as the frame began takes the keys and the mouse.
         const modal = self.dialog != .none;
         if (!modal) self.keys();
@@ -502,6 +528,7 @@ pub const App = struct {
             .menu => dialogs.menu(dock.area),
             .dropdown => |*list| list.rect(width, height),
             .render => |*render| dialogs.renderCard(render.phase, width, height),
+            .settings => |*settings| settings_dialog.card(settings.contentHeight(), width, height),
             else => dialogs.card(self.dialog, width, height),
         };
     }
@@ -523,7 +550,7 @@ pub const App = struct {
         const choice: dialogs.Choice = switch (self.dialog) {
             .none => unreachable,
             .menu => blk: {
-                const picked = dialogs.drawMenu(ui, area, self.history.past.items.len > 0 or self.unsavedEdit(), self.history.future.items.len > 0);
+                const picked = dialogs.drawMenu(ui, area, self.history.past.items.len > 0 or self.unsavedEdit(), self.history.future.items.len > 0, self.settings.config_path != null);
                 if (picked != .none or !modal) break :blk picked;
                 const outside = ui.input.left_pressed and !rl.checkCollisionPointRec(ui.input.mouse, area);
                 break :blk if (outside or ui.input.escape) .close else .none;
@@ -542,6 +569,16 @@ pub const App = struct {
                 break :blk .none;
             },
             .recover => |*recover| if (modal) dialogs.drawRecover(ui, area, recover) else .none,
+            .settings => |*settings| blk: {
+                const change = settings_dialog.draw(ui, self.io, area, settings, .{
+                    .devices = &self.midi_devices,
+                    .plugins_found = self.plugins.offers.items.len,
+                    .scanning = self.plugins.scanner != null,
+                    .suggested_threads = core.Workers.suggested(),
+                });
+                if (modal) self.applySettings(change);
+                break :blk .none;
+            },
         };
         self.choose(choice);
     }
@@ -562,6 +599,7 @@ pub const App = struct {
                     .save => .save,
                     .save_as => .save_as,
                     .render => .render,
+                    .settings => .settings,
                     .undo => .undo,
                     .redo => .redo,
                 });
@@ -611,6 +649,69 @@ pub const App = struct {
                 _ = self.reopenLastLater();
             },
         }
+    }
+
+    // Settings.
+
+    pub fn openSettings(self: *App) void {
+        const path = self.settings.config_path orelse return;
+        const opened = settings_dialog.SettingsDialog.init(self.gpa, self.io, path, self.settings.home) catch |err| {
+            return self.fail("Can't read {s}: {s}", .{ path, @errorName(err) });
+        };
+        self.dialog.deinit(self.gpa);
+        self.dialog = .{ .settings = opened };
+        self.dialog.settings.layOut(&self.midi_devices);
+    }
+
+    /// Takes in what Settings changed and wrote; the rest waits for the next start.
+    fn applySettings(self: *App, change: settings_dialog.Change) void {
+        switch (change) {
+            .none, .written => {},
+            .close => self.dialog.deinit(self.gpa),
+            .library => self.browser.reloadLibrary(),
+            .rescan => self.rescanPlugins(),
+            .plugins => {
+                const file = self.dialog.settings.file;
+                var arena: std.heap.ArenaAllocator = .init(self.gpa);
+                defer arena.deinit();
+                const folders = arena.allocator().alloc([]const u8, file.plugins.len) catch return;
+                for (folders, file.plugins) |*out, entry| out.* = core.config.expand(arena.allocator(), entry, self.settings.home) catch return;
+                self.setPluginFolders(folders) catch |err| return self.fail("Can't change the plugin folders: {s}", .{@errorName(err)});
+                self.rescanPlugins();
+            },
+            .midi => self.setMidiFilter(self.dialog.settings.file.midi) catch |err| {
+                self.fail("Can't change the MIDI inputs: {s}", .{@errorName(err)});
+            },
+        }
+    }
+
+    /// The standard folders and `extra`, which is copied.
+    fn setPluginFolders(self: *App, extra: []const []const u8) !void {
+        var next: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer next.deinit();
+        const a = next.allocator();
+        const all = try a.alloc([]const u8, self.settings.plugins.len + extra.len);
+        for (all[0..self.settings.plugins.len], self.settings.plugins) |*out, folder| out.* = try a.dupe(u8, folder);
+        for (all[self.settings.plugins.len..], extra) |*out, folder| out.* = try a.dupe(u8, folder);
+        self.folders_arena.deinit();
+        self.folders_arena = next;
+        self.plugin_folders = all;
+    }
+
+    /// Copies `filter`; the backend connects by it from the next frame.
+    fn setMidiFilter(self: *App, filter: ?[]const []const u8) !void {
+        var next: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer next.deinit();
+        const copy: ?[]const []const u8 = if (filter) |entries| blk: {
+            const a = next.allocator();
+            const out = try a.alloc([]const u8, entries.len);
+            for (out, entries) |*to, from| to.* = try a.dupe(u8, from);
+            break :blk out;
+        } else null;
+        self.midi_arena.deinit();
+        self.midi_arena = next;
+        self.midi_filter = copy;
+        self.midi_changed = true;
     }
 
     // Autosave and crash recovery.
@@ -804,6 +905,7 @@ pub const App = struct {
             .save => self.saveCommand(null),
             .save_as => self.askName(null),
             .render => self.askRender(),
+            .settings => self.openSettings(),
             .undo => self.undo(),
             .redo => self.redo(),
             // Editing belongs to the piano roll while it is in front.
@@ -977,11 +1079,11 @@ pub const App = struct {
     /// each described in a process of its own (see `core.plugin.Host.describer`).
     /// Opens every plugin file again, in the background.
     pub fn rescanPlugins(self: *App) void {
-        self.plugins.rescan(self.io, self.settings.plugins);
+        self.plugins.rescan(self.io, self.plugin_folders);
     }
 
     pub fn scanPlugins(self: *App) void {
-        self.plugins.startScan(self.io, self.settings.plugins);
+        self.plugins.startScan(self.io, self.plugin_folders);
     }
 
     /// Puts the plugin `offer` names in the insert's first empty slot.

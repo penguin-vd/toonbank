@@ -10,7 +10,8 @@ const ui_zig = @import("../ui.zig");
 const Ui = ui_zig.Ui;
 
 pub const TextField = struct {
-    buffer: [64]u8 = undefined,
+    /// Long enough for a path.
+    buffer: [256]u8 = undefined,
     len: usize = 0,
     /// A magnifying glass before the text.
     icon: bool = true,
@@ -68,7 +69,7 @@ pub const TextField = struct {
             ui.fonts.drawIn(.body, self.text(), inner, theme.color.text, .left);
         }
         if (focused and @mod(ui.input.time, 2 * theme.field.blink_seconds) < theme.field.blink_seconds) {
-            var shown: [65]u8 = undefined;
+            var shown: [257]u8 = undefined;
             @memcpy(shown[0..self.len], self.text());
             shown[self.len] = 0;
             const x = @min(inner.x + ui.fonts.width(.body, shown[0..self.len :0]) + 1, inner.x + inner.width);

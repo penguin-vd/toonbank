@@ -13,6 +13,7 @@ const TextField = @import("components/text_field.zig").TextField;
 const dropdown = @import("components/dropdown.zig");
 const tab = @import("components/tab.zig");
 const Ui = @import("ui.zig").Ui;
+pub const SettingsDialog = @import("settings_dialog.zig").SettingsDialog;
 
 const Rect = rl.Rectangle;
 const extension = core.project_file.extension;
@@ -29,6 +30,7 @@ pub const MenuItem = enum {
     save,
     save_as,
     render,
+    settings,
     undo,
     redo,
 
@@ -39,6 +41,7 @@ pub const MenuItem = enum {
             .save => "Save",
             .save_as => "Save as\u{2026}",
             .render => "Render to WAV\u{2026}",
+            .settings => "Settings\u{2026}",
             .undo => "Undo",
             .redo => "Redo",
         };
@@ -51,6 +54,7 @@ pub const MenuItem = enum {
             .save => "Ctrl+S",
             .save_as => "Ctrl+Shift+S",
             .render => "Ctrl+R",
+            .settings => "Ctrl+,",
             .undo => "Ctrl+Z",
             .redo => "Ctrl+Y",
         };
@@ -240,12 +244,14 @@ pub const Dialog = union(enum) {
     render: Render,
     loading: Loading,
     recover: Recover,
+    settings: SettingsDialog,
 
     pub fn deinit(self: *Dialog, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .save_as => |*save| gpa.free(save.folder),
             .render => |*render| gpa.free(render.folder),
             .open => |*open| open.arena.deinit(),
+            .settings => |*settings| settings.deinit(),
             else => {},
         }
         self.* = .none;
@@ -278,7 +284,7 @@ pub fn card(dialog: std.meta.Tag(Dialog), width: f32, height: f32) Rect {
         .unsaved => 2 * metrics.line + metrics.button_height,
         .loading => metrics.line,
         .recover => 2 * metrics.line + metrics.button_height,
-        .none, .menu, .dropdown, .render => 0,
+        .none, .menu, .dropdown, .render, .settings => 0,
     };
     const tall = theme.widget.title_height + inner + metrics.pad;
     return .{
@@ -369,7 +375,7 @@ pub fn row(area: Rect, n: usize, scroll: f32) Rect {
 
 // Drawing and choosing.
 
-pub fn drawMenu(ui: *Ui, area: Rect, can_undo: bool, can_redo: bool) Choice {
+pub fn drawMenu(ui: *Ui, area: Rect, can_undo: bool, can_redo: bool, has_settings: bool) Choice {
     paint.shadow(area, theme.radius.widget);
     paint.rounded(area, theme.radius.widget, theme.color.raised);
     for (std.enums.values(MenuItem)) |item| {
@@ -377,6 +383,7 @@ pub fn drawMenu(ui: *Ui, area: Rect, can_undo: bool, can_redo: bool) Choice {
         const possible = switch (item) {
             .undo => can_undo,
             .redo => can_redo,
+            .settings => has_settings,
             else => true,
         };
         if (possible and ui.over(line)) paint.rounded(line, theme.radius.control, theme.color.hover);

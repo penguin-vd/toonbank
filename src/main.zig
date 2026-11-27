@@ -34,7 +34,8 @@ const usage =
     \\  --format 16|24|float  the samples (default 24)
     \\  --cut                 stop at the end instead of ringing out
     \\  --block <frames>      the block size to time, 1 to 4096 (default 256)
-    \\  --threads <n>         helper threads for the plugins (default: a core each but one)
+    \\  --threads <n>         helper threads for the plugins (default: the config's, else a core
+    \\                        each but one)
     \\
 ;
 
@@ -108,7 +109,7 @@ fn describePlugin(init: std.process.Init, arena: std.mem.Allocator) !void {
 }
 
 /// `toonbank project --render out.wav`: no window, no JACK. Writes the report to stdout.
-fn renderProject(init: std.process.Init, project: []const u8, out: []const u8, options: Options) !void {
+fn renderProject(init: std.process.Init, project: []const u8, out: []const u8, options: Options, threads: usize) !void {
     const home = init.environ_map.get("HOME") orelse ".";
     var report = core.render_file.run(init.gpa, init.io, project, out, .{
         .render = .{
@@ -116,7 +117,7 @@ fn renderProject(init: std.process.Init, project: []const u8, out: []const u8, o
             .ring_out = options.ring_out,
             .block = options.block,
             .timed = true,
-            .threads = options.threads orelse core.Workers.suggested(),
+            .threads = threads,
         },
         .mode = options.mode,
         .home = home,
@@ -146,7 +147,6 @@ pub fn main(init: std.process.Init) !void {
     else
         null else null;
     core.vst2.prepareEnvironment(init, arena, if (settings) |config| config.wine else null, latency);
-    const midi_filter = if (settings) |config| config.midi else null;
     try describePlugin(init, arena);
 
     var args = try init.minimal.args.iterateAllocator(arena);
@@ -156,7 +156,10 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
     if (options.help) return std.debug.print("{s}", .{usage});
-    if (options.render) |out| return renderProject(init, options.project.?, out, options);
+    // The command line, else the config, else as many as suit the machine.
+    const configured: ?u32 = if (settings) |config| config.threads else null;
+    const threads: usize = options.threads orelse if (configured) |n| n else core.Workers.suggested();
+    if (options.render) |out| return renderProject(init, options.project.?, out, options, threads);
 
     // Teardown runs bottom-up: JACK stops first, then the engine's graphs go, then the project.
     var project: core.project.Project = try .init(gpa);
@@ -178,6 +181,10 @@ pub fn main(init: std.process.Init) !void {
         .state_path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(config) orelse ".", core.state.file_name }),
         .home = home,
         .plugins = if (options.plugins.items.len > 0) options.plugins.items else try core.plugin.standardFolders(arena, home),
+        // A run with folders of its own looks only there.
+        .extra_plugins = if (options.plugins.items.len > 0) &.{} else if (settings) |c| c.plugins else &.{},
+        .config_path = config,
+        .midi = if (settings) |c| c.midi else null,
         // A run with folders of its own doesn't touch the list of the usual ones.
         .plugin_cache = if (options.plugins.items.len > 0) null else try core.plugin.scan_cache.filePath(arena, init.environ_map.get("XDG_CACHE_HOME"), home),
     });
@@ -219,7 +226,7 @@ pub fn main(init: std.process.Init) !void {
     defer jack.close();
 
     if (options.play) std.debug.assert(engine.commands.push(.play)); // the queue is still empty
-    try jack.activate();
+    try jack.activate(threads);
     if (options.connect and jack.connectToPlayback() < 2) {
         std.log.warn("couldn't connect both outputs to playback ports; connect them by hand", .{});
     }
@@ -260,7 +267,11 @@ pub fn main(init: std.process.Init) !void {
             .dsp_load = jack.dspLoad(),
             .gone = jack.server_gone.load(.monotonic),
         };
-        if (options.connect) jack.connectMidi(midi_filter);
+        if (app.midi_changed) {
+            app.midi_changed = false;
+            jack.refreshMidi();
+        }
+        if (options.connect) jack.connectMidi(app.midi_filter, &app.midi_devices);
         rl.beginDrawing();
         defer rl.endDrawing();
         app.frame(Input.read(), @floatFromInt(rl.getScreenWidth()), @floatFromInt(rl.getScreenHeight()));

@@ -70,8 +70,9 @@ pub const Jack = struct {
         c.jack_on_shutdown(client, onShutdown, self);
     }
 
-    pub fn activate(self: *Jack) !void {
-        self.startWorkers(core.Workers.suggested());
+    /// `threads` helper threads run plugins and inserts beside the process callback.
+    pub fn activate(self: *Jack, threads: usize) !void {
+        self.startWorkers(threads);
         if (c.jack_activate(self.client) != 0) return error.JackActivate;
     }
 
@@ -98,10 +99,24 @@ pub const Jack = struct {
     }
 
     /// Connects the MIDI input to every device's output that `filter` (the config's `midi`)
-    /// asks for, if a port came or went since the last time. UI thread, after `activate`;
-    /// call it every frame, so a device plugged in later gets connected too.
-    pub fn connectMidi(self: *Jack, filter: ?[]const []const u8) void {
+    /// asks for, and lets go of the others, if a port came or went since the last time or
+    /// `refreshMidi` was called; `devices` gets the devices there are. UI thread, after
+    /// `activate`; call it every frame, so a device plugged in later gets connected too.
+    pub fn connectMidi(self: *Jack, filter: ?[]const []const u8, devices: *midi.Devices) void {
         if (!self.ports_changed.swap(false, .monotonic)) return;
+        const own = c.jack_port_name(self.midi_in);
+        if (c.jack_port_get_connections(self.midi_in)) |connected| {
+            defer c.jack_free(@ptrCast(connected));
+            var i: usize = 0;
+            while (connected[i]) |source| : (i += 1) {
+                if (core.config.wantsMidi(filter, std.mem.span(source))) continue;
+                // What the user connected by hand from a program is theirs.
+                const port = c.jack_port_by_name(self.client, source) orelse continue;
+                if (c.jack_port_flags(port) & c.JackPortIsPhysical == 0) continue;
+                if (c.jack_disconnect(self.client, source, own) == 0) std.log.info("disconnected {s}", .{source});
+            }
+        }
+        devices.count = 0;
         const found = c.jack_get_ports(
             self.client,
             null,
@@ -110,14 +125,19 @@ pub const Jack = struct {
         ) orelse return;
         defer c.jack_free(@ptrCast(found));
 
-        const own = c.jack_port_name(self.midi_in);
         var i: usize = 0;
         while (found[i]) |source| : (i += 1) {
             const name = std.mem.span(source);
+            devices.add(name);
             if (!core.config.wantsMidi(filter, name)) continue;
             // Already connected says EEXIST, and isn't news.
             if (c.jack_connect(self.client, source, own) == 0) std.log.info("connected {s} -> {s}", .{ name, own });
         }
+    }
+
+    /// Makes the next `connectMidi` look again, for a filter that changed.
+    pub fn refreshMidi(self: *Jack) void {
+        self.ports_changed.store(true, .monotonic);
     }
 
     /// Percent of each block's time the whole graph takes, as the server measures it.

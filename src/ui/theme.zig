@@ -504,6 +504,29 @@ pub const dialog = struct {
     pub const bar_height = 4;
 };
 
+/// The Settings dialog: sections of rows, scrolling when the window is short.
+pub const settings = struct {
+    pub const width = 640;
+    /// A section's name, with room above it.
+    pub const heading = 32;
+    pub const row = 30;
+    /// Before a row's text, inside its hover.
+    pub const row_pad = 6;
+    /// The dot that turns a MIDI input on, and the room it is clicked in.
+    pub const dot = 9;
+    pub const toggle = 22;
+    pub const remove_icon = 9;
+    pub const add_icon = 10;
+    /// Buffer sizes and helper threads, picked side by side.
+    pub const option_row = 34;
+    pub const option_label = 96;
+    pub const option_width = 56;
+    /// Between the rows and the bottom line with Done.
+    pub const footer_gap = 14;
+    /// From the window's edges when it is short.
+    pub const margin = space.l;
+};
+
 pub const toast = struct {
     pub const seconds = 6.0;
     pub const height = 32;

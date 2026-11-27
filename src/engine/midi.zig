@@ -55,6 +55,45 @@ fn bendOf(value: u16) f32 {
 
 const testing = std.testing;
 
+/// The controllers there are, by JACK port name, for Settings to list. UI thread.
+pub const Devices = struct {
+    pub const max = 16;
+    names: [max][128]u8 = undefined,
+    lens: [max]usize = @splat(0),
+    count: usize = 0,
+
+    /// Leaves out what doesn't fit.
+    pub fn add(self: *Devices, name: []const u8) void {
+        if (self.count == max or name.len > self.names[0].len) return;
+        @memcpy(self.names[self.count][0..name.len], name);
+        self.lens[self.count] = name.len;
+        self.count += 1;
+    }
+
+    pub fn port(self: *const Devices, i: usize) []const u8 {
+        return self.names[i][0..self.lens[i]];
+    }
+};
+
+/// What a device is called: its port's name without the client before it or "(capture)"
+/// after. Part of the port's name, so it does as a config's `midi` entry.
+pub fn deviceName(port: []const u8) []const u8 {
+    var name = port;
+    if (std.mem.findScalar(u8, name, ':')) |colon| {
+        const rest = std.mem.trimStart(u8, name[colon + 1 ..], " ");
+        if (rest.len > 0) name = rest;
+    }
+    const tail = " (capture)";
+    if (std.mem.endsWith(u8, name, tail)) name = name[0 .. name.len - tail.len];
+    return name;
+}
+
+test "a device is named by its port without the bridge or capture" {
+    try std.testing.expectEqualStrings("JD-Xi: MIDI 1", deviceName("Midi-Bridge:JD-Xi: MIDI 1 (capture)"));
+    try std.testing.expectEqualStrings("Midi Through Port-0", deviceName("Midi-Bridge:Midi Through Port-0 (capture)"));
+    try std.testing.expectEqualStrings("plain", deviceName("plain"));
+}
+
 test "reads notes, the pedal and all-off on any channel, and leaves out the rest" {
     try testing.expectEqual(Message{ .note_on = .{ .key = 60, .velocity = 100 } }, parse(&.{ 0x90, 60, 100 }).?);
     try testing.expectEqual(Message{ .note_on = .{ .key = 64, .velocity = 1 } }, parse(&.{ 0x9f, 64, 1 }).?);

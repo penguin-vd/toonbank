@@ -194,6 +194,11 @@ pub const Browser = struct {
         return try self.gpa.dupeSentinel(u8, std.fs.path.dirname(here) orelse return null, 0);
     }
 
+    /// Reads the library's folders again, if it shows them.
+    pub fn reloadLibrary(self: *Browser) void {
+        if (self.location == null) self.read();
+    }
+
     fn read(self: *Browser) void {
         _ = self.arena.reset(.retain_capacity);
         self.entries = &.{};

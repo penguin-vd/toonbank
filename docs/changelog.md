@@ -165,9 +165,17 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   never over the project's own file. If toonbank didn't close properly, the next start offers
   them back (Restore, under the project's name and unsaved, or Discard). Saving or a clean close
   throws the copy away.
+- Settings (project menu, Ctrl+,): the library's folders, the projects' folder, plugin folders
+  besides the standard ones (with Rescan), which MIDI inputs to listen to, the buffer, the
+  helper threads and the Wine for yabridge. Each change is written to `config.json` at once;
+  folders and MIDI inputs take effect while running, the buffer, threads and Wine at the next
+  start. Folders are typed as paths and checked. MIDI inputs no longer wanted are disconnected.
 
 ### Decided
 
+- Settings has no Apply or Cancel: each change is saved as it is made, with Done to close, as
+  designed. Folders are typed rather than picked in a folder browser of our own; the threads
+  wait for a restart, since changing them while the audio runs would mean stopping it.
 - Helper threads add nothing of their own to the sound: each plugin or insert writes into its
   own buffer and the audio thread sums them in a fixed order, so a render is bit-identical with
   any number of threads (tested). The audio thread spins for its helpers, an exception to

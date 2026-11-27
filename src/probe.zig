@@ -22,6 +22,7 @@ const mixer = @import("ui/views/mixer.zig");
 const fader = @import("ui/components/fader.zig");
 const effect_view = @import("ui/views/effect.zig");
 const dialogs = @import("ui/dialogs.zig");
+const settings_dialog = @import("ui/settings_dialog.zig");
 const dropdown = @import("ui/components/dropdown.zig");
 
 const Rect = rl.Rectangle;
@@ -33,6 +34,7 @@ const block = sample_rate / 60;
 const folder = ".zig-cache/probe";
 const projects_folder = ".zig-cache/probe-projects";
 const state_path = projects_folder ++ "/state.json";
+const config_path = projects_folder ++ "/config.json";
 const settings: Settings = .{
     .library = .{ .folders = &.{folder} },
     .projects = .{ .folder = projects_folder },
@@ -40,6 +42,7 @@ const settings: Settings = .{
     .home = "/nonexistent",
     .hidden_plugin_windows = true,
     .plugin_cache = plugin_cache,
+    .config_path = config_path,
 };
 const plugin_cache = ".zig-cache/probe-plugins.json";
 /// With `--plugin-shots` (and `--plugins`, `--shot`): pictures of the plugins' own windows,
@@ -183,13 +186,20 @@ const Probe = struct {
         self.frame(.{ .left_released = button == .left });
     }
 
+    /// As many frames as it takes, a frame's worth of keys at a time.
     fn typeText(self: *Probe, string: []const u8) void {
-        var in: Input = .{};
-        for (string) |c| {
-            in.typed[in.typed_len] = c;
-            in.typed_len += 1;
+        var rest = string;
+        while (true) {
+            var in: Input = .{};
+            const n = @min(rest.len, in.typed.len);
+            for (rest[0..n]) |c| {
+                in.typed[in.typed_len] = c;
+                in.typed_len += 1;
+            }
+            self.frame(in);
+            rest = rest[n..];
+            if (rest.len == 0) return;
         }
-        self.frame(in);
     }
 
     /// Runs frames until the loader has nothing left to do.
@@ -557,6 +567,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
 
     try undoing(p, &project);
     try rendering(p, bar, shot);
+    try settingsDialog(p, bar, shot);
     try saving(p, &project, bar, shot);
     try remembering(gpa, p);
     // Last: it opens a project of its own.
@@ -769,7 +780,7 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
         // The next start has the list at once, and opens nothing that hasn't changed.
         var next: core.plugin.Host = .{ .gpa = project.gpa, .describer = "/proc/self/exe", .cache_path = plugin_cache };
         defer next.deinit();
-        next.startScan(p.io, p.app.settings.plugins);
+        next.startScan(p.io, p.app.plugin_folders);
         try expect(next.offers.items.len == found, "the next start lists them from the cache, at once");
         var checks: usize = 0;
         while (next.scanning() and checks < 2000) : (checks += 1) {
@@ -1052,6 +1063,117 @@ fn awaitRender(p: *Probe, phase: dialogs.Render.Phase) !void {
         try p.io.sleep(.fromMilliseconds(1), .awake);
     }
     return error.RenderStuck;
+}
+
+/// Line `line` of the Settings dialog, scrolled into view the way the user would.
+fn settingsLine(p: *Probe, line: settings_dialog.Line) !Rect {
+    for (0..100) |_| {
+        const s = &p.app.dialog.settings;
+        const area = settings_dialog.card(s.contentHeight(), width, height);
+        const inner = settings_dialog.body(area);
+        const at = settings_dialog.lineRect(area, s.lines(), s.find(line) orelse return error.NoSuchLine, s.scroll);
+        if (at.y >= inner.y and at.y + at.height <= inner.y + inner.height) return at;
+        p.mouse = paint.middleOf(inner);
+        p.frame(.{ .wheel = if (at.y < inner.y) 1 else -1 });
+    }
+    return error.NeverInView;
+}
+
+fn readConfig(arena: std.mem.Allocator, io: std.Io) !core.config.File {
+    return core.config.File.read(arena, io, config_path);
+}
+
+/// Settings: each change written to the config at once; the library, plugin folders and MIDI
+/// inputs taken in while running.
+fn settingsDialog(p: *Probe, bar: dock.Layout, shot: ?[:0]const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(p.app.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    std.Io.Dir.cwd().deleteFile(p.io, config_path) catch {};
+    const samples = try std.Io.Dir.cwd().realPathFileAlloc(p.io, folder, a);
+    p.app.midi_devices = .{};
+    p.app.midi_devices.add("Midi-Bridge:JD-Xi: MIDI 1 (capture)");
+    p.app.midi_devices.add("Midi-Bridge:Midi Through Port-0 (capture)");
+    p.pause();
+    p.click(bar.project());
+    p.click(dialogs.menuItem(dialogs.menu(bar.area), .settings));
+    try expect(p.app.dialog == .settings, "the menu opens Settings");
+    p.frames(1);
+    try picture(p, shot, "settings");
+
+    // The library: a folder added, the same again refused, one taken out.
+    p.click(try settingsLine(p, .{ .add = .library }));
+    try expect(p.app.dialog.settings.editing == .library, "Add a folder becomes a field");
+    p.typeText(samples);
+    p.frame(.{ .enter = true });
+    var file = try readConfig(a, p.io);
+    try expect(file.library.len == 2 and std.mem.eql(u8, file.library[1], samples), "enter adds the folder to the config");
+    try expect(p.app.dialog == .settings and p.app.dialog.settings.editing == null, "and Settings stays open");
+    p.click(try settingsLine(p, .{ .add = .library }));
+    p.typeText(samples);
+    p.frame(.{ .enter = true });
+    try expect(p.app.dialog.settings.problem_len > 0 and p.app.dialog.settings.editing == .library, "the same folder twice is refused");
+    p.frame(.{ .escape = true });
+    try expect(p.app.dialog == .settings and p.app.dialog.settings.editing == null, "escape leaves the field, not Settings");
+    p.click(try settingsLine(p, .{ .add = .library }));
+    p.typeText("/no/such/folder");
+    p.frame(.{ .enter = true });
+    try expect(p.app.dialog.settings.problem_len > 0, "a folder that isn't there is refused");
+    try picture(p, shot, "settings-problem");
+    p.frame(.{ .escape = true });
+    p.click(settings_dialog.remove(try settingsLine(p, .{ .library = 0 })));
+    file = try readConfig(a, p.io);
+    try expect(file.library.len == 1 and std.mem.eql(u8, file.library[0], samples), "the cross takes a folder out");
+
+    // Plugin folders are looked in at once.
+    const before = p.app.plugin_folders.len;
+    p.click(try settingsLine(p, .{ .add = .plugins }));
+    p.typeText(samples);
+    p.frame(.{ .enter = true });
+    try expect(p.app.plugin_folders.len == before + 1, "a plugin folder is added to the scan");
+    p.click(settings_dialog.remove(try settingsLine(p, .{ .plugin = 0 })));
+    try expect(p.app.plugin_folders.len == before, "and taken out again");
+
+    // MIDI: every device at first; one turned off keeps the others.
+    p.app.midi_changed = false;
+    p.click(try settingsLine(p, .{ .input = 0 }));
+    const filter = p.app.midi_filter orelse return error.NoFilter;
+    try expect(filter.len == 1 and std.mem.eql(u8, filter[0], "Midi Through Port-0"), "turning the JD-Xi off keeps Midi Through");
+    try expect(p.app.midi_changed, "and the backend is told");
+    p.click(try settingsLine(p, .{ .input = 0 }));
+    try expect(p.app.midi_filter.?.len == 2, "on again, by its name");
+    p.click(try settingsLine(p, .every_input));
+    try expect(p.app.midi_filter == null and (try readConfig(a, p.io)).midi == null, "every device again");
+
+    // Audio, at the next start.
+    p.click(settings_dialog.option(try settingsLine(p, .buffer), 3));
+    try expect((try readConfig(a, p.io)).buffer == 512, "the buffer is written");
+    var choices: [3]u32 = undefined;
+    if (settings_dialog.threadChoices(core.Workers.suggested(), &choices).len > 0) {
+        p.click(settings_dialog.option(try settingsLine(p, .threads), 1));
+        try expect((try readConfig(a, p.io)).threads == choices[0], "and the helper threads");
+        p.click(settings_dialog.option(try settingsLine(p, .threads), 0));
+        try expect((try readConfig(a, p.io)).threads == null, "Auto leaves them to the machine");
+    }
+
+    // The projects' folder, changed in place.
+    p.click(try settingsLine(p, .projects));
+    try expect(p.app.dialog.settings.editing == .projects, "a click on the projects' folder edits it");
+    p.typeText("/elsewhere");
+    p.frame(.{ .enter = true });
+    try expect(std.mem.endsWith(u8, (try readConfig(a, p.io)).projects, "/elsewhere"), "typing on changes it");
+    try picture(p, shot, "settings-changed");
+
+    p.frame(.{ .escape = true });
+    try expect(p.app.dialog == .none, "escape closes Settings");
+    p.frame(.{ .command = .settings });
+    try expect(p.app.dialog == .settings, "Ctrl+, opens it too");
+    p.frames(1);
+    const area = settings_dialog.card(p.app.dialog.settings.contentHeight(), width, height);
+    p.click(settings_dialog.done(area));
+    try expect(p.app.dialog == .none, "Done closes it");
+    try expect(p.app.message_len == 0, "nothing in Settings failed");
+    p.app.midi_devices = .{};
 }
 
 /// Rendering to WAV from the menu, and cancelling one.

@@ -1,6 +1,6 @@
 //! The user's settings, in `$XDG_CONFIG_HOME/toonbank/config.json` (by default
-//! `~/.config/toonbank/config.json`). The user edits it; toonbank only writes it when there is
-//! none. Does file I/O: UI side only.
+//! `~/.config/toonbank/config.json`). The user edits it, by hand or in Settings, which writes
+//! it again whole; toonbank writes the default when there is none. Does file I/O: UI side only.
 
 const std = @import("std");
 
@@ -18,12 +18,15 @@ pub const default_text =
     \\
 ;
 
-/// What the file may hold; anything else in it is ignored.
-const File = struct {
+/// What the file may hold, as written: paths may start with `~`. Anything else in it is
+/// ignored, and gone once Settings writes it.
+pub const File = struct {
     /// The browser's folders. `~` is the home folder; other relative paths start there too.
     library: []const []const u8 = &.{},
     /// Where projects are saved and opened.
     projects: []const u8 = "~/Documents/toonbank",
+    /// Plugin folders besides the standard ones.
+    plugins: []const []const u8 = &.{},
     /// The Wine that yabridge starts Windows plugins with (`WINELOADER`); else the system's.
     wine: ?[]const u8 = null,
     /// The MIDI inputs to connect: those whose JACK name holds one of these, ignoring case.
@@ -31,40 +34,14 @@ const File = struct {
     midi: ?[]const []const u8 = null,
     /// The block size asked of PipeWire, in frames at 48 kHz; null leaves it to PipeWire.
     buffer: ?u32 = default_buffer,
-};
-
-/// Small enough to play a controller with, large enough for a few plugins.
-pub const default_buffer = 256;
-/// What PipeWire's quantum can be, by default (`clock.min-quantum`, `clock.max-quantum`).
-const min_buffer = 32;
-const max_buffer = 2048;
-
-pub const Config = struct {
-    /// Absolute paths.
-    library: []const []const u8,
-    projects: []const u8,
-    /// An absolute path, if set.
-    wine: ?[]const u8,
-    /// Null for every MIDI device.
-    midi: ?[]const []const u8,
-    /// Frames, within what PipeWire takes; null for PipeWire's own.
-    buffer: ?u32,
-    arena: std.heap.ArenaAllocator,
-
-    pub fn deinit(self: *Config) void {
-        self.arena.deinit();
-        self.* = undefined;
-    }
+    /// Real-time helper threads for plugins and inserts; null for `Workers.suggested`.
+    threads: ?u32 = null,
 
     /// Reads `path`, writing the default there first if there is nothing. A file that doesn't
-    /// parse is left as it is, and reported.
-    pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8, home: []const u8) !Config {
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        errdefer arena.deinit();
-        const allocator = arena.allocator();
-
+    /// parse is left as it is, and reported. Allocates in `arena`.
+    pub fn read(arena: std.mem.Allocator, io: std.Io, path: []const u8) !File {
         const cwd = std.Io.Dir.cwd();
-        const bytes = cwd.readFileAlloc(io, path, allocator, .limited(1 << 20)) catch |err| switch (err) {
+        const bytes = cwd.readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(io, parent);
                 try cwd.writeFile(io, .{ .sub_path = path, .data = default_text });
@@ -72,16 +49,78 @@ pub const Config = struct {
             },
             else => return err,
         };
-        const file = try std.json.parseFromSliceLeaky(File, allocator, bytes, .{
+        return std.json.parseFromSliceLeaky(File, arena, bytes, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         });
+    }
+
+    /// Replaces the file at `path` with this, through a file beside it, so a crash halfway
+    /// leaves the old one.
+    pub fn write(self: File, gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try std.json.Stringify.value(self, .{ .whitespace = .indent_2 }, &out.writer);
+        try out.writer.writeByte('\n');
+        const temporary = try std.fmt.allocPrint(gpa, "{s}.new", .{path});
+        defer gpa.free(temporary);
+        const cwd = std.Io.Dir.cwd();
+        if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(io, parent);
+        try cwd.writeFile(io, .{ .sub_path = temporary, .data = out.written() });
+        try cwd.rename(temporary, cwd, path, io);
+    }
+};
+
+/// Small enough to play a controller with, large enough for a few plugins.
+pub const default_buffer = 256;
+/// What PipeWire's quantum can be, by default (`clock.min-quantum`, `clock.max-quantum`).
+pub const min_buffer = 32;
+pub const max_buffer = 2048;
+
+pub const Config = struct {
+    /// Absolute paths.
+    library: []const []const u8,
+    projects: []const u8,
+    /// Plugin folders besides the standard ones, absolute.
+    plugins: []const []const u8,
+    /// An absolute path, if set.
+    wine: ?[]const u8,
+    /// Null for every MIDI device.
+    midi: ?[]const []const u8,
+    /// Frames, within what PipeWire takes; null for PipeWire's own.
+    buffer: ?u32,
+    /// Null for as many as suit the machine.
+    threads: ?u32,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *Config) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Reads `path` as `File.read` does, with its paths from the root.
+    pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8, home: []const u8) !Config {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const allocator = arena.allocator();
+        const file = try File.read(allocator, io, path);
 
         const library = try allocator.alloc([]const u8, file.library.len);
         for (library, file.library) |*out, entry| out.* = try expand(allocator, entry, home);
         const projects = try expand(allocator, file.projects, home);
+        const plugins = try allocator.alloc([]const u8, file.plugins.len);
+        for (plugins, file.plugins) |*out, entry| out.* = try expand(allocator, entry, home);
         const wine = if (file.wine) |loader| try expand(allocator, loader, home) else null;
-        return .{ .library = library, .projects = projects, .wine = wine, .midi = file.midi, .buffer = if (file.buffer) |frames| std.math.clamp(frames, min_buffer, max_buffer) else null, .arena = arena };
+        return .{
+            .library = library,
+            .projects = projects,
+            .plugins = plugins,
+            .wine = wine,
+            .midi = file.midi,
+            .buffer = if (file.buffer) |frames| std.math.clamp(frames, min_buffer, max_buffer) else null,
+            .threads = file.threads,
+            .arena = arena,
+        };
     }
 };
 
@@ -100,7 +139,8 @@ pub fn filePath(gpa: std.mem.Allocator, xdg: ?[]const u8, home: []const u8) ![]u
     return std.fs.path.join(gpa, &.{ home, ".config", folder, file_name });
 }
 
-fn expand(arena: std.mem.Allocator, path: []const u8, home: []const u8) ![]const u8 {
+/// `path` from the root: `~` is the home folder, and relative paths start there too.
+pub fn expand(arena: std.mem.Allocator, path: []const u8, home: []const u8) ![]const u8 {
     if (std.mem.eql(u8, path, "~")) return home;
     if (std.mem.startsWith(u8, path, "~/")) return std.fs.path.join(arena, &.{ home, path[2..] });
     if (std.fs.path.isAbsolute(path)) return path;
@@ -154,6 +194,52 @@ test "writes a default once, and expands the folders it reads" {
     var sixth = try Config.load(testing.allocator, testing.io, path, "/home/someone");
     defer sixth.deinit();
     try testing.expect(sixth.buffer == null);
+}
+
+/// `path` with the home folder as `~`, as Settings writes it.
+pub fn shorten(arena: std.mem.Allocator, path: []const u8, home: []const u8) ![]const u8 {
+    if (home.len > 1 and std.mem.startsWith(u8, path, home)) {
+        const rest = path[home.len..];
+        if (rest.len == 0) return "~";
+        if (rest[0] == '/') return std.fmt.allocPrint(arena, "~{s}", .{rest});
+    }
+    return arena.dupe(u8, path);
+}
+
+test "Settings writes what it read, and the settings it adds" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(home);
+    const path = try filePath(testing.allocator, null, home);
+    defer testing.allocator.free(path);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var file = try File.read(arena.allocator(), testing.io, path);
+    try testing.expectEqualStrings("~", file.library[0]);
+    file.plugins = &.{"~/plugins"};
+    file.threads = 3;
+    file.midi = &.{"JD-Xi"};
+    try file.write(testing.allocator, testing.io, path);
+
+    var config = try Config.load(testing.allocator, testing.io, path, "/home/someone");
+    defer config.deinit();
+    try testing.expectEqualStrings("/home/someone", config.library[0]);
+    try testing.expectEqualStrings("/home/someone/plugins", config.plugins[0]);
+    try testing.expectEqual(3, config.threads.?);
+    try testing.expectEqualStrings("JD-Xi", config.midi.?[0]);
+    try testing.expectEqual(default_buffer, config.buffer.?);
+    // Every device again, and PipeWire's own buffer: null, not empty or the default.
+    file.midi = null;
+    file.buffer = null;
+    try file.write(testing.allocator, testing.io, path);
+    const again = try File.read(arena.allocator(), testing.io, path);
+    try testing.expect(again.midi == null and again.buffer == null);
+
+    try testing.expectEqualStrings("~/Samples", try shorten(arena.allocator(), "/home/someone/Samples", "/home/someone"));
+    try testing.expectEqualStrings("~", try shorten(arena.allocator(), "/home/someone", "/home/someone"));
+    try testing.expectEqualStrings("/home/someones", try shorten(arena.allocator(), "/home/someones", "/home/someone"));
 }
 
 test "a MIDI filter picks ports by part of their name, every one without it" {
