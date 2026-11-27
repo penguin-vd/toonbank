@@ -143,15 +143,15 @@ pub const Instruments = struct {
     ) void {
         for (graph.slots, 0..) |slot, s| {
             const plugin = slot.plugin orelse continue;
-            const instance = plugin.instance orelse {
+            if (plugin.instance == null) {
                 self.pending_count[s] = 0;
                 continue;
-            };
+            }
             const left = self.buffer[0][0..frames];
             const right = self.buffer[1][0..frames];
             @memset(left, 0);
             @memset(right, 0);
-            instance.process(left, right, self.pending[s][0..self.pending_count[s]], transport);
+            plugin.run(left, right, self.pending[s][0..self.pending_count[s]], transport);
             self.pending_count[s] = 0;
             const bus = &buses[routes[s]];
             const gain = gains[s];

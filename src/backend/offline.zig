@@ -9,6 +9,7 @@ const wav = @import("../io/wav_writer.zig");
 const project_zig = @import("../model/project.zig");
 const Project = project_zig.Project;
 const Mode = project_zig.Mode;
+const plugin = @import("../plugin/plugin.zig");
 
 pub const Buffer = struct {
     left: []f32,
@@ -58,7 +59,13 @@ pub const Export = struct {
         format: wav.Format = .pcm24,
         /// Play on after the end until the sound dies away; else stop at the end.
         ring_out: bool = true,
+        /// Frames per block: the file is the same at any size, the timing isn't.
+        block: usize = 1024,
+        /// Count how long each block takes.
+        timed: bool = false,
     };
+
+    pub const max_block = 4096;
 
     /// The longest ring-out.
     pub const max_tail_seconds = 30;
@@ -66,8 +73,6 @@ pub const Export = struct {
     pub const quiet_seconds = 0.5;
     /// Below this (-100 dB) counts as quiet.
     pub const quiet_level: f32 = 1e-5;
-    /// Any size gives the same file.
-    const block = 1024;
 
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -88,6 +93,14 @@ pub const Export = struct {
     peak: f32 = 0,
     /// Frames after the end.
     tail: u64 = 0,
+    /// For the loudness.
+    sum_squares: f64 = 0,
+    /// Samples beyond full scale.
+    clipped: u64 = 0,
+    /// With `timed`: how long the blocks took.
+    blocks: u64 = 0,
+    block_total_ns: u64 = 0,
+    block_worst_ns: u64 = 0,
 
     /// Compiles `mode` of `project` and starts rendering it to `path`, which is replaced once
     /// it is done. `project` may change afterwards; the graph holds what it needs.
@@ -95,6 +108,7 @@ pub const Export = struct {
         const graph = try project.compileAs(gpa, mode);
         var graph_owned = true;
         defer if (graph_owned) graph.destroy(gpa);
+        if (options.block == 0 or options.block > max_block) return error.BadBlockSize;
         const engine = try gpa.create(Engine);
         errdefer gpa.destroy(engine);
         engine.* = .init(sample_rate);
@@ -151,14 +165,15 @@ pub const Export = struct {
         const w = &file_writer.interface;
         try w.writeAll(&wav.header(self.options.format, self.sample_rate, 0));
         var encoder: wav.Encoder = .{ .format = self.options.format };
-        var left: [block]f32 = undefined;
-        var right: [block]f32 = undefined;
+        const block = self.options.block;
+        var left: [max_block]f32 = undefined;
+        var right: [max_block]f32 = undefined;
 
         var frames: u64 = 0;
         while (frames < self.length) {
             if (self.cancel.load(.monotonic)) return error.Canceled;
             const n: usize = @intCast(@min(block, self.length - frames));
-            self.engine.process(left[0..n], right[0..n]);
+            self.process(left[0..n], right[0..n]);
             self.measure(left[0..n], right[0..n]);
             try encoder.write(w, left[0..n], right[0..n]);
             frames += n;
@@ -173,7 +188,7 @@ pub const Export = struct {
             while (self.tail < most and quiet < quiet_frames) {
                 if (self.cancel.load(.monotonic)) return error.Canceled;
                 const n: usize = @intCast(@min(block, most - self.tail));
-                self.engine.process(left[0..n], right[0..n]);
+                self.process(left[0..n], right[0..n]);
                 // Stops on the frame the quiet is long enough, whatever the block.
                 var kept: usize = 0;
                 while (kept < n and quiet < quiet_frames) : (kept += 1) {
@@ -192,7 +207,21 @@ pub const Export = struct {
         try self.file.replace(self.io);
     }
 
+    fn process(self: *Export, left: []f32, right: []f32) void {
+        if (!self.options.timed) return self.engine.process(left, right);
+        const began = plugin.nanoseconds();
+        self.engine.process(left, right);
+        const took = plugin.nanoseconds() -| began;
+        self.blocks += 1;
+        self.block_total_ns += took;
+        self.block_worst_ns = @max(self.block_worst_ns, took);
+    }
+
     fn measure(self: *Export, left: []const f32, right: []const f32) void {
-        for (left, right) |l, r| self.peak = @max(self.peak, @abs(l), @abs(r));
+        for (left, right) |l, r| {
+            self.peak = @max(self.peak, @abs(l), @abs(r));
+            self.sum_squares += @as(f64, l) * l + @as(f64, r) * r;
+            self.clipped += @intFromBool(@abs(l) > 1) + @intFromBool(@abs(r) > 1);
+        }
     }
 };

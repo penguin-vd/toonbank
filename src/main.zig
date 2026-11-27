@@ -25,6 +25,16 @@ const usage =
     \\  --no-connect     don't connect to the system playback ports or MIDI devices
     \\  --help           print this
     \\
+    \\toonbank project.toonbank --render out.wav [options]
+    \\
+    \\Renders the project to a WAV file without a window or a sound card, and reports its
+    \\level and how long the blocks and each plugin took.
+    \\
+    \\  --song, --pattern     what to render (default: the project's mode)
+    \\  --format 16|24|float  the samples (default 24)
+    \\  --cut                 stop at the end instead of ringing out
+    \\  --block <frames>      the block size to time, 1 to 4096 (default 256)
+    \\
 ;
 
 const Options = struct {
@@ -36,6 +46,12 @@ const Options = struct {
     play: bool = false,
     connect: bool = true,
     help: bool = false,
+    /// Render to this file and quit.
+    render: ?[]const u8 = null,
+    mode: ?core.project.Mode = null,
+    format: core.wav_writer.Format = .pcm24,
+    ring_out: bool = true,
+    block: usize = 256,
 
     fn parse(arena: std.mem.Allocator, args: *std.process.Args.Iterator) !Options {
         var options: Options = .{};
@@ -50,6 +66,18 @@ const Options = struct {
                 options.play = true;
             } else if (std.mem.eql(u8, arg, "--no-connect")) {
                 options.connect = false;
+            } else if (std.mem.eql(u8, arg, "--render")) {
+                options.render = args.next() orelse return error.MissingValue;
+            } else if (std.mem.eql(u8, arg, "--song") or std.mem.eql(u8, arg, "--pattern")) {
+                options.mode = if (arg[2] == 's') .song else .pattern;
+            } else if (std.mem.eql(u8, arg, "--format")) {
+                const value = args.next() orelse return error.MissingValue;
+                options.format = if (std.mem.eql(u8, value, "16")) .pcm16 else if (std.mem.eql(u8, value, "24")) .pcm24 else if (std.mem.eql(u8, value, "float")) .float32 else return error.UnknownFormat;
+            } else if (std.mem.eql(u8, arg, "--cut")) {
+                options.ring_out = false;
+            } else if (std.mem.eql(u8, arg, "--block")) {
+                options.block = try std.fmt.parseInt(usize, args.next() orelse return error.MissingValue, 10);
+                if (options.block == 0 or options.block > core.offline.Export.max_block) return error.BadBlockSize;
             } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
                 options.help = true;
             } else if (std.mem.startsWith(u8, arg, "--")) {
@@ -62,6 +90,7 @@ const Options = struct {
         if (options.bpm) |bpm| {
             if (!(bpm >= core.project.min_bpm and bpm <= core.project.max_bpm)) return error.TempoOutOfRange;
         }
+        if (options.render != null and options.project == null) return error.NoProjectToRender;
         return options;
     }
 };
@@ -72,6 +101,24 @@ fn describePlugin(init: std.process.Init, arena: std.mem.Allocator) !void {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len != 3 or !std.mem.eql(u8, args[1], "--describe")) return;
     std.process.exit(core.plugin.describe(arena, init.io, args[2]));
+}
+
+/// `toonbank project --render out.wav`: no window, no JACK. Writes the report to stdout.
+fn renderProject(init: std.process.Init, project: []const u8, out: []const u8, options: Options) !void {
+    const home = init.environ_map.get("HOME") orelse ".";
+    var report = core.render_file.run(init.gpa, init.io, project, out, .{
+        .render = .{ .format = options.format, .ring_out = options.ring_out, .block = options.block, .timed = true },
+        .mode = options.mode,
+        .home = home,
+    }) catch |err| {
+        std.debug.print("toonbank: can't render {s}: {s}\n", .{ project, @errorName(err) });
+        std.process.exit(1);
+    };
+    defer report.deinit();
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    try report.write(&stdout.interface, out);
+    try stdout.interface.flush();
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -99,6 +146,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
     if (options.help) return std.debug.print("{s}", .{usage});
+    if (options.render) |out| return renderProject(init, options.project.?, out, options);
 
     // Teardown runs bottom-up: JACK stops first, then the engine's graphs go, then the project.
     var project: core.project.Project = try .init(gpa);

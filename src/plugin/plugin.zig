@@ -157,6 +157,27 @@ pub const Plugin = struct {
     instance: ?Instance = null,
     /// A saved state waiting for the instance. Owned.
     state: ?[]u8 = null,
+    /// Set, the time its blocks take is counted: for `toonbank --render`'s report only, as
+    /// reading the clock has no place in the app's audio thread.
+    profile: ?Profile = null,
+
+    pub const Profile = struct {
+        total_ns: u64 = 0,
+        worst_ns: u64 = 0,
+        blocks: u64 = 0,
+    };
+
+    /// Runs a block through its instance, if it has one. The thread that runs the graph.
+    pub fn run(self: *Plugin, left: []f32, right: []f32, notes: []const Note, transport: Transport) void {
+        const instance = self.instance orelse return;
+        const profile = if (self.profile) |*p| p else return instance.process(left, right, notes, transport);
+        const start = nanoseconds();
+        instance.process(left, right, notes, transport);
+        const took = nanoseconds() -| start;
+        profile.total_ns += took;
+        profile.worst_ns = @max(profile.worst_ns, took);
+        profile.blocks += 1;
+    }
 
     pub fn create(gpa: std.mem.Allocator, bundle: []const u8, cid: [16]u8, name: []const u8) !*Plugin {
         const self = try gpa.create(Plugin);
@@ -188,6 +209,13 @@ pub const Plugin = struct {
         return if (self.state) |state| try gpa.dupe(u8, state) else null;
     }
 };
+
+/// A monotonic clock, for timing blocks.
+pub fn nanoseconds() u64 {
+    var now: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &now);
+    return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
+}
 
 /// A plugin on offer: from which bundle, which class, and what it is.
 pub const Offer = struct {
@@ -572,8 +600,8 @@ fn fingerprint(io: std.Io, path: []const u8) ?struct { size: u64, modified: i64 
     else
         path;
     const stat = cwd.statFile(io, library, .{}) catch cwd.statFile(io, path, .{}) catch return null;
-    const nanoseconds = std.math.cast(i64, stat.mtime.nanoseconds) orelse std.math.maxInt(i64);
-    return .{ .size = stat.size, .modified = nanoseconds };
+    const changed = std.math.cast(i64, stat.mtime.nanoseconds) orelse std.math.maxInt(i64);
+    return .{ .size = stat.size, .modified = changed };
 }
 
 /// How long a plugin file may take to describe itself: through yabridge, Wine starts first.

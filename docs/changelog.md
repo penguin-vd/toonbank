@@ -144,9 +144,17 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - The plugin list is kept between runs (`~/.cache/toonbank/plugins.json`): "Add effect" and
   "Add" show it at once, and the scan in the background only opens plugin files that are new
   or changed. "Rescan plugins" at the end of both lists opens them all again.
+- `toonbank song.toonbank --render out.wav` renders a project without a window or a sound card
+  (`--song`/`--pattern`, `--format 16|24|float`, `--cut`, `--block N`) and reports its length,
+  peak, RMS and clipped samples, how fast it rendered, and how long the blocks and each plugin
+  took against the time a sound card gives them.
 
 ### Decided
 
+- Plugins are run through `Plugin.run`, which times them only when `profile` is set: by
+  `--render` alone, so the app's audio thread never reads the clock. The report's times are
+  this machine's, rendered faster than real time, so they compare plugins and blocks rather
+  than promise what JACK will see.
 - A plugin file counts as unchanged by its size and change time; for a VST 3 bundle those of
   the library inside, as the bundle's folder keeps its time when the library is replaced. A
   file that failed to describe is kept as holding nothing, so a crashing plugin doesn't cost

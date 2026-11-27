@@ -58,7 +58,7 @@ pub const Processor = struct {
         switch (self.settings.kind) {
             .none => {},
             // One that couldn't be made lets the sound through.
-            .plugin => if (self.settings.plugin.?.instance) |instance| instance.process(left, right, &.{}, transport),
+            .plugin => self.settings.plugin.?.run(left, right, &.{}, transport),
         }
     }
 

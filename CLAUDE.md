@@ -26,6 +26,7 @@ or impractical, say so before deviating.
 ```sh
 zig build run -- kick.wav snare.wav --bpm 140   # the app; each sample becomes a channel
 zig build run -- --library DIR                  # the browser's folders for this run (repeatable)
+zig build run -- song.toonbank --render out.wav # no window: render to WAV and report level and timing
 zig build test                                  # headless tests: model, engine, DSP, decoding
 zig build test -Dtest-vst3=DIR/Fx.vst3          # ... and the VST 3 host against a real plugin
 zig build test -Dtest-vst2=DIR/Synth.so          # ... and the VST2 host against a real plugin

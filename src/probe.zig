@@ -704,6 +704,7 @@ fn plugins(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[
     {
         const offered = p.app.dialog.dropdown;
         try expect(std.mem.eql(u8, offered.items[offered.count - 1].label(), "Rescan plugins"), "the list ends with a rescan");
+        try picture(p, shot, "plugin-list");
         p.click(dropdown.List.row(offered.rect(width, height), offered.count - 1));
         try expect(p.app.plugins.scanning(), "which scans again");
         waited = 0;
