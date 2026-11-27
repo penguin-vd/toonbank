@@ -26,7 +26,18 @@ const File = struct {
     projects: []const u8 = "~/Documents/toonbank",
     /// The Wine that yabridge starts Windows plugins with (`WINELOADER`); else the system's.
     wine: ?[]const u8 = null,
+    /// The MIDI inputs to connect: those whose JACK name holds one of these, ignoring case.
+    /// Left out, every device's; empty, none.
+    midi: ?[]const []const u8 = null,
+    /// The block size asked of PipeWire, in frames at 48 kHz; null leaves it to PipeWire.
+    buffer: ?u32 = default_buffer,
 };
+
+/// Small enough to play a controller with, large enough for a few plugins.
+pub const default_buffer = 256;
+/// What PipeWire's quantum can be, by default (`clock.min-quantum`, `clock.max-quantum`).
+const min_buffer = 32;
+const max_buffer = 2048;
 
 pub const Config = struct {
     /// Absolute paths.
@@ -34,6 +45,10 @@ pub const Config = struct {
     projects: []const u8,
     /// An absolute path, if set.
     wine: ?[]const u8,
+    /// Null for every MIDI device.
+    midi: ?[]const []const u8,
+    /// Frames, within what PipeWire takes; null for PipeWire's own.
+    buffer: ?u32,
     arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *Config) void {
@@ -66,9 +81,16 @@ pub const Config = struct {
         for (library, file.library) |*out, entry| out.* = try expand(allocator, entry, home);
         const projects = try expand(allocator, file.projects, home);
         const wine = if (file.wine) |loader| try expand(allocator, loader, home) else null;
-        return .{ .library = library, .projects = projects, .wine = wine, .arena = arena };
+        return .{ .library = library, .projects = projects, .wine = wine, .midi = file.midi, .buffer = if (file.buffer) |frames| std.math.clamp(frames, min_buffer, max_buffer) else null, .arena = arena };
     }
 };
+
+/// Whether the MIDI port `name` is one `filter` (a config's `midi`) asks for.
+pub fn wantsMidi(filter: ?[]const []const u8, name: []const u8) bool {
+    const parts = filter orelse return true;
+    for (parts) |part| if (part.len > 0 and std.ascii.findIgnoreCase(name, part) != null) return true;
+    return false;
+}
 
 /// Where the config file lives. `xdg` is `$XDG_CONFIG_HOME`, which counts only if absolute.
 pub fn filePath(gpa: std.mem.Allocator, xdg: ?[]const u8, home: []const u8) ![]u8 {
@@ -116,6 +138,32 @@ test "writes a default once, and expands the folders it reads" {
     var third = try Config.load(testing.allocator, testing.io, path, "/home/someone");
     defer third.deinit();
     try testing.expectEqualStrings("/home/someone/wine/bin/wine", third.wine.?);
+    try testing.expect(third.midi == null);
+    try testing.expectEqual(default_buffer, third.buffer.?);
+
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "{ \"midi\": [\"jd-xi\"] }" });
+    var fourth = try Config.load(testing.allocator, testing.io, path, "/home/someone");
+    defer fourth.deinit();
+    try testing.expectEqualStrings("jd-xi", fourth.midi.?[0]);
+
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "{ \"buffer\": 8 }" });
+    var fifth = try Config.load(testing.allocator, testing.io, path, "/home/someone");
+    defer fifth.deinit();
+    try testing.expectEqual(min_buffer, fifth.buffer.?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "{ \"buffer\": null }" });
+    var sixth = try Config.load(testing.allocator, testing.io, path, "/home/someone");
+    defer sixth.deinit();
+    try testing.expect(sixth.buffer == null);
+}
+
+test "a MIDI filter picks ports by part of their name, every one without it" {
+    const port = "Midi-Bridge:JD-Xi: MIDI 1 (capture)";
+    try testing.expect(wantsMidi(null, port));
+    try testing.expect(wantsMidi(&.{"jd-xi"}, port));
+    try testing.expect(wantsMidi(&.{ "Launchkey", "JD-Xi" }, port));
+    try testing.expect(!wantsMidi(&.{"Launchkey"}, port));
+    try testing.expect(!wantsMidi(&.{}, port));
+    try testing.expect(!wantsMidi(&.{""}, port));
 }
 
 test "leaves a broken file as it is" {

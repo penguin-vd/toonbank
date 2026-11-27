@@ -49,7 +49,7 @@ var width: f32 = theme.window.width;
 var height: f32 = theme.window.height;
 
 pub fn main(init: std.process.Init) !void {
-    core.vst2.prepareEnvironment(init, init.arena.allocator(), null);
+    core.vst2.prepareEnvironment(init, init.arena.allocator(), null, null);
     // The plugin scan asks this same program what a plugin file holds, as the app does.
     const all = try init.minimal.args.toSlice(init.arena.allocator());
     if (all.len == 3 and std.mem.eql(u8, all[1], "--describe")) std.process.exit(core.plugin.describe(init.arena.allocator(), init.io, all[2]));
@@ -103,6 +103,8 @@ const Probe = struct {
     peak: f32 = 0,
     /// Keep the next frame's picture here.
     picture: ?[:0]const u8 = null,
+    /// What a controller plays in the next frame's audio.
+    midi: ?core.midi.Message = null,
 
     /// One frame of UI, then as much audio as passes in that time.
     fn frame(self: *Probe, extra: Input) void {
@@ -114,7 +116,9 @@ const Probe = struct {
         if (self.picture) |path| save(path);
         rl.endDrawing();
         self.picture = null;
-        self.app.engine.process(&self.left, &self.right);
+        const input: []const core.midi.Event = if (self.midi) |message| &.{.{ .frame = 0, .message = message }} else &.{};
+        self.app.engine.processMidi(&self.left, &self.right, input);
+        self.midi = null;
         for (self.left) |x| self.peak = @max(self.peak, @abs(x));
         self.time += 1.0 / 60.0;
     }
@@ -1165,6 +1169,16 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.click(p.row(0).piano);
     p.frames(2);
     try expect(p.app.desktop.front() == .piano and p.app.selected == 0, "a channel's button opens it on that channel");
+
+    // A controller plays the channel the piano roll shows, and its keys light up there.
+    try expect(p.app.engine.midi_target == project.channels.items[0].slot, "a controller plays the selected channel");
+    p.peak = 0;
+    p.midi = .{ .note_on = .{ .key = 67, .velocity = 100 } };
+    p.frames(2);
+    try expect(p.peak > 0 and p.app.midi_keys[67], "a controller's key sounds and lights up");
+    p.midi = .{ .note_off = 67 };
+    p.frames(2);
+    try expect(!p.app.midi_keys[67], "and goes dark when let go");
 
     // The channel's steps are notes on C5 here; erasing them clears the steps.
     const steps_shown = project.notes(0).len;

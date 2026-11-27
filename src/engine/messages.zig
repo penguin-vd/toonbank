@@ -28,6 +28,8 @@ pub const Command = union(enum) {
     audition: struct { slot: u8, key: u8 = graph.root_key },
     /// Lets go of a slot's audition.
     audition_end: u8,
+    /// The slot a controller's notes play on: the selected channel's; null for none.
+    set_midi_target: ?u8,
 };
 
 /// Audio → UI.
@@ -36,6 +38,10 @@ pub const Event = union(enum) {
     status: Status,
     /// A replaced graph nothing plays from any more, for the UI to free. Never dropped.
     graph_retired: *const graph.RenderGraph,
+    /// A key pressed or let go on a controller; dropped if the UI isn't keeping up.
+    midi_key: struct { key: u8, on: bool },
+    /// A controller let go of every key.
+    midi_keys_up,
 };
 
 pub const Status = struct {

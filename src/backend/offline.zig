@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Engine = @import("../engine/engine.zig").Engine;
+const midi = @import("../engine/midi.zig");
 
 pub const Buffer = struct {
     left: []f32,
@@ -17,6 +18,11 @@ pub const Buffer = struct {
 /// Runs `engine` for `frames` frames in blocks of `block_size`, as a sound card would.
 /// The engine keeps its state, so a second call continues where the first stopped.
 pub fn render(gpa: std.mem.Allocator, engine: *Engine, frames: usize, block_size: usize) !Buffer {
+    return renderMidi(gpa, engine, frames, block_size, &.{});
+}
+
+/// `render`, with controller messages at frames counted from the start of this call, sorted.
+pub fn renderMidi(gpa: std.mem.Allocator, engine: *Engine, frames: usize, block_size: usize, input: []const midi.Event) !Buffer {
     std.debug.assert(block_size > 0);
     const left = try gpa.alloc(f32, frames);
     errdefer gpa.free(left);
@@ -25,7 +31,14 @@ pub fn render(gpa: std.mem.Allocator, engine: *Engine, frames: usize, block_size
     var done: usize = 0;
     while (done < frames) {
         const n = @min(block_size, frames - done);
-        engine.process(left[done..][0..n], right[done..][0..n]);
+        var block: [midi.max_events]midi.Event = undefined;
+        var count: usize = 0;
+        for (input) |event| {
+            if (event.frame < done or event.frame >= done + n or count == block.len) continue;
+            block[count] = .{ .frame = @intCast(event.frame - done), .message = event.message };
+            count += 1;
+        }
+        engine.processMidi(left[done..][0..n], right[done..][0..n], block[0..count]);
         done += n;
     }
     return .{ .left = left, .right = right };

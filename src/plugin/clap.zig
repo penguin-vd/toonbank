@@ -478,6 +478,8 @@ pub const Instance = struct {
     fd_support: ?*const c.clap_plugin_posix_fd_support_t = null,
     /// Notes go to it as CLAP notes, else as MIDI.
     clap_notes: bool = true,
+    /// It takes MIDI too: how the pitch wheel and controllers reach it.
+    midi_dialect: bool = false,
     has_notes: bool = false,
     /// The edits made in its own window, which come out of its blocks.
     edit_queue: SpscQueue(Edit, 256) = .{},
@@ -611,6 +613,7 @@ pub const Instance = struct {
             if (ports.count.?(self.plugin, true) > 0 and ports.get.?(self.plugin, 0, true, &info)) {
                 self.has_notes = true;
                 self.clap_notes = info.supported_dialects & c.CLAP_NOTE_DIALECT_CLAP != 0 or info.supported_dialects & c.CLAP_NOTE_DIALECT_MIDI == 0;
+                self.midi_dialect = info.supported_dialects & c.CLAP_NOTE_DIALECT_MIDI != 0;
             }
         }
     }
@@ -863,7 +866,14 @@ pub const Instance = struct {
         self.change_count = 0;
         if (self.has_notes) for (notes) |note| {
             const time: u32 = @min(note.offset, @as(u32, @intCast(frames -| 1)));
-            if (self.clap_notes) {
+            if (note.control != null) {
+                // A plugin of only CLAP notes has no wheel to move.
+                if (self.midi_dialect) self.add(.{ .midi = .{
+                    .header = .{ .size = @sizeOf(c.clap_event_midi_t), .time = time, .space_id = c.CLAP_CORE_EVENT_SPACE_ID, .type = c.CLAP_EVENT_MIDI, .flags = 0 },
+                    .port_index = 0,
+                    .data = note.midi(),
+                } });
+            } else if (self.clap_notes) {
                 self.add(.{ .note = .{
                     .header = .{ .size = @sizeOf(c.clap_event_note_t), .time = time, .space_id = c.CLAP_CORE_EVENT_SPACE_ID, .type = if (note.on) c.CLAP_EVENT_NOTE_ON else c.CLAP_EVENT_NOTE_OFF, .flags = 0 },
                     .note_id = -1,
@@ -873,12 +883,10 @@ pub const Instance = struct {
                     .velocity = note.velocity,
                 } });
             } else {
-                const status: u8 = if (note.on) 0x90 else 0x80;
-                const velocity: u8 = @intFromFloat(std.math.clamp(@round(note.velocity * 127), @as(f32, if (note.on) 1 else 0), 127));
                 self.add(.{ .midi = .{
                     .header = .{ .size = @sizeOf(c.clap_event_midi_t), .time = time, .space_id = c.CLAP_CORE_EVENT_SPACE_ID, .type = c.CLAP_EVENT_MIDI, .flags = 0 },
                     .port_index = 0,
-                    .data = .{ status, note.key & 0x7f, velocity },
+                    .data = note.midi(),
                 } });
             }
         };

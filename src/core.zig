@@ -12,6 +12,7 @@ pub const project_file = @import("io/project_file.zig");
 pub const history = @import("model/history.zig");
 pub const time = @import("engine/time.zig");
 pub const messages = @import("engine/messages.zig");
+pub const midi = @import("engine/midi.zig");
 pub const graph = @import("engine/graph.zig");
 pub const sampler = @import("engine/sampler.zig");
 pub const effect = @import("engine/effect.zig");
@@ -38,6 +39,7 @@ test {
     _ = project_file;
     _ = history;
     _ = time;
+    _ = midi;
     _ = Engine;
     _ = effect;
     _ = project;

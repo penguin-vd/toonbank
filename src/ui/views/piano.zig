@@ -660,7 +660,8 @@ pub const Piano = struct {
         while (true) : (key -= 1) {
             const y = self.yOf(layout.grid, key);
             if (y > area.y + area.height) break;
-            const held = if (self.audition) |playing| playing.key == key else false;
+            // By the mouse, or on a controller, which plays the channel shown.
+            const held = app.midi_keys[key] or if (self.audition) |playing| playing.key == key else false;
             if (isBlack(key)) {
                 // Rounded on the right only: the left corners lie outside the clip.
                 const r = theme.radius.small;

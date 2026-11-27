@@ -22,7 +22,7 @@ const usage =
     \\  --library <dir>  a folder for the browser, instead of the config file's; repeatable
     \\  --plugins <dir>  a folder of VST 3 and VST 2 plugins, instead of the usual ones; repeatable
     \\  --play           start playing right away
-    \\  --no-connect     don't connect to the system playback ports
+    \\  --no-connect     don't connect to the system playback ports or MIDI devices
     \\  --help           print this
     \\
 ;
@@ -77,13 +77,19 @@ fn describePlugin(init: std.process.Init, arena: std.mem.Allocator) !void {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
-    {
-        // Before anything else: it may start toonbank again.
+    // What toonbank itself needs from the config; the app reads the folders on its own.
+    const settings: ?core.config.Config = blk: {
         const home = init.environ_map.get("HOME") orelse ".";
         const path = try core.config.filePath(arena, init.environ_map.get("XDG_CONFIG_HOME"), home);
-        const wine = if (core.config.Config.load(arena, init.io, path, home)) |config| config.wine else |_| null;
-        core.vst2.prepareEnvironment(init, arena, wine);
-    }
+        break :blk core.config.Config.load(arena, init.io, path, home) catch null;
+    };
+    // Before anything else: it may start toonbank again.
+    const latency: ?[]const u8 = if (settings) |config| if (config.buffer) |frames|
+        try std.fmt.allocPrint(arena, "{d}/48000", .{frames})
+    else
+        null else null;
+    core.vst2.prepareEnvironment(init, arena, if (settings) |config| config.wine else null, latency);
+    const midi_filter = if (settings) |config| config.midi else null;
     try describePlugin(init, arena);
 
     var args = try init.minimal.args.iterateAllocator(arena);
@@ -185,6 +191,7 @@ pub fn main(init: std.process.Init) !void {
             .dsp_load = jack.dspLoad(),
             .gone = jack.server_gone.load(.monotonic),
         };
+        if (options.connect) jack.connectMidi(midi_filter);
         rl.beginDrawing();
         defer rl.endDrawing();
         app.frame(Input.read(), @floatFromInt(rl.getScreenWidth()), @floatFromInt(rl.getScreenHeight()));

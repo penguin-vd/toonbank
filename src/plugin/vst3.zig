@@ -16,6 +16,7 @@ pub const Kind = types.Kind;
 pub const Class = types.Class;
 pub const Param = types.Param;
 pub const Note = types.Note;
+const Control = types.Control;
 pub const Transport = types.Transport;
 
 pub const max_block = 256;
@@ -518,15 +519,20 @@ const ValueQueue = extern struct {
         return ok;
     }
 
-    fn addPoint(_: ?*anyopaque, _: c.Steinberg_int32, _: c.Steinberg_Vst_ParamValue, _: [*c]c.Steinberg_int32) callconv(.c) c.Steinberg_tresult {
-        return c.Steinberg_kResultFalse;
+    /// Only the output list's queue is written to, and what the plugin says there isn't kept.
+    fn addPoint(_: ?*anyopaque, _: c.Steinberg_int32, _: c.Steinberg_Vst_ParamValue, index: [*c]c.Steinberg_int32) callconv(.c) c.Steinberg_tresult {
+        if (index != null) index.* = 0;
+        return ok;
     }
 };
 
+/// A block's parameter changes: the input list, or the output list the plugin writes to (some,
+/// like DPF's, insist on one), which takes everything into one queue and forgets it.
 const Changes = extern struct {
     vtbl: *const c.struct_Steinberg_Vst_IParameterChangesVtbl = &vtable,
     count: u32 = 0,
     queues: [max_changes]ValueQueue = @splat(.{}),
+    sink: ValueQueue = .{},
 
     const vtable: c.struct_Steinberg_Vst_IParameterChangesVtbl = .{
         .queryInterface = noInterface,
@@ -551,8 +557,9 @@ const Changes = extern struct {
         return @ptrCast(&self.queues[@intCast(index)]);
     }
 
-    fn addData(_: ?*anyopaque, _: [*c]const c.Steinberg_Vst_ParamID, _: [*c]c.Steinberg_int32) callconv(.c) [*c]c.struct_Steinberg_Vst_IParamValueQueue {
-        return null;
+    fn addData(this: ?*anyopaque, _: [*c]const c.Steinberg_Vst_ParamID, index: [*c]c.Steinberg_int32) callconv(.c) [*c]c.struct_Steinberg_Vst_IParamValueQueue {
+        if (index != null) index.* = 0;
+        return @ptrCast(&of(this).sink);
     }
 
     /// The latest value for `id` this block.
@@ -692,7 +699,11 @@ pub const Instance = struct {
     // The audio thread's.
     scratch: [2][max_block]f32 = undefined,
     changes: Changes = .{},
+    /// What the plugin reports back each block; ignored.
+    out_changes: Changes = .{},
     events: Events = .{},
+    /// The parameter each MIDI controller moves (by `Control.number`), as the plugin maps them.
+    midi_map: [Control.bend_number + 1]?c.Steinberg_Vst_ParamID = @splat(null),
     context: c.struct_Steinberg_Vst_ProcessContext = .{},
     sample_rate: f64,
 
@@ -723,6 +734,7 @@ pub const Instance = struct {
         };
         self.openController(module);
         errdefer self.closeController();
+        self.mapMidi();
         try self.setUp(sample_rate);
         self.params = try self.readParams(gpa);
         module.users += 1;
@@ -765,6 +777,17 @@ pub const Instance = struct {
         if (succeeded(call(self.component, "getState", .{@as([*c]c.struct_Steinberg_IBStream, @ptrCast(&stream))}))) {
             stream.position = 0;
             _ = call(controller, "setComponentState", .{@as([*c]c.struct_Steinberg_IBStream, @ptrCast(&stream))});
+        }
+    }
+
+    /// Asks the controller which parameters the pitch wheel and the MIDI controllers move.
+    fn mapMidi(self: *Instance) void {
+        const controller = self.controller orelse return;
+        const mapping = queryInterface(controller, c.struct_Steinberg_Vst_IMidiMapping, c.Steinberg_Vst_IMidiMapping_iid) orelse return;
+        defer release(mapping);
+        for (&self.midi_map, 0..) |*slot, n| {
+            var id: c.Steinberg_Vst_ParamID = 0;
+            if (succeeded(call(mapping, "getMidiControllerAssignment", .{ 0, 0, @as(c.Steinberg_Vst_CtrlNumber, @intCast(n)), &id }))) slot.* = id;
         }
     }
 
@@ -918,6 +941,11 @@ pub const Instance = struct {
 
         self.events.count = 0;
         for (notes) |note| {
+            if (note.control) |control| {
+                // A wheel moves the parameter the plugin maps it to.
+                if (self.midi_map[control.number()]) |id| self.changes.set(id, control.normalized());
+                continue;
+            }
             if (self.events.count == max_events) break;
             var event: c.struct_Steinberg_Vst_Event = .{ .sampleOffset = @intCast(note.offset) };
             if (note.on) {
@@ -940,6 +968,7 @@ pub const Instance = struct {
             .inputs = if (self.inputs > 0) &in_bus else null,
             .outputs = &out_bus,
             .inputParameterChanges = @ptrCast(&self.changes),
+            .outputParameterChanges = @ptrCast(&self.out_changes),
             .inputEvents = if (self.has_events) @ptrCast(&self.events) else null,
             .processContext = self.contextOf(transport),
         };

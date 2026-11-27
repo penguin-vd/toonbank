@@ -1,6 +1,8 @@
 //! What every plugin format shares: what a plugin is, its parameters, the notes it is played
 //! and the edits made in its own window.
 
+const std = @import("std");
+
 pub const Kind = enum { effect, instrument, other };
 
 /// A plugin a module offers.
@@ -38,13 +40,71 @@ pub const Param = struct {
     }
 };
 
+/// What an instrument is told: a note on or off, or a controller's move.
 pub const Note = struct {
     /// Within the block.
     offset: u32,
-    key: u8,
-    velocity: f32,
-    on: bool,
+    key: u8 = 0,
+    velocity: f32 = 0,
+    on: bool = false,
+    /// A controller's move in place of a note: then `key`, `velocity` and `on` don't count.
+    control: ?Control = null,
+
+    /// As a MIDI message on the first channel.
+    pub fn midi(self: Note) [3]u8 {
+        if (self.control) |control| return control.midi();
+        const status: u8 = if (self.on) 0x90 else 0x80;
+        const velocity: u8 = @intFromFloat(std.math.clamp(@round(self.velocity * 127), @as(f32, if (self.on) 1 else 0), 127));
+        return .{ status, self.key & 0x7f, velocity };
+    }
 };
+
+/// A controller's wheel or knob, as a keyboard sends it.
+pub const Control = union(enum) {
+    /// The pitch wheel, -1 to 1 over its whole travel, 0 in the middle.
+    bend: f32,
+    /// A control change (1 is the mod wheel), 0 to 1.
+    cc: struct { number: u8, value: f32 },
+
+    /// The pitch wheel's place for VST 3's MIDI mapping, after the 128 controllers and aftertouch.
+    pub const bend_number = 129;
+
+    /// As a MIDI message on the first channel.
+    pub fn midi(self: Control) [3]u8 {
+        return switch (self) {
+            .bend => |b| blk: {
+                const v: u16 = @intFromFloat(std.math.clamp(@round((b + 1) * 8192), 0, 16383));
+                break :blk .{ 0xe0, @intCast(v & 0x7f), @intCast(v >> 7) };
+            },
+            .cc => |c| .{ 0xb0, c.number & 0x7f, @intFromFloat(std.math.clamp(@round(c.value * 127), 0, 127)) },
+        };
+    }
+
+    /// The 0-to-1 value of the parameter a VST 3 maps it to.
+    pub fn normalized(self: Control) f64 {
+        return switch (self) {
+            .bend => |b| (b + 1) / 2,
+            .cc => |c| c.value,
+        };
+    }
+
+    /// Its number for VST 3's MIDI mapping.
+    pub fn number(self: Control) u8 {
+        return switch (self) {
+            .bend => bend_number,
+            .cc => |c| c.number,
+        };
+    }
+};
+
+test "notes and controls as MIDI" {
+    try std.testing.expectEqual([3]u8{ 0x90, 60, 127 }, (Note{ .offset = 0, .key = 60, .velocity = 1, .on = true }).midi());
+    try std.testing.expectEqual([3]u8{ 0x80, 60, 0 }, (Note{ .offset = 0, .key = 60 }).midi());
+    try std.testing.expectEqual([3]u8{ 0xe0, 0, 64 }, (Control{ .bend = 0 }).midi());
+    try std.testing.expectEqual([3]u8{ 0xe0, 0, 0 }, (Control{ .bend = -1 }).midi());
+    try std.testing.expectEqual([3]u8{ 0xe0, 127, 127 }, (Control{ .bend = 1 }).midi());
+    try std.testing.expectEqual([3]u8{ 0xb0, 1, 127 }, (Control{ .cc = .{ .number = 1, .value = 1 } }).midi());
+}
 
 /// Where the song is, for plugins that follow it (arpeggiators, synced delays and LFOs). The
 /// engine fills one for every piece it renders, from frames counted, never summed.

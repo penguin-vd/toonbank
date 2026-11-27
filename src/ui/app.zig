@@ -103,6 +103,10 @@ pub const App = struct {
     // The engine's last report.
     playing: bool = false,
     tick: f64 = 0,
+    /// Keys held on a controller.
+    midi_keys: [128]bool = @splat(false),
+    /// The slot the engine was last told a controller plays: null before it was told.
+    midi_target: ??u8 = null,
 
     /// The project changed in a way that needs a new graph.
     dirty: bool = true,
@@ -921,6 +925,8 @@ pub const App = struct {
                 }
             },
             .graph_retired => |graph| graph.destroy(self.gpa),
+            .midi_key => |key| self.midi_keys[key.key] = key.on,
+            .midi_keys_up => self.midi_keys = @splat(false),
         };
         for (&self.dock.meters, peak) |*meter, p| meter.update(p, self.ui.input.dt);
         self.mixer.update(inserts, self.ui.input.dt);
@@ -1052,6 +1058,11 @@ pub const App = struct {
         }
         if (self.pending_audition) |slot| {
             if (self.engine.commands.push(.{ .audition = .{ .slot = slot } })) self.pending_audition = null;
+        }
+        // A controller plays the channel the piano roll shows.
+        const target: ?u8 = if (self.pianoChannel()) |i| self.project.channels.items[i].slot else null;
+        if (self.midi_target == null or self.midi_target.? != target) {
+            if (self.engine.commands.push(.{ .set_midi_target = target })) self.midi_target = target;
         }
     }
 };

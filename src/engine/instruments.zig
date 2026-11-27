@@ -10,6 +10,7 @@ const Gain = @import("gain.zig").Gain;
 const TempoMap = @import("time.zig").TempoMap;
 const chunk = @import("mixer.zig").chunk;
 const Note = @import("../plugin/types.zig").Note;
+const Control = @import("../plugin/types.zig").Control;
 const Transport = @import("../plugin/types.zig").Transport;
 
 const RenderGraph = graph_zig.RenderGraph;
@@ -26,6 +27,8 @@ const Sounding = struct {
     /// The transport tick it ends at; null for one held by hand.
     end: ?u64,
     audition: bool,
+    /// The controller's key, for a note held on one (`key` has the channel's pitch in it).
+    live: ?u8 = null,
 };
 
 pub const Instruments = struct {
@@ -42,12 +45,17 @@ pub const Instruments = struct {
         self.pending_count[slot] = n + 1;
     }
 
-    /// Starts `key` on `slot`'s plugin now.
-    pub fn start(self: *Instruments, slot: u8, key: u8, velocity: f32, end: ?u64, audition: bool) void {
+    /// Starts `key` on `slot`'s plugin now; `live` is the controller's key, for one held there.
+    pub fn start(self: *Instruments, slot: u8, key: u8, velocity: f32, end: ?u64, audition: bool, live: ?u8) void {
         if (self.count == max_notes) self.stop(0);
-        self.sounding[self.count] = .{ .slot = slot, .key = key, .end = end, .audition = audition };
+        self.sounding[self.count] = .{ .slot = slot, .key = key, .end = end, .audition = audition, .live = live };
         self.count += 1;
         self.queue(slot, .{ .offset = 0, .key = key, .velocity = velocity, .on = true });
+    }
+
+    /// Moves a wheel or knob of `slot`'s plugin now.
+    pub fn control(self: *Instruments, slot: u8, move: Control) void {
+        self.queue(slot, .{ .offset = 0, .control = move });
     }
 
     /// Lets go of sounding note `i`.
@@ -81,12 +89,25 @@ pub const Instruments = struct {
     }
 
     /// Lets go of every note, or those of `slot`; with `auditions_only`, only those held by hand.
+    /// A key held on a controller sounds on.
     pub fn release(self: *Instruments, slot: ?u8, auditions_only: bool) void {
         var i: usize = 0;
         while (i < self.count) {
             const note = self.sounding[i];
-            const mine = slot == null or note.slot == slot.?;
+            const mine = (slot == null or note.slot == slot.?) and note.live == null;
             if (mine and (!auditions_only or note.audition)) self.stop(i) else i += 1;
+        }
+    }
+
+    /// Lets go of what a controller's `key` plays, on any slot, or of all it plays.
+    pub fn releaseLive(self: *Instruments, key: ?u8) void {
+        var i: usize = 0;
+        while (i < self.count) {
+            const held = self.sounding[i].live orelse {
+                i += 1;
+                continue;
+            };
+            if (key == null or held == key.?) self.stop(i) else i += 1;
         }
     }
 

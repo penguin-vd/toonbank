@@ -21,6 +21,7 @@ const types = @import("types.zig");
 
 pub const Param = types.Param;
 pub const Note = types.Note;
+pub const Control = types.Control;
 pub const Edit = types.Edit;
 pub const Class = types.Class;
 pub const Transport = types.Transport;
@@ -577,4 +578,8 @@ pub fn standardFolders(gpa: std.mem.Allocator, home: []const u8) ![]const []cons
     folders[7] = try gpa.dupe(u8, "/usr/lib/clap");
     folders[8] = try gpa.dupe(u8, "/usr/local/lib/clap");
     return folders;
+}
+
+test {
+    _ = types;
 }

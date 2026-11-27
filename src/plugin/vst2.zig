@@ -233,8 +233,9 @@ fn hostCallback(effect: ?*AEffect, opcode: i32, index: i32, value: isize, ptr: ?
 /// glibc reads it only as a program starts. Old VST2 plugins ask for an executable stack, which
 /// glibc (since 2.41) only allows a program told so. `wine`, if given, is the Wine yabridge
 /// starts Windows plugins with (`WINELOADER`): Arch's is WoW64 only, which can't run yabridge's
-/// 32-bit host.
-pub fn prepareEnvironment(init: std.process.Init, arena: std.mem.Allocator, wine: ?[]const u8) void {
+/// 32-bit host. `latency`, if given, is what toonbank asks PipeWire for (`PIPEWIRE_LATENCY`,
+/// read as its JACK client opens), unless the environment already asks for something.
+pub fn prepareEnvironment(init: std.process.Init, arena: std.mem.Allocator, wine: ?[]const u8, latency: ?[]const u8) void {
     var changed = false;
     const key = "GLIBC_TUNABLES";
     const tunable = "glibc.rtld.execstack=2";
@@ -248,6 +249,12 @@ pub fn prepareEnvironment(init: std.process.Init, arena: std.mem.Allocator, wine
         const before = init.environ_map.get("WINELOADER");
         if (before == null or !std.mem.eql(u8, before.?, loader)) {
             init.environ_map.put("WINELOADER", loader) catch return;
+            changed = true;
+        }
+    }
+    if (latency) |wanted| {
+        if (init.environ_map.get("PIPEWIRE_LATENCY") == null) {
+            init.environ_map.put("PIPEWIRE_LATENCY", wanted) catch return;
             changed = true;
         }
     }
@@ -551,9 +558,8 @@ pub const Instance = struct {
             var n: usize = 0;
             for (notes) |note| {
                 if (n == max_events) break;
-                const status: u8 = if (note.on) 0x90 else 0x80;
-                const velocity: u8 = @intFromFloat(std.math.clamp(@round(note.velocity * 127), @as(f32, if (note.on) 1 else 0), 127));
-                self.midi[n] = .{ .delta_frames = @intCast(note.offset), .data = .{ status, note.key & 0x7f, velocity, 0 } };
+                const bytes = note.midi();
+                self.midi[n] = .{ .delta_frames = @intCast(note.offset), .data = .{ bytes[0], bytes[1], bytes[2], 0 } };
                 n += 1;
             }
             self.events.count = @intCast(n);

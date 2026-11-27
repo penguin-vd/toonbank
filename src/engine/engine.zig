@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const messages = @import("messages.zig");
+const midi = @import("midi.zig");
 const time = @import("time.zig");
 const Sampler = @import("sampler.zig").Sampler;
 const mixer_zig = @import("mixer.zig");
@@ -16,6 +17,9 @@ const graph_zig = @import("graph.zig");
 const RenderGraph = graph_zig.RenderGraph;
 
 pub const Engine = struct {
+    /// How far the pitch wheel bends a sample either way, in semitones, as on most keyboards.
+    pub const bend_range = 2;
+
     commands: messages.CommandQueue = .{},
     events: messages.EventQueue = .{},
 
@@ -40,6 +44,13 @@ pub const Engine = struct {
 
     peak: [2]f32 = .{ 0, 0 },
 
+    /// Where a controller's notes go.
+    midi_target: ?u8 = null,
+    /// The sustain pedal is down.
+    sustain: bool = false,
+    /// Keys let go while the pedal is down, which sound until it comes up.
+    sustained: [128]bool = @splat(false),
+
     pub fn init(sample_rate: u32) Engine {
         return .{
             .sample_rate = sample_rate,
@@ -50,13 +61,19 @@ pub const Engine = struct {
 
     /// Renders the next block, overwriting `left` and `right` (of equal length, any length).
     pub fn process(self: *Engine, left: []f32, right: []f32) void {
+        self.processMidi(left, right, &.{});
+    }
+
+    /// `process`, playing what came from controllers during the block, each on its frame.
+    /// `input` is sorted by frame.
+    pub fn processMidi(self: *Engine, left: []f32, right: []f32, input: []const midi.Event) void {
         std.debug.assert(left.len == right.len);
         self.flushRetired();
         self.handleCommands();
 
         @memset(left, 0);
         @memset(right, 0);
-        self.render(left, right);
+        self.render(left, right, input);
 
         self.meter(left, right);
         self.flushRetired();
@@ -89,7 +106,7 @@ pub const Engine = struct {
         };
         while (self.events.pop()) |event| switch (event) {
             .graph_retired => |graph| graph.destroy(gpa),
-            .status => {},
+            else => {},
         };
         if (self.retired) |graph| graph.destroy(gpa);
         if (self.graph) |graph| graph.destroy(gpa);
@@ -132,8 +149,78 @@ pub const Engine = struct {
                     self.sampler.releaseAuditions(slot);
                     self.instruments.release(slot, true);
                 },
+                .set_midi_target => |slot| self.retarget(slot),
             }
         }
+    }
+
+    /// Plays a message from a controller, now.
+    fn play(self: *Engine, message: midi.Message) void {
+        switch (message) {
+            .note_on => |note| {
+                _ = self.events.push(.{ .midi_key = .{ .key = note.key, .on = true } });
+                // The same key again starts over.
+                self.letGo(note.key);
+                const slot = self.midi_target orelse return;
+                const graph = self.graph orelse return;
+                const velocity = @as(f32, @floatFromInt(note.velocity)) / 127;
+                if (graph.slots[slot].plugin != null) {
+                    const shifted = @as(i32, note.key) + @as(i32, @intFromFloat(@round(self.sampler.params[slot].pitch)));
+                    const key: u8 = @intCast(std.math.clamp(shifted, 0, graph_zig.max_key));
+                    return self.instruments.start(slot, key, velocity, null, false, note.key);
+                }
+                const sample = graph.slots[slot].sample orelse return;
+                self.sampler.start(slot, sample, .{ .key = note.key, .velocity = velocity, .live = note.key }, self.sample_rate);
+            },
+            .note_off => |key| {
+                _ = self.events.push(.{ .midi_key = .{ .key = key, .on = false } });
+                if (self.sustain) self.sustained[key] = true else self.letGo(key);
+            },
+            .sustain => |down| {
+                self.sustain = down;
+                if (down) return;
+                for (&self.sustained, 0..) |*held, key| if (held.*) {
+                    held.* = false;
+                    self.letGo(@intCast(key));
+                };
+            },
+            .all_off => {
+                _ = self.events.push(.midi_keys_up);
+                self.letGo(null);
+            },
+            .bend => |amount| {
+                const slot = self.midi_target orelse return;
+                self.bend(slot, amount);
+            },
+            .control => |c| {
+                const slot = self.midi_target orelse return;
+                const graph = self.graph orelse return;
+                // A sample has no knob to turn; a plugin gets every one.
+                if (graph.slots[slot].plugin == null) return;
+                self.instruments.control(slot, .{ .cc = .{ .number = c.number, .value = @as(f32, @floatFromInt(c.value)) / 127 } });
+            },
+        }
+    }
+
+    /// Moves the pitch wheel of `slot` to `amount` (-1 to 1): a plugin is told, a sample bends
+    /// by up to `bend_range` semitones.
+    fn bend(self: *Engine, slot: u8, amount: f32) void {
+        self.sampler.bend(slot, amount * bend_range);
+        const graph = self.graph orelse return;
+        if (graph.slots[slot].plugin != null) self.instruments.control(slot, .{ .bend = amount });
+    }
+
+    /// Changes the slot a controller plays; the one it leaves has its wheel put back.
+    fn retarget(self: *Engine, slot: ?u8) void {
+        if (self.midi_target) |old| if (old != slot) self.bend(old, 0);
+        self.midi_target = slot;
+    }
+
+    /// Ends what a controller's `key` plays, or all it plays.
+    fn letGo(self: *Engine, key: ?u8) void {
+        self.sampler.releaseLive(key);
+        self.instruments.releaseLive(key);
+        if (key) |k| self.sustained[k] = false else self.sustained = @splat(false);
     }
 
     /// Moves the playhead. Notes from `tick` on play, those before it don't.
@@ -159,7 +246,7 @@ pub const Engine = struct {
         const graph = self.graph orelse return;
         if (graph.slots[slot].plugin != null) {
             self.instruments.release(slot, true);
-            return self.instruments.start(slot, key, 1, null, true);
+            return self.instruments.start(slot, key, 1, null, true, null);
         }
         const sample = graph.slots[slot].sample orelse return;
         // Auditions don't pile up.
@@ -207,12 +294,15 @@ pub const Engine = struct {
         if (self.events.push(.{ .graph_retired = retired })) self.retired = null;
     }
 
-    /// Splits the block at note times so every note starts and ends on its exact frame, and into
-    /// pieces the mixer's buses hold.
-    fn render(self: *Engine, left: []f32, right: []f32) void {
+    /// Splits the block at note times and controller messages so every note starts and ends on
+    /// its exact frame, and into pieces the mixer's buses hold.
+    fn render(self: *Engine, left: []f32, right: []f32, input: []const midi.Event) void {
         var done: usize = 0;
+        var next: usize = 0;
         while (done < left.len) {
+            while (next < input.len and input[next].frame <= done) : (next += 1) self.play(input[next].message);
             var n = @min(left.len - done, mixer_zig.chunk);
+            if (next < input.len) n = @min(n, input[next].frame - done);
             const running = self.playing and self.graph != null;
             if (running) {
                 n = @intCast(@min(n, self.playDue(self.graph.?)));
@@ -235,6 +325,8 @@ pub const Engine = struct {
             }
             done += n;
         }
+        // Anything said to come after the block comes at its end.
+        for (input[next..]) |event| self.play(event.message);
     }
 
     /// Where the song is at the current frame, for the plugins.
@@ -273,7 +365,7 @@ pub const Engine = struct {
                     // A plugin's note keeps its length; the channel's pitch moves its key.
                     const shifted = @as(i32, event.key) + @as(i32, @intFromFloat(@round(self.sampler.params[event.slot].pitch)));
                     const key: u8 = @intCast(std.math.clamp(shifted, 0, graph_zig.max_key));
-                    self.instruments.start(event.slot, key, event.velocity, absolute + @max(event.length, 1), false);
+                    self.instruments.start(event.slot, key, event.velocity, absolute + @max(event.length, 1), false, null);
                     continue;
                 }
                 const sample = graph.slots[event.slot].sample orelse continue;

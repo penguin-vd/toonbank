@@ -75,7 +75,7 @@ const Rig = struct {
                 graph.destroy(gpa);
                 retired += 1;
             },
-            .status => {},
+            else => {},
         };
         return retired;
     }
@@ -578,4 +578,110 @@ test "a channel played by a plugin instrument sounds its notes through its inser
     try testing.expect(energy > 0);
     try testing.expect(rig.engine.instruments.count == 0); // its end came
     for (out.left) |x| try testing.expect(std.math.isFinite(x));
+}
+
+fn noteOn(frame: u32, key: u8, velocity: u8) core.midi.Event {
+    return .{ .frame = frame, .message = .{ .note_on = .{ .key = key, .velocity = velocity } } };
+}
+
+fn noteOff(frame: u32, key: u8) core.midi.Event {
+    return .{ .frame = frame, .message = .{ .note_off = key } };
+}
+
+/// A channel of a long ramp that a controller plays, its sample and its first `frames` frames
+/// of output from `input`, in blocks of `block`.
+fn playLive(frames: usize, block: usize, input: []const core.midi.Event) !core.offline.Buffer {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const index = try rig.channel(try ramp(48000, 100_000), &.{});
+    try rig.load();
+    try rig.send(.{ .set_midi_target = rig.project.channels.items[index].slot });
+    const out = try core.offline.renderMidi(gpa, rig.engine, frames, block, input);
+    _ = rig.drain();
+    return out;
+}
+
+test "a controller's note sounds from its frame to its note-off, whatever the block size" {
+    const input = [_]core.midi.Event{ noteOn(1000, 60, 127), noteOff(5000, 60), noteOn(6000, 72, 127), noteOff(6100, 72) };
+    var reference = try playLive(10_000, 1000, &input);
+    defer reference.deinit(gpa);
+    const data = (try ramp(48000, 100_000));
+    defer data.release(gpa);
+    try testing.expect(std.mem.allEqual(f32, reference.left[0..1000], 0));
+    try expectAt(reference.left, 1000, data.sample.left[0..4000]);
+    try testing.expect(std.mem.allEqual(f32, reference.left[5000 + fade .. 6000], 0));
+    try testing.expect(reference.left[6000] != 0); // an octave up, cut short
+    try testing.expect(std.mem.allEqual(f32, reference.left[6100 + fade ..], 0));
+    for ([_]usize{ 1, 64, 333, 4096 }) |block| {
+        var out = try playLive(10_000, block, &input);
+        defer out.deinit(gpa);
+        try testing.expectEqualSlices(f32, reference.left, out.left);
+        try testing.expectEqualSlices(f32, reference.right, out.right);
+    }
+}
+
+test "velocity sets a controller note's level, and the pedal holds it" {
+    const pedal = struct {
+        fn at(frame: u32, down: bool) core.midi.Event {
+            return .{ .frame = frame, .message = .{ .sustain = down } };
+        }
+    }.at;
+    const input = [_]core.midi.Event{ noteOn(0, 60, 64), pedal(100, true), noteOff(200, 60), pedal(4000, false) };
+    var out = try playLive(8000, 256, &input);
+    defer out.deinit(gpa);
+    const data = (try ramp(48000, 100_000));
+    defer data.release(gpa);
+    for (out.left[0..4000], data.sample.left[0..4000]) |x, s| try testing.expectEqual(s * (64.0 / 127.0), x);
+    try testing.expect(std.mem.allEqual(f32, out.left[4000 + fade ..], 0));
+}
+
+test "a controller plays nothing without a target, and stop doesn't cut a held key" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const index = try rig.channel(try ramp(48000, 100_000), &.{});
+    try rig.load();
+    var silent = try core.offline.renderMidi(gpa, rig.engine, 512, 256, &.{noteOn(0, 60, 127)});
+    defer silent.deinit(gpa);
+    try testing.expect(std.mem.allEqual(f32, silent.left, 0));
+    var saw_key = false;
+    while (rig.engine.events.pop()) |event| switch (event) {
+        .midi_key => |key| saw_key = saw_key or (key.key == 60 and key.on),
+        .graph_retired => |graph| graph.destroy(gpa),
+        else => {},
+    };
+    try testing.expect(saw_key);
+
+    try rig.send(.{ .set_midi_target = rig.project.channels.items[index].slot });
+    try rig.send(.play);
+    var held = try core.offline.renderMidi(gpa, rig.engine, 512, 256, &.{noteOn(0, 64, 127)});
+    defer held.deinit(gpa);
+    try rig.send(.stop);
+    var after = try rig.render(fade + 256, 256);
+    defer after.deinit(gpa);
+    try testing.expect(after.left[after.left.len - 1] != 0);
+    _ = rig.drain();
+}
+
+test "the pitch wheel bends a held sample from its frame on, without a jump, whatever the block size" {
+    const input = [_]core.midi.Event{
+        noteOn(0, 60, 127),
+        .{ .frame = 1000, .message = .{ .bend = 1 } },
+        .{ .frame = 3000, .message = .{ .bend = 0 } },
+    };
+    var reference = try playLive(5000, 1000, &input);
+    defer reference.deinit(gpa);
+    const data = try ramp(48000, 100_000);
+    defer data.release(gpa);
+    // The ramp's frame i is (i + 1) / 100_001: its speed shows as the step between frames.
+    try expectAt(reference.left, 0, data.sample.left[0..1000]);
+    const step = 1.0 / 100_001.0;
+    const up = std.math.pow(f64, 2, @as(f64, core.Engine.bend_range) / 12.0);
+    try testing.expectApproxEqAbs(up * step, reference.left[2000] - reference.left[1999], 1e-8);
+    try testing.expectApproxEqAbs(reference.left[999] + step, reference.left[1000], 1e-8); // no jump
+    try testing.expectApproxEqAbs(step, reference.left[4000] - reference.left[3999], 1e-8);
+    for ([_]usize{ 1, 64, 333 }) |block| {
+        var out = try playLive(5000, block, &input);
+        defer out.deinit(gpa);
+        try testing.expectEqualSlices(f32, reference.left, out.left);
+    }
 }

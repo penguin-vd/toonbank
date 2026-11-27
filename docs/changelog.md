@@ -122,9 +122,31 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   are saved as version 2; version 1's steps open as notes in every bar they repeated in.
 - `CLAUDE.md`, and doka's hooks: `scripts/setup.sh` turns on a pre-commit (format, changelog,
   tests, probe), and Claude Code formats the Zig files it edits.
+- MIDI input, round 1: a controller plays the selected channel (the one the piano roll shows),
+  sample or plugin, with velocity and the sustain pedal, and its keys light up in the piano
+  roll. toonbank connects to every MIDI device, also one plugged in later; `"midi"` in
+  config.json limits that to the devices whose name holds one of its words (`[]` for none).
+  `--no-connect` leaves MIDI unconnected too.
+- The pitch wheel and the mod wheel (and every other knob of a controller) reach plugin
+  instruments: VST2 and CLAP as MIDI, VST 3 through the parameter the plugin maps them to.
+  The pitch wheel bends a sample channel two semitones either way, smoothly, also the notes
+  it already plays.
+- VST 3 plugins get a list for the parameter changes they report: DPF plugins (Dragonfly,
+  Wolf Shaper) asserted on every block without one.
+- toonbank asks PipeWire for blocks of 256 frames (5.3 ms at 48 kHz) instead of its default
+  1024 (21 ms), so a controller plays without a noticeable delay. `"buffer"` in config.json
+  changes it (32 to 2048, or `null` for PipeWire's own); `PIPEWIRE_LATENCY` still wins.
 
 ### Decided
 
+- A bend changes a voice's speed from that frame on, its place in the sample counted from
+  there: no jump, and the same at any block size. A CLAP plugin of only CLAP notes gets no
+  wheels (they'd have to become its own parameters); one that takes MIDI too gets them as MIDI.
+- A controller's notes go straight into the engine on their frame within JACK's block, not
+  through the UI, and the engine splits its block there: no added latency, and the offline
+  render plays them the same at any block size. Every MIDI channel counts (omni), as FL does
+  by default. The pedal is kept by the engine, so it holds plugin instruments too. Stop and
+  seek leave keys held on a controller sounding.
 - VST2's C ABI is declared by hand in `plugin/vst2.zig`: Steinberg's VST2 SDK is no longer
   licensed and the free stand-ins (VeSTige) are GPL. "VST" is Steinberg's mark: to look at
   again before the repo goes public.

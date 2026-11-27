@@ -73,8 +73,9 @@ in `Project.clone`, `Project.sameContent` and `io/project_file.zig`.
 
 ## Machine notes
 
-- Interface: Focusrite Scarlett 2i2 2nd Gen, PipeWire's default sink, 48 kHz. The default quantum is
-  1024 frames; `PIPEWIRE_LATENCY=256/48000` in front of the command asks for less.
+- Interface: Focusrite Scarlett 2i2 2nd Gen, PipeWire's default sink, 48 kHz. PipeWire's default
+  quantum is 1024 frames; toonbank asks for 256 (`"buffer"` in its config, through
+  `PIPEWIRE_LATENCY`, which wins when set by hand).
 - Settings are in `~/.config/toonbank/` (`src/io/config.zig`, `state.zig`), projects by default in
   `~/Documents/toonbank`. Both are the owner's: point `XDG_CONFIG_HOME` at a temporary folder
   when running the app. The probe keeps its projects and state in `.zig-cache/probe-projects`.

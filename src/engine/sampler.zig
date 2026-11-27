@@ -27,8 +27,14 @@ const Voice = struct {
     slot: u8 = 0,
     /// Output frames since the note began.
     age: u64 = 0,
-    /// Source frames per output frame.
+    /// Source frames per output frame, the pitch wheel's bend in it.
     ratio: f64 = 1,
+    /// The same without the bend.
+    natural: f64 = 1,
+    /// The age and source position at the wheel's last move: the source position counts on
+    /// from there, so a bend never jumps and never depends on the block size.
+    bend_age: u64 = 0,
+    bend_source: f64 = 0,
     velocity: f32 = 1,
     /// The note's own balance.
     pan: [2]f32 = .{ 1, 1 },
@@ -36,6 +42,8 @@ const Voice = struct {
     end: ?u64 = null,
     /// Played by hand, not by the pattern.
     audition: bool = false,
+    /// Held on a controller: the key it was played with, until it is let go.
+    live: ?u8 = null,
     /// Frames left of the fade out, once cut off.
     fade: ?u32 = null,
 };
@@ -48,6 +56,8 @@ pub const Note = struct {
     fine_pitch: f32 = 0,
     end: ?u64 = null,
     audition: bool = false,
+    /// The controller's key, for a note held on one.
+    live: ?u8 = null,
 };
 
 pub const Sampler = struct {
@@ -56,6 +66,8 @@ pub const Sampler = struct {
     gains: [slot_count]Gain = @splat(.{}),
     /// The insert each slot plays into.
     routes: [slot_count]u8 = @splat(graph_zig.master),
+    /// The pitch wheel's bend of each slot, in semitones.
+    bends: [slot_count]f32 = @splat(0),
 
     /// `snap` for a channel that wasn't there before: nothing to ramp from.
     pub fn setParams(self: *Sampler, slot: usize, params: ChannelParams, snap: bool) void {
@@ -76,16 +88,41 @@ pub const Sampler = struct {
         const semitones = @as(f64, @floatFromInt(note.key)) - graph_zig.root_key +
             self.params[slot].pitch + note.fine_pitch / 100.0;
         const pitch = std.math.pow(f64, 2, semitones / 12.0);
+        const natural = @as(f64, @floatFromInt(sample.sample.sample_rate)) /
+            @as(f64, @floatFromInt(output_rate)) * pitch;
         chosen.* = .{
             .sample = sample,
             .slot = slot,
-            .ratio = @as(f64, @floatFromInt(sample.sample.sample_rate)) /
-                @as(f64, @floatFromInt(output_rate)) * pitch,
+            .ratio = natural * bendRatio(self.bends[slot]),
+            .natural = natural,
             .velocity = note.velocity,
             .pan = balance(note.pan),
             .end = note.end,
             .audition = note.audition,
+            .live = note.live,
         };
+    }
+
+    /// Bends every voice of `slot`, and the notes it starts later, by `semitones`, from now.
+    pub fn bend(self: *Sampler, slot: u8, semitones: f32) void {
+        if (self.bends[slot] == semitones) return;
+        self.bends[slot] = semitones;
+        const ratio = bendRatio(semitones);
+        for (&self.voices) |*voice| {
+            if (voice.sample == null or voice.slot != slot) continue;
+            voice.bend_source = sourceOf(voice.*);
+            voice.bend_age = voice.age;
+            voice.ratio = voice.natural * ratio;
+        }
+    }
+
+    fn bendRatio(semitones: f32) f64 {
+        return std.math.pow(f64, 2, @as(f64, semitones) / 12.0);
+    }
+
+    /// Where in its sample a voice is.
+    fn sourceOf(voice: Voice) f64 {
+        return voice.bend_source + @as(f64, @floatFromInt(voice.age - voice.bend_age)) * voice.ratio;
     }
 
     /// Lets go of the notes whose end has come by `frame`.
@@ -116,11 +153,20 @@ pub const Sampler = struct {
         }
     }
 
-    /// Fades out every voice, or only those of `slot`.
+    /// Fades out every voice, or only those of `slot`; a key held on a controller sounds on.
     pub fn release(self: *Sampler, slot: ?u8) void {
         for (&self.voices) |*voice| {
-            if (voice.sample == null or voice.fade != null) continue;
+            if (voice.sample == null or voice.fade != null or voice.live != null) continue;
             if (slot == null or voice.slot == slot.?) voice.fade = ramp_frames;
+        }
+    }
+
+    /// Lets go of what a controller's `key` plays, on any slot, or of all it plays.
+    pub fn releaseLive(self: *Sampler, key: ?u8) void {
+        for (&self.voices) |*voice| {
+            if (voice.sample == null or voice.fade != null) continue;
+            const held = voice.live orelse continue;
+            if (key == null or held == key.?) voice.fade = ramp_frames;
         }
     }
 
@@ -166,7 +212,7 @@ pub const Sampler = struct {
         const data = voice.sample.?.sample;
         const end: f64 = @floatFromInt(data.frames());
         for (left, right, 0..) |*l, *r, i| {
-            const source = @as(f64, @floatFromInt(voice.age)) * voice.ratio;
+            const source = sourceOf(voice.*);
             if (source >= end) {
                 voice.sample = null;
                 return;
