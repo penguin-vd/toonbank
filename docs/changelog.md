@@ -148,6 +148,8 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   (`--song`/`--pattern`, `--format 16|24|float`, `--cut`, `--block N`) and reports its length,
   peak, RMS and clipped samples, how fast it rendered, and how long the blocks and each plugin
   took against the time a sound card gives them.
+- Fixed: a render whose two sides clipped on the same frame crashed while counting them
+  (found by the first song Claude wrote as a project file).
 
 ### Decided
 

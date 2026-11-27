@@ -221,7 +221,7 @@ pub const Export = struct {
         for (left, right) |l, r| {
             self.peak = @max(self.peak, @abs(l), @abs(r));
             self.sum_squares += @as(f64, l) * l + @as(f64, r) * r;
-            self.clipped += @intFromBool(@abs(l) > 1) + @intFromBool(@abs(r) > 1);
+            self.clipped += @as(u64, @intFromBool(@abs(l) > 1)) + @intFromBool(@abs(r) > 1);
         }
     }
 };
