@@ -89,6 +89,8 @@ pub const App = struct {
     mixer: Mixer = .{},
     /// The playlist's and the piano roll's grid, set in the dock.
     snap: usize = snap.default,
+    /// The dock shows the position in minutes and seconds rather than bars and beats.
+    clock: bool = false,
     /// The plugin widgets, by `WindowId.effectIndex`.
     effects: [desktop_zig.max_effects]Effect = @splat(.{}),
     plugins: core.plugin.Host,

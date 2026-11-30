@@ -165,6 +165,7 @@ pub const Playlist = struct {
     scroll_y: f32 = 0,
     patterns_scroll: f32 = 0,
     bar_width: f32 = metrics.bar_width,
+    track_height: f32 = metrics.track_height,
     /// The dock's snap, taken at the start of each frame.
     snap_index: usize = snap.default,
     tool: Tool = .draw,
@@ -194,9 +195,9 @@ pub const Playlist = struct {
     pub fn trackRect(self: *const Playlist, lanes: Rect, track: usize) Rect {
         return .{
             .x = lanes.x,
-            .y = lanes.y + @as(f32, @floatFromInt(track)) * metrics.track_height - self.scroll_y,
+            .y = lanes.y + @as(f32, @floatFromInt(track)) * self.track_height - self.scroll_y,
             .width = lanes.width,
-            .height = metrics.track_height,
+            .height = self.track_height,
         };
     }
 
@@ -219,7 +220,7 @@ pub const Playlist = struct {
     }
 
     fn trackAt(self: *const Playlist, lanes: Rect, y: f32) u8 {
-        const row = @floor((y - lanes.y + self.scroll_y) / metrics.track_height);
+        const row = @floor((y - lanes.y + self.scroll_y) / self.track_height);
         return @intFromFloat(std.math.clamp(row, 0, max_tracks - 1));
     }
 
@@ -363,13 +364,22 @@ pub const Playlist = struct {
         if (changed) app.dirty = true;
     }
 
-    /// The wheel scrolls tracks; with Shift, time; with Ctrl it zooms around the mouse.
+    /// The wheel scrolls tracks; with Shift, time; with Ctrl it zooms around the mouse: in time
+    /// over the lanes and the ruler, in the tracks' height over their headers.
     fn scrolling(self: *Playlist, app: *App, layout: Layout) void {
         const ui = &app.ui;
         const in = ui.input;
         const over_time = ui.over(layout.lanes) or ui.over(layout.ruler);
         if (over_time or ui.over(layout.headers)) {
-            if (in.ctrl and over_time) {
+            if (in.ctrl and !over_time) {
+                const track = (in.mouse.y - layout.lanes.y + self.scroll_y) / self.track_height;
+                self.track_height = std.math.clamp(
+                    self.track_height * std.math.pow(f32, theme.feel.zoom_per_notch, in.wheel),
+                    metrics.track_min,
+                    metrics.track_max,
+                );
+                self.scroll_y = track * self.track_height - (in.mouse.y - layout.lanes.y);
+            } else if (in.ctrl and over_time) {
                 const at = self.tickAt(layout.lanes, in.mouse.x);
                 self.bar_width = std.math.clamp(
                     self.bar_width * std.math.pow(f32, theme.feel.zoom_per_notch, in.wheel),
@@ -380,14 +390,14 @@ pub const Playlist = struct {
             } else if (in.shift) {
                 self.scroll_x -= in.wheel * self.bar_width;
             } else {
-                self.scroll_y -= in.wheel * metrics.track_height;
+                self.scroll_y -= in.wheel * self.track_height;
             }
             self.scroll_x -= in.wheel_x * self.bar_width;
         }
         if (ui.over(layout.patterns)) self.patterns_scroll -= in.wheel * metrics.pattern_height;
         const patterns_height = @as(f32, @floatFromInt(app.project.patterns.items.len)) * metrics.pattern_height;
         self.patterns_scroll = std.math.clamp(self.patterns_scroll, 0, @max(0, patterns_height - layout.patterns.height));
-        self.scroll_y = std.math.clamp(self.scroll_y, 0, @max(0, max_tracks * metrics.track_height - layout.lanes.height));
+        self.scroll_y = std.math.clamp(self.scroll_y, 0, @max(0, max_tracks * self.track_height - layout.lanes.height));
         // Room to place something a few bars past the end.
         const longest = (@as(f32, @floatFromInt(app.project.songLength() / bar_ticks)) + 32) * self.bar_width;
         self.scroll_x = std.math.clamp(self.scroll_x, 0, @max(0, longest - layout.lanes.width));
@@ -458,8 +468,13 @@ pub const Playlist = struct {
                 muted.* = !muted.*;
                 app.dirty = true;
             }
+            // Right click solos, and again brings the others back.
+            if (ui.input.right_pressed and (ui.over(parts.light) or ui.over(parts.name))) {
+                app.project.soloTrack(track);
+                app.dirty = true;
+            }
             const name = &app.project.track_names[track];
-            if (ui.over(parts.light)) ui.tooltip("Click to {s}", .{if (muted.*) "unmute" else "mute"});
+            if (ui.over(parts.light)) ui.tooltip("Click to {s}, right click to solo", .{if (muted.*) "unmute" else "mute"});
             if (self.naming != null and self.naming.? == track) {
                 const id: @import("../ui.zig").Id = .{ .kind = .track, .index = @intCast(track) };
                 if (self.name.frame(ui, id, parts.name, "Track name")) {
@@ -666,21 +681,25 @@ pub const Playlist = struct {
         const lanes = layout.lanes;
         const right = lanes.x + lanes.width;
 
-        // Every other group of four bars a shade lighter; bar numbers, and the grid.
+        // Every other group of four bars a shade lighter; bar numbers, and the grid. Zoomed out,
+        // only every 4th, 16th, ... bar has a line and a number.
         const grid: Rect = .{ .x = lanes.x, .y = layout.ruler.y, .width = lanes.width, .height = lanes.y + lanes.height - layout.ruler.y };
         ui.pushClip(grid);
-        const every: u32 = if (self.bar_width >= metrics.numbered_min) 1 else 4;
+        const every = spacing(self.bar_width, metrics.numbered_min);
+        const lined = spacing(self.bar_width, metrics.line_min);
+        const strong_every = @max(4, lined * 4);
         const beats = self.bar_width >= metrics.beats_min;
         var bar: u32 = @intFromFloat(self.tickAt(lanes, lanes.x) / bar_ticks);
-        while (true) : (bar += 1) {
+        bar -= bar % lined;
+        while (true) : (bar += lined) {
             const x = @round(self.xOf(lanes, @floatFromInt(bar * bar_ticks)));
             if (x > right) break;
-            if ((bar / 4) % 2 == 1) paint.fill(.{ .x = x, .y = lanes.y, .width = self.bar_width, .height = lanes.height }, paint.faded(theme.color.text, theme.opacity.lane));
+            if ((bar / strong_every) % 2 == 1) paint.fill(.{ .x = x, .y = lanes.y, .width = self.bar_width * @as(f32, @floatFromInt(lined)), .height = lanes.height }, paint.faded(theme.color.text, theme.opacity.lane));
             if (beats) for (1..4) |b| {
                 const at = @round(x + self.bar_width * @as(f32, @floatFromInt(b)) / 4);
                 paint.fill(.{ .x = at, .y = lanes.y, .width = 1, .height = lanes.height }, paint.faded(theme.color.line, theme.opacity.faint));
             };
-            const strong = bar % 4 == 0;
+            const strong = bar % strong_every == 0;
             paint.fill(.{ .x = x, .y = lanes.y, .width = 1, .height = lanes.height }, if (strong) theme.color.hover else theme.color.line);
             if (bar % every != 0) continue;
             var buffer: [12]u8 = undefined;
@@ -836,6 +855,13 @@ pub const Playlist = struct {
         paint.fill(.{ .x = x + 1, .y = @round(y), .width = @max(1, end - x - 2), .height = metrics.note_weight }, color);
     }
 };
+
+/// The fewest bars (1, 4, 16, ...) between marks that keeps them `apart` pixels apart.
+fn spacing(bar_width: f32, apart: f32) u32 {
+    var bars: u32 = 1;
+    while (@as(f32, @floatFromInt(bars)) * bar_width < apart and bars < bar_ticks) bars *= 4;
+    return bars;
+}
 
 fn boxRect(a: rl.Vector2, b: rl.Vector2) Rect {
     return .{ .x = @min(a.x, b.x), .y = @min(a.y, b.y), .width = @abs(a.x - b.x), .height = @abs(a.y - b.y) };

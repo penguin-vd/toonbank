@@ -201,6 +201,10 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   channel of its own (the same file again, the same channel) and so through an insert of its
   own. In song mode it sounds from wherever the playhead is: after a seek, on play, mid-clip,
   and through edits while playing. Project files are version 9.
+- A right click on a playlist track's light or name solos it; again, and all play. Ctrl and the
+  wheel zoom the playlist out until a long recording fits (only every 4th, 16th, ... bar then
+  has a line and a number), and over the track names make the tracks taller or lower.
+- A click on the dock's position switches it between bars and beats and minutes and seconds.
 
 ### Decided
 

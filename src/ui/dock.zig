@@ -131,11 +131,7 @@ pub const Dock = struct {
         if (ui.over(at.play) or ui.over(at.stop)) ui.tooltip("Space: play or stop", .{});
 
         tempo(app, at.tempo);
-        var buffer: [32]u8 = undefined;
-        const total: u32 = @intFromFloat(@max(0, app.tick));
-        const beat = total / ppq;
-        // Room for the widest digits, so the unit stays put while the position runs.
-        number(app, at.position, text.format(&buffer, "{d}.{d}", .{ beat / 4 + 1, beat % 4 + 1 }), "0.0", "bar");
+        position(app, at.position);
 
         songTile(app, at);
         patternTile(app, at);
@@ -174,6 +170,23 @@ pub const Dock = struct {
             after += metrics.toggle_dot + theme.space.s;
         }
         icons.draw(.down, .{ .x = @min(after, end), .y = middle - chevron / 2, .width = chevron, .height = chevron }, theme.color.soft);
+    }
+
+    /// Where the playhead is, in bars and beats or in minutes and seconds; a click switches.
+    fn position(app: *App, area: Rect) void {
+        const ui = &app.ui;
+        if (button.frame(ui, area, .ghost)) app.clock = !app.clock;
+        if (ui.over(area)) ui.tooltip("Click: show {s}", .{if (app.clock) "bars and beats" else "minutes and seconds"});
+        var buffer: [32]u8 = undefined;
+        const tick = @max(0, app.tick);
+        // Room for the widest digits, so the unit stays put while the position runs.
+        if (app.clock) {
+            const seconds: u32 = @intFromFloat(tick / ppq * 60 / app.project.bpm);
+            number(app, area, text.format(&buffer, "{d}:{d:0>2}", .{ seconds / 60, seconds % 60 }), "0:00", "min");
+        } else {
+            const beat = @as(u32, @intFromFloat(tick)) / ppq;
+            number(app, area, text.format(&buffer, "{d}.{d}", .{ beat / 4 + 1, beat % 4 + 1 }), "0.0", "bar");
+        }
     }
 
     fn tempo(app: *App, area: Rect) void {

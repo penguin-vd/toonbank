@@ -1650,10 +1650,10 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     // Up from the folder "more", and back into it at the end.
     p.click(try p.file(".."));
     p.pause();
-    p.drag(paint.middleOf(try p.file("stem.wav")), p.onTrack(1.5, 3), .left);
+    p.drag(paint.middleOf(try p.file("stem.wav")), p.onTrack(1.5, 1), .left);
     try p.load();
     const stem = clips.items[clips.items.len - 1];
-    try expect(stem.audio != null and stem.track == 3 and stem.start == bar_ticks + bar_ticks / 2, "a WAV dropped on a track becomes an audio clip there");
+    try expect(stem.audio != null and stem.track == 1 and stem.start == bar_ticks + bar_ticks / 2, "a WAV dropped on a track becomes an audio clip there");
     const stem_channel = project.channels.items[project.channelIn(stem.audio.?).?];
     try expect(project.channels.items.len == channels_before + 1 and std.mem.eql(u8, stem_channel.name, "stem"), "with a channel of its own");
     try expect(stem.length == project.ticksOf(stem_channel.sample.?), "as long as the file");
@@ -1682,6 +1682,11 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.clickAt(.{ .x = p.onTrack(4.2, 0).x, .y = p.lanes().ruler.y + 8 });
     p.frames(3);
     try expect(p.app.tick >= 4 * bar_ticks and p.app.tick < 4.5 * bar_ticks, "a click on the ruler moves the playhead");
+    p.click(bar.position);
+    try expect(p.app.clock, "a click on the position shows minutes and seconds");
+    p.pause();
+    p.click(bar.position);
+    try expect(!p.app.clock, "and another bars and beats");
     p.click(bar.stop);
     p.click(bar.pattern);
     p.frames(2);

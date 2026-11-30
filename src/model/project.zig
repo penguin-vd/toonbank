@@ -532,6 +532,15 @@ pub const Project = struct {
         _ = self.clips.orderedRemove(index);
     }
 
+    /// Mutes every track but `track`; if that is how they are already, unmutes them all.
+    pub fn soloTrack(self: *Project, track: usize) void {
+        var soloed = true;
+        for (self.muted_tracks, 0..) |m, t| if (m != (t != track)) {
+            soloed = false;
+        };
+        for (&self.muted_tracks, 0..) |*m, t| m.* = !soloed and t != track;
+    }
+
     /// Whole bars up to the end of the last clip, at least one.
     pub fn songLength(self: *const Project) u32 {
         var end: u32 = 1;
@@ -925,4 +934,14 @@ test "an audio clip plays its file through a channel of its own, once per file" 
     // The channel goes, and its clips with it.
     project.removeChannel(1);
     try testing.expectEqual(0, project.clips.items.len);
+}
+
+test "a track solos, and again brings the others back" {
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    project.muted_tracks[5] = true;
+    project.soloTrack(2);
+    for (project.muted_tracks, 0..) |m, t| try testing.expectEqual(t != 2, m);
+    project.soloTrack(2);
+    for (project.muted_tracks) |m| try testing.expect(!m);
 }

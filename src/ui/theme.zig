@@ -190,7 +190,7 @@ pub const dock = struct {
     pub const logo_gap = space.s + 2;
     pub const project_pad = space.xs;
     pub const tempo_width = 80;
-    pub const position_width = 64;
+    pub const position_width = 84;
     pub const stop = 36;
     pub const play_width = 48;
     /// What play plays: the song or a pattern, each as a tile with a little picture of itself.
@@ -374,6 +374,9 @@ pub const playlist = struct {
     /// The mute light's room in a track's header.
     pub const light_width = 24;
     pub const track_height = 44;
+    /// Ctrl and the wheel over the headers make tracks this low or this tall.
+    pub const track_min = 24;
+    pub const track_max = 140;
     pub const clip_inset = 2;
     pub const clip_title = 14;
     pub const note_weight = 2;
@@ -382,10 +385,13 @@ pub const playlist = struct {
     pub const selected_ring = 1.5;
     /// Zoom, in pixels per bar.
     pub const bar_width = 64;
-    pub const bar_min = 16;
+    /// Low enough for a long recording (hundreds of bars) to fit.
+    pub const bar_min = 0.5;
     pub const bar_max = 256;
-    /// Below this, only every fourth bar is numbered.
+    /// Bars are numbered at least this far apart: every one, else every 4th, 16th, ...
     pub const numbered_min = 28;
+    /// Bar lines at least this far apart, counted the same way.
+    pub const line_min = 6;
     /// From this on, the beats have lines.
     pub const beats_min = 48;
     pub const resize_edge = 8;
