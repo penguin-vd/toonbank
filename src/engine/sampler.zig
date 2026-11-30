@@ -46,6 +46,10 @@ const Voice = struct {
     live: ?u8 = null,
     /// Frames left of the fade out, once cut off.
     fade: ?u32 = null,
+    /// Fades in over its first frames: it starts inside its sample.
+    rise: bool = false,
+    /// The audio clip it plays.
+    clip: ?graph_zig.Clip = null,
 };
 
 /// How a note starts.
@@ -58,6 +62,10 @@ pub const Note = struct {
     audition: bool = false,
     /// The controller's key, for a note held on one.
     live: ?u8 = null,
+    /// Output frames of the sample to skip: where in it an audio clip starts.
+    skip: f64 = 0,
+    rise: bool = false,
+    clip: ?graph_zig.Clip = null,
 };
 
 pub const Sampler = struct {
@@ -75,7 +83,8 @@ pub const Sampler = struct {
         self.gains[slot].set(gain_zig.level(params.gain, params.pan, params.muted), snap);
     }
 
-    /// Starts a note. With every voice busy, the oldest is cut off for it.
+    /// Starts a note. With every voice busy, the oldest is cut off for it, one playing an audio
+    /// clip only if all of them do.
     pub fn start(self: *Sampler, slot: u8, sample: *const Shared, note: Note, output_rate: u32) void {
         var chosen = &self.voices[0];
         for (&self.voices) |*voice| {
@@ -83,18 +92,25 @@ pub const Sampler = struct {
                 chosen = voice;
                 break;
             }
-            if (voice.age > chosen.age) chosen = voice;
+            const older = voice.age > chosen.age;
+            if ((voice.clip == null) == (chosen.clip == null)) {
+                if (older) chosen = voice;
+            } else if (voice.clip == null) chosen = voice;
         }
         const semitones = @as(f64, @floatFromInt(note.key)) - graph_zig.root_key +
             self.params[slot].pitch + note.fine_pitch / 100.0;
         const pitch = std.math.pow(f64, 2, semitones / 12.0);
         const natural = @as(f64, @floatFromInt(sample.sample.sample_rate)) /
             @as(f64, @floatFromInt(output_rate)) * pitch;
+        const ratio = natural * bendRatio(self.bends[slot]);
         chosen.* = .{
             .sample = sample,
             .slot = slot,
-            .ratio = natural * bendRatio(self.bends[slot]),
+            .ratio = ratio,
             .natural = natural,
+            .bend_source = note.skip * ratio,
+            .rise = note.rise,
+            .clip = note.clip,
             .velocity = note.velocity,
             .pan = balance(note.pan),
             .end = note.end,
@@ -182,6 +198,24 @@ pub const Sampler = struct {
         for (&self.voices) |*voice| voice.sample = null;
     }
 
+    /// Whether a voice that isn't fading plays audio clip `clip` on `slot`.
+    pub fn playsClip(self: *const Sampler, slot: u8, clip: graph_zig.Clip) bool {
+        for (self.voices) |voice| {
+            if (voice.sample == null or voice.fade != null or voice.slot != slot) continue;
+            if (std.meta.eql(voice.clip, clip)) return true;
+        }
+        return false;
+    }
+
+    /// Fades out the voices playing an audio clip `graph` doesn't have.
+    pub fn releaseClips(self: *Sampler, graph: *const RenderGraph) void {
+        for (&self.voices) |*voice| {
+            if (voice.sample == null or voice.fade != null) continue;
+            const clip = voice.clip orelse continue;
+            if (!graph.hasClip(voice.slot, clip)) voice.fade = ramp_frames;
+        }
+    }
+
     /// Fades out the voices playing a sample `graph` no longer has in their slot.
     pub fn releaseStrays(self: *Sampler, graph: *const RenderGraph) void {
         for (&self.voices) |*voice| {
@@ -234,6 +268,7 @@ pub const Sampler = struct {
                 level *= @as(f32, @floatFromInt(remaining)) / ramp_frames;
                 voice.fade = remaining - 1;
             }
+            if (voice.rise and voice.age < ramp_frames) level *= @as(f32, @floatFromInt(voice.age)) / ramp_frames;
             const index: usize = @intFromFloat(source);
             const t: f32 = @floatCast(source - @as(f64, @floatFromInt(index)));
             const g = gain.at(gain.elapsed + i + 1);

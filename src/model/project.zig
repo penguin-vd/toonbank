@@ -3,7 +3,7 @@
 const std = @import("std");
 const time = @import("../engine/time.zig");
 const graph_zig = @import("../engine/graph.zig");
-const Shared = @import("../io/sample.zig").Shared;
+pub const Shared = @import("../io/sample.zig").Shared;
 
 const RenderGraph = graph_zig.RenderGraph;
 const ChannelParams = graph_zig.ChannelParams;
@@ -96,13 +96,17 @@ pub const Pattern = struct {
 };
 
 /// A pattern placed on the playlist. Longer than its pattern, it repeats it; shorter, it cuts it.
+/// Or an audio clip: a channel's sample, played once at its own speed.
 pub const Clip = struct {
+    /// Unused by an audio clip.
     pattern: u16,
     track: u8,
     start: u32,
     length: u32,
-    /// Where in its pattern it begins, in ticks: the second half of a sliced clip.
+    /// Where in its pattern (or its sample) it begins, in ticks: the second half of a sliced clip.
     offset: u32 = 0,
+    /// For an audio clip: the slot of the channel whose sample it plays.
+    audio: ?u8 = null,
     muted: bool = false,
     /// In the playlist; not part of the song.
     selected: bool = false,
@@ -396,8 +400,14 @@ pub const Project = struct {
         self.preview = preview;
     }
 
+    /// Removes the channel, and the audio clips that play it.
     pub fn removeChannel(self: *Project, index: usize) void {
         const channel = self.channels.orderedRemove(index);
+        var i = self.clips.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.clips.items[i].audio == channel.slot) _ = self.clips.orderedRemove(i);
+        }
         for (self.patterns.items) |*pattern| {
             pattern.notes[channel.slot].clearAndFree(self.gpa);
         }
@@ -467,6 +477,49 @@ pub const Project = struct {
         return self.patterns.items.len - 1;
     }
 
+    /// The index of the channel in `slot`.
+    pub fn channelIn(self: *const Project, slot: u8) ?usize {
+        for (self.channels.items, 0..) |channel, i| if (channel.slot == slot) return i;
+        return null;
+    }
+
+    /// How long the sample of the channel in `slot` plays at the tempo, in ticks; null while it
+    /// has none.
+    pub fn audioLength(self: *const Project, slot: u8) ?u32 {
+        const index = self.channelIn(slot) orelse return null;
+        const sample = self.channels.items[index].sample orelse return null;
+        return self.ticksOf(sample);
+    }
+
+    /// How long `sample` plays at the tempo, in ticks, rounded up.
+    pub fn ticksOf(self: *const Project, sample: *const Shared) u32 {
+        // The margin keeps a length that is whole ticks from rounding up past it.
+        const ticks = @ceil(sample.sample.seconds() * self.bpm / 60 * time.ppq - 1e-6);
+        return @intFromFloat(std.math.clamp(ticks, 1, max_song_bars * bar_ticks));
+    }
+
+    /// `offset` within what the clip plays: a pattern repeats, a sample doesn't.
+    pub fn wrapOffset(self: *const Project, clip: Clip, offset: u32) u32 {
+        if (clip.audio != null) return offset;
+        return offset % self.patterns.items[clip.pattern].length();
+    }
+
+    /// Places `sample` (from `path`) as an audio clip at `start` on `track`, as long as it plays.
+    /// It plays through the channel that has the file, or a new one, named `name`. Returns the
+    /// clip's index.
+    pub fn addAudioClip(self: *Project, name: []const u8, path: []const u8, sample: *Shared, track: u8, start: u32) !usize {
+        const index = for (self.channels.items, 0..) |channel, i| {
+            if (channel.plugin != null) continue;
+            if (channel.sample == sample or (path.len > 0 and std.mem.eql(u8, channel.path, path))) break i;
+        } else try self.addChannel(name, path, sample);
+        const channel = &self.channels.items[index];
+        if (channel.sample == null) channel.sample = sample.retain();
+        const slot = channel.slot;
+        const at = @min(start, max_song_bars * bar_ticks - 1);
+        const length = @min(self.ticksOf(sample), max_song_bars * bar_ticks - at);
+        return self.addClip(.{ .pattern = 0, .track = track, .start = at, .length = length, .audio = slot });
+    }
+
     /// Returns the clip's index.
     pub fn addClip(self: *Project, clip: Clip) !usize {
         std.debug.assert(clip.pattern < self.patterns.items.len and clip.track < max_tracks);
@@ -514,6 +567,11 @@ pub const Project = struct {
             .song => blk: {
                 for (self.clips.items) |clip| {
                     if (self.muted_tracks[clip.track] or clip.muted) continue;
+                    if (clip.audio) |slot| {
+                        if (self.channelIn(slot) == null) continue;
+                        try events.append(gpa, .{ .tick = clip.start, .slot = slot, .length = clip.length, .audio = true, .offset = clip.offset });
+                        continue;
+                    }
                     const pattern = &self.patterns.items[clip.pattern];
                     // A clip that begins inside its pattern starts its first pass before itself.
                     var from = @as(i64, clip.start) - clip.offset % pattern.length();
@@ -830,4 +888,41 @@ test "sends never loop, and mix before what they feed" {
     try testing.expect(at(&order, 3) < at(&order, 1) and at(&order, 1) < at(&order, 2));
     project.removeSend(1, 0); // the master
     try testing.expectEqual(2, project.routes[1].items()[0].target);
+}
+
+test "an audio clip plays its file through a channel of its own, once per file" {
+    // A second's sample: two beats at 120 BPM.
+    const data = try testing.allocator.alloc(f32, 48000);
+    @memset(data, 0.5);
+    const sample = try Shared.create(testing.allocator, .{ .sample_rate = 48000, .channels = 1, .left = data, .right = data });
+    defer sample.release(testing.allocator);
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    _ = try project.addChannel("kick", "/samples/kick.wav", null);
+    const first = try project.addAudioClip("violin", "/stems/violin.wav", sample, 2, bar_ticks);
+    const again = try project.addAudioClip("violin", "/stems/violin.wav", sample, 3, 0);
+    try testing.expectEqual(2, project.channels.items.len);
+    const slot = project.channels.items[1].slot;
+    try testing.expectEqual(2, project.channels.items[1].insert); // an insert of its own
+    try testing.expectEqual(slot, project.clips.items[first].audio.?);
+    try testing.expectEqual(slot, project.clips.items[again].audio.?);
+    try testing.expectEqual(2 * time.ppq, project.clips.items[first].length);
+
+    project.mode = .song;
+    project.clips.items[again].offset = 100;
+    const graph = try project.compile(testing.allocator);
+    defer graph.destroy(testing.allocator);
+    try testing.expectEqualSlices(NoteEvent, &.{
+        .{ .tick = 0, .slot = slot, .length = 2 * time.ppq, .audio = true, .offset = 100 },
+        .{ .tick = bar_ticks, .slot = slot, .length = 2 * time.ppq, .audio = true },
+    }, graph.events);
+    try testing.expect(graph.hasClip(slot, graph.events[1].clip()));
+    try testing.expect(!graph.hasClip(slot, .{ .tick = bar_ticks, .length = 1, .offset = 0 }));
+    try testing.expectEqual(2 * bar_ticks, graph.loop_ticks); // it runs into the second bar
+
+    // Its offset isn't a pattern's: it goes on past the pattern's length.
+    try testing.expectEqual(bar_ticks + 5, project.wrapOffset(project.clips.items[first], bar_ticks + 5));
+    // The channel goes, and its clips with it.
+    project.removeChannel(1);
+    try testing.expectEqual(0, project.clips.items.len);
 }

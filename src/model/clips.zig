@@ -22,7 +22,7 @@ pub fn selectAll(clips: []Clip, on: bool) void {
 
 /// Selects the clips of `pattern`, and only those.
 pub fn selectPattern(clips: []Clip, pattern: u16) void {
-    for (clips) |*clip| clip.selected = clip.pattern == pattern;
+    for (clips) |*clip| clip.selected = clip.audio == null and clip.pattern == pattern;
 }
 
 pub fn deleteSelected(project: *Project) bool {
@@ -45,13 +45,14 @@ pub fn copy(gpa: std.mem.Allocator, clipboard: *std.ArrayList(Clip), clips: []co
 }
 
 /// The clipboard's clips where they were copied from, as the new selection. Clips whose pattern
-/// is gone are left out.
+/// or channel is gone are left out.
 pub fn paste(project: *Project, clipboard: []const Clip) !bool {
     if (clipboard.len == 0) return false;
     selectAll(project.clips.items, false);
     var changed = false;
     for (clipboard) |clip| {
         if (clip.pattern >= project.patterns.items.len) continue;
+        if (clip.audio) |slot| if (project.channelIn(slot) == null) continue;
         var added = clip;
         added.selected = true;
         _ = try project.addClip(added);
@@ -97,7 +98,7 @@ pub fn duplicate(project: *Project) !bool {
 pub fn makeUnique(project: *Project) !bool {
     var changed = false;
     for (0..project.clips.items.len) |i| {
-        if (!project.clips.items[i].selected) continue;
+        if (!project.clips.items[i].selected or project.clips.items[i].audio != null) continue;
         const copied = try project.copyPattern(project.clips.items[i].pattern);
         project.clips.items[i].pattern = @intCast(copied);
         changed = true;
@@ -105,12 +106,15 @@ pub fn makeUnique(project: *Project) !bool {
     return changed;
 }
 
-/// Makes each selected clip one pass of its pattern, from where it begins in it.
+/// Makes each selected clip one pass of its pattern, or the rest of its sample, from where it
+/// begins in it.
 pub fn fit(project: *Project) bool {
     var changed = false;
     for (project.clips.items) |*clip| {
         if (!clip.selected) continue;
-        const length = project.patterns.items[clip.pattern].length() - clip.offset;
+        const whole = if (clip.audio) |slot| project.audioLength(slot) orelse continue else project.patterns.items[clip.pattern].length();
+        if (clip.offset >= whole) continue;
+        const length = whole - clip.offset;
         const fitted = @min(length, max_ticks - clip.start);
         if (fitted == clip.length) continue;
         clip.length = fitted;
@@ -132,7 +136,7 @@ pub fn slice(project: *Project, track: u8, tick: u32) !bool {
         clip.length = cut;
         second.start = tick;
         second.length -= cut;
-        second.offset = (clip.offset + cut) % project.patterns.items[clip.pattern].length();
+        second.offset = project.wrapOffset(clip.*, clip.offset + cut);
         _ = try project.addClip(second);
         changed = true;
     }
@@ -180,7 +184,7 @@ pub fn removeBar(project: *Project, at: u32) bool {
         } else {
             // It starts inside the bar and runs on past it: its rest moves to `at`.
             const cut = gone - clip.start;
-            clip.offset = (clip.offset + cut) % project.patterns.items[clip.pattern].length();
+            clip.offset = project.wrapOffset(clip.*, clip.offset + cut);
             clip.length -= cut;
             clip.start = at;
         }
@@ -273,4 +277,26 @@ test "fit makes a clip one pass of its pattern" {
     try testing.expect(fit(&project));
     try testing.expectEqual(bar_ticks, project.clips.items[0].length);
     try testing.expect(!fit(&project));
+}
+
+test "an audio clip slices into halves that play on, and fits to the rest of its sample" {
+    const data = try testing.allocator.alloc(f32, 48000);
+    @memset(data, 0.5);
+    const sample = try project_zig.Shared.create(testing.allocator, .{ .sample_rate = 48000, .channels = 1, .left = data, .right = data });
+    defer sample.release(testing.allocator);
+    var project = try example();
+    defer project.deinit();
+    const i = try project.addAudioClip("stem", "/stems/stem.wav", sample, 4, 0);
+    try testing.expect(try slice(&project, 4, 1500));
+    const second = project.clips.items[project.clips.items.len - 1];
+    try testing.expectEqual(1500, second.offset);
+    try testing.expectEqual(2 * ppq - 1500, second.length);
+    project.clips.items[i].selected = true;
+    project.clips.items[i].length = 10;
+    try testing.expect(fit(&project));
+    try testing.expectEqual(2 * ppq, project.clips.items[i].length);
+    // No pattern to make unique, and not one of the pattern's clips.
+    try testing.expect(!try makeUnique(&project));
+    selectPattern(project.clips.items, 0);
+    try testing.expect(!project.clips.items[i].selected);
 }

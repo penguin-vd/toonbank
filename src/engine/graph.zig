@@ -113,6 +113,22 @@ pub const NoteEvent = struct {
     pan: f32 = 0,
     /// In cents.
     fine_pitch: f32 = 0,
+    /// An audio clip: the slot's sample from `offset` ticks into it, for `length` ticks, and
+    /// started too when the playhead lands inside it.
+    audio: bool = false,
+    offset: u32 = 0,
+
+    /// Which audio clip a voice plays, to know it again in the next graph.
+    pub fn clip(self: NoteEvent) Clip {
+        return .{ .tick = self.tick, .length = self.length, .offset = self.offset };
+    }
+};
+
+/// An audio clip as the voices playing it know it: with the slot, unique in a graph.
+pub const Clip = struct {
+    tick: u32,
+    length: u32,
+    offset: u32,
 };
 
 pub const default_order: [insert_count - 1]u8 = blk: {
@@ -144,6 +160,15 @@ pub const RenderGraph = struct {
         for (self.effects) |slots| for (slots) |settings| if (settings.plugin) |plugin| plugin.release(gpa);
         gpa.free(self.events);
         gpa.destroy(self);
+    }
+
+    /// Whether the graph has audio clip `clip` on `slot`.
+    pub fn hasClip(self: *const RenderGraph, slot: u8, clip: Clip) bool {
+        for (self.events[self.firstEventFrom(clip.tick)..]) |event| {
+            if (event.tick != clip.tick) return false;
+            if (event.audio and event.slot == slot and std.meta.eql(event.clip(), clip)) return true;
+        }
+        return false;
     }
 
     /// Index of the first event at `tick` or later.

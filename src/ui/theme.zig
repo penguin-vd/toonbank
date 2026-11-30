@@ -377,6 +377,8 @@ pub const playlist = struct {
     pub const clip_inset = 2;
     pub const clip_title = 14;
     pub const note_weight = 2;
+    /// Half the height of an audio clip's waveform where it is silent: a line, so it shows.
+    pub const wave_floor = 0.5;
     pub const selected_ring = 1.5;
     /// Zoom, in pixels per bar.
     pub const bar_width = 64;

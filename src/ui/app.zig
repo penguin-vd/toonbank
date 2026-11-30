@@ -19,7 +19,8 @@ const desktop_zig = @import("desktop.zig");
 const dock_zig = @import("dock.zig");
 const browser_zig = @import("views/browser.zig");
 const channels_zig = @import("views/channels.zig");
-const Playlist = @import("views/playlist.zig").Playlist;
+const playlist_zig = @import("views/playlist.zig");
+const Playlist = playlist_zig.Playlist;
 const Piano = @import("views/piano.zig").Piano;
 const Mixer = @import("views/mixer.zig").Mixer;
 const Effect = @import("views/effect.zig").Effect;
@@ -1355,6 +1356,7 @@ pub const App = struct {
                 self.pending_audition = core.graph.preview_slot;
             },
             .add => self.selected = try self.project.addChannel(name, path, sample),
+            .clip => |at| _ = try self.project.addAudioClip(name, path, sample, at.track, at.start),
             // An opened project's sample: no edit, so the whole history gets it too.
             .restore => {
                 _ = self.project.fillSample(path, sample);
@@ -1396,8 +1398,25 @@ pub const App = struct {
             .preview => |path| .{ path, .preview },
             .add => |path| .{ path, .add },
             // Dropped on a channel: replace its sample. Elsewhere in the widget: a new channel.
+            // On a playlist track: an audio clip.
             .drop => |path| blk: {
                 const mouse = self.ui.input.mouse;
+                if (self.desktop.topAt(mouse, area) == .playlist) {
+                    const lanes = playlist_zig.Layout.init(window.content(self.desktop.rect(.playlist, area))).lanes;
+                    if (!rl.checkCollisionPointRec(mouse, lanes)) return;
+                    const at = self.playlist.landing(lanes, mouse);
+                    // A file a channel already has needn't load again.
+                    for (self.project.channels.items) |channel| {
+                        if (channel.plugin != null or !std.mem.eql(u8, channel.path, path)) continue;
+                        const sample = channel.sample orelse continue;
+                        _ = self.project.addAudioClip(channel.name, path, sample, at.track, at.start) catch |err| {
+                            return self.fail("Can't add a clip: {s}", .{@errorName(err)});
+                        };
+                        self.dirty = true;
+                        return;
+                    }
+                    break :blk .{ path, .{ .clip = .{ .track = at.track, .start = at.start } } };
+                }
                 if (self.desktop.topAt(mouse, area) != .channels) return;
                 const content = window.content(self.desktop.rect(.channels, area));
                 if (!rl.checkCollisionPointRec(mouse, channels_zig.list(content))) return;

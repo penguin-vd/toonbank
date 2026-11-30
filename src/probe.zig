@@ -476,7 +476,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try expect(p.app.browser.visible().len == 2, "the filter shows the way up and the match");
     _ = try p.file("snare.wav");
     p.frame(.{ .escape = true });
-    try expect(p.app.browser.visible().len == 5, "escape clears the filter");
+    try expect(p.app.browser.visible().len == 6, "escape clears the filter");
 
     // Folders, auditioning and replacing a sample.
     p.click(try p.file("more"));
@@ -546,7 +546,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     p.pause();
     p.click(p.row(0).name);
     p.frame(.{ .delete = true });
-    try expect(list.items.len == 2, "Delete removes the selected channel");
+    try expect(list.items.len == 3, "Delete removes the selected channel"); // and the audio clip's
     p.frame(.{ .space = true });
     p.frames(10);
     try expect(p.app.playing, "space plays");
@@ -1644,6 +1644,32 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     try pianoTools(p, project);
     p.click(window.closeButton(p.rect(.piano)));
 
+    // A WAV dropped on a track becomes an audio clip there, through a channel of its own.
+    p.pause();
+    const channels_before = project.channels.items.len;
+    // Up from the folder "more", and back into it at the end.
+    p.click(try p.file(".."));
+    p.pause();
+    p.drag(paint.middleOf(try p.file("stem.wav")), p.onTrack(1.5, 3), .left);
+    try p.load();
+    const stem = clips.items[clips.items.len - 1];
+    try expect(stem.audio != null and stem.track == 3 and stem.start == bar_ticks + bar_ticks / 2, "a WAV dropped on a track becomes an audio clip there");
+    const stem_channel = project.channels.items[project.channelIn(stem.audio.?).?];
+    try expect(project.channels.items.len == channels_before + 1 and std.mem.eql(u8, stem_channel.name, "stem"), "with a channel of its own");
+    try expect(stem.length == project.ticksOf(stem_channel.sample.?), "as long as the file");
+    p.pause();
+    const clips_before = clips.items.len;
+    p.drag(paint.middleOf(try p.file("stem.wav")), p.onTrack(0.2, 2), .left);
+    p.frames(1);
+    try expect(clips.items.len == clips_before + 1 and project.channels.items.len == channels_before + 1 and !p.app.loader.busy(), "the same file again plays through the same channel, without loading again");
+    p.pause();
+    if (p.app.desktop.isOpen(.piano)) p.click(window.closeButton(p.rect(.piano)));
+    p.clickAt(p.onTrack(0.4, 2));
+    p.clickAt(p.onTrack(0.4, 2));
+    try expect(!p.app.desktop.isOpen(.piano), "an audio clip has no pattern to open");
+    p.pause();
+    p.click(try p.file("more"));
+
     // Song mode plays the playlist, and the ruler seeks in it.
     p.click(bar.song);
     p.frames(2);
@@ -1875,6 +1901,10 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
         .{ .pattern = 1, .track = 2, .start = 6 * bar_ticks, .length = 2 * bar_ticks, .selected = true },
         .{ .pattern = 0, .track = 3, .start = 6 * bar_ticks, .length = 2 * bar_ticks, .selected = true },
     }) |clip| _ = try project.addClip(clip);
+    // The stem dropped earlier, as an audio clip.
+    for (project.channels.items) |channel| if (std.mem.eql(u8, channel.name, "stem")) {
+        _ = try project.addAudioClip(channel.name, channel.path, channel.sample.?, 3, 0);
+    };
     project.track_names[0].set("Drums");
     project.track_names[1].set("Melody");
     p.app.dirty = true;
@@ -2041,13 +2071,15 @@ fn makeSamples(io: std.Io) !void {
     try writeHit(io, folder ++ "/snare.wav", .{ .seconds = 0.18, .hertz = 190, .noise = 0.7 });
     try writeHit(io, folder ++ "/hat.wav", .{ .seconds = 0.05, .hertz = 0, .noise = 1 });
     try writeHit(io, folder ++ "/more/clap.wav", .{ .seconds = 0.12, .hertz = 0, .noise = 1 });
+    try writeHit(io, folder ++ "/stem.wav", .{ .seconds = 2, .hertz = 220, .noise = 0.2 });
 }
 
 const Hit = struct { seconds: f32, hertz: f32, noise: f32 };
 
 fn writeHit(io: std.Io, path: []const u8, hit: Hit) !void {
     const rate = 44100;
-    var buffer: [44 + rate]u8 = undefined;
+    // Up to two seconds.
+    var buffer: [44 + 4 * rate]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
     const frames: u32 = @intFromFloat(hit.seconds * rate);
     try w.writeAll("RIFF");

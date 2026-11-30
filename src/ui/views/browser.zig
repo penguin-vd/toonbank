@@ -144,6 +144,11 @@ pub const Browser = struct {
         return if (self.dragging) self.entries[self.held.?].name else null;
     }
 
+    /// The path of the file being dragged.
+    pub fn draggedPath(self: *Browser) ?[]const u8 {
+        return if (self.dragging) self.fullPath(self.held.?) else null;
+    }
+
     /// The entries shown, as indices into `entries`.
     pub fn visible(self: *const Browser) []const usize {
         return self.shown[0..self.shown_len];

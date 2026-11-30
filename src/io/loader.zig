@@ -15,6 +15,8 @@ pub const Purpose = union(enum) {
     replace: u8,
     /// Fill in the channels of an opened project that wait for this file.
     restore,
+    /// Place it on the playlist as an audio clip.
+    clip: struct { track: u8, start: u32 },
 };
 
 pub const Result = struct {

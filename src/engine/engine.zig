@@ -44,6 +44,9 @@ pub const Engine = struct {
     /// The transport tick at which a loop pass began; moves when the loop's length does, so
     /// ticks keep counting up and sounding notes keep their ends.
     origin: u64 = 0,
+    /// The playhead jumped or the song changed: the audio clips it is inside of start there
+    /// once the transport runs.
+    chase: bool = false,
 
     peak: [2]f32 = .{ 0, 0 },
 
@@ -151,7 +154,10 @@ pub const Engine = struct {
                 else => {},
             };
             switch (command) {
-                .play => self.playing = true,
+                .play => {
+                    self.playing = true;
+                    self.chase = true;
+                },
                 .hold => {
                     self.playing = false;
                     self.sampler.release(null);
@@ -271,6 +277,7 @@ pub const Engine = struct {
         self.tempo.anchor_tick = tick;
         self.next_tick = @intFromFloat(@ceil(tick));
         self.origin = 0;
+        self.chase = true;
     }
 
     /// Changes the tempo (or follows the sample rate) without moving the playhead.
@@ -325,6 +332,8 @@ pub const Engine = struct {
             self.next_tick = @max(self.next_tick, self.origin);
         }
         self.sampler.releaseStrays(new);
+        self.sampler.releaseClips(new);
+        self.chase = true;
         self.retired = previous;
         self.flushRetired();
     }
@@ -347,6 +356,7 @@ pub const Engine = struct {
             if (next < input.len) n = @min(n, input[next].frame - done);
             const running = self.playing and self.graph != null;
             if (running) {
+                if (self.chase) self.chaseClips(self.graph.?);
                 n = @intCast(@min(n, self.playDue(self.graph.?)));
                 self.sampler.releaseDue(self.tempo, self.position);
                 self.instruments.releaseDue(self.tempo, self.position);
@@ -403,6 +413,10 @@ pub const Engine = struct {
             if (frame > self.position) return frame - self.position;
             for (graph.events[index..]) |event| {
                 if (event.tick != tick) break;
+                if (event.audio) {
+                    self.startClip(graph, event, absolute, @as(f64, @floatFromInt(event.offset)) * self.tempo.frames_per_tick, event.offset > 0);
+                    continue;
+                }
                 if (graph.slots[event.slot].plugin != null) {
                     // A plugin's note keeps its length; the channel's pitch moves its key.
                     const shifted = @as(i32, event.key) + @as(i32, @intFromFloat(@round(self.sampler.params[event.slot].pitch)));
@@ -421,6 +435,40 @@ pub const Engine = struct {
             }
             self.next_tick = absolute + 1;
         }
+    }
+
+    /// Starts the audio clips the playhead is inside of, at the frame each has reached, unless
+    /// they already sound. Those it is about to reach are `playDue`'s.
+    fn chaseClips(self: *Engine, graph: *const RenderGraph) void {
+        self.chase = false;
+        if (graph.mode != .song) return;
+        const now = self.tempo.tickAt(self.position);
+        const loop: f64 = @floatFromInt(graph.loop_ticks);
+        const since = @max(0, now - @as(f64, @floatFromInt(self.origin)));
+        const pass: u64 = @intFromFloat(@floor(since / loop));
+        for (graph.events) |event| {
+            if (!event.audio) continue;
+            const absolute = self.origin + pass * graph.loop_ticks + event.tick;
+            if (absolute >= self.next_tick) continue;
+            const into = now - @as(f64, @floatFromInt(absolute));
+            if (into >= @as(f64, @floatFromInt(event.length))) continue;
+            if (self.sampler.playsClip(event.slot, event.clip())) continue;
+            const skip = (@as(f64, @floatFromInt(event.offset)) + @max(0, into)) * self.tempo.frames_per_tick;
+            self.startClip(graph, event, absolute, skip, true);
+        }
+    }
+
+    /// Plays audio clip `event`, which begins at transport tick `absolute`, from `skip` frames
+    /// into its sample.
+    fn startClip(self: *Engine, graph: *const RenderGraph, event: graph_zig.NoteEvent, absolute: u64, skip: f64, rise: bool) void {
+        if (graph.slots[event.slot].plugin != null) return;
+        const sample = graph.slots[event.slot].sample orelse return;
+        self.sampler.start(event.slot, sample, .{
+            .end = absolute + event.length,
+            .skip = skip,
+            .rise = rise,
+            .clip = event.clip(),
+        }, self.sample_rate);
     }
 
     fn meter(self: *Engine, left: []const f32, right: []const f32) void {

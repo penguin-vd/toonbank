@@ -10,6 +10,8 @@ pub const Sample = struct {
     left: []const f32,
     /// The same slice as `left` for a mono file.
     right: []const f32,
+    /// For drawing its waveform.
+    overview: Overview = .{},
 
     pub fn frames(self: Sample) usize {
         return self.left.len;
@@ -19,10 +21,60 @@ pub const Sample = struct {
         return @as(f64, @floatFromInt(self.frames())) / @as(f64, @floatFromInt(self.sample_rate));
     }
 
+    /// The loudest either side gets from frame `from` up to `to`, from the overview where that
+    /// is close enough.
+    pub fn peak(self: Sample, from: usize, to: usize) f32 {
+        const end = @min(to, self.frames());
+        if (from >= end) return 0;
+        inline for (.{ .{ self.overview.coarse, Overview.coarse_frames }, .{ self.overview.fine, Overview.fine_frames } }) |level| {
+            const blocks, const size = level;
+            if (blocks.len > 0 and end - from >= 2 * size) {
+                var loudest: f32 = 0;
+                for (blocks[from / size .. @min(blocks.len, (end + size - 1) / size)]) |p| loudest = @max(loudest, p);
+                return loudest;
+            }
+        }
+        var loudest: f32 = 0;
+        for (self.left[from..end], self.right[from..end]) |l, r| loudest = @max(loudest, @abs(l), @abs(r));
+        return loudest;
+    }
+
     pub fn deinit(self: *Sample, gpa: std.mem.Allocator) void {
+        self.overview.deinit(gpa);
         if (self.channels > 1) gpa.free(self.right);
         gpa.free(self.left);
         self.* = undefined;
+    }
+};
+
+/// The loudest point of each block of a sample, at two sizes, so a long one draws quickly.
+pub const Overview = struct {
+    pub const fine_frames = 256;
+    pub const coarse_frames = 8192;
+
+    fine: []const f32 = &.{},
+    coarse: []const f32 = &.{},
+
+    pub fn build(gpa: std.mem.Allocator, left: []const f32, right: []const f32) !Overview {
+        const fine = try gpa.alloc(f32, (left.len + fine_frames - 1) / fine_frames);
+        errdefer gpa.free(fine);
+        for (fine, 0..) |*p, b| {
+            const from = b * fine_frames;
+            const to = @min(left.len, from + fine_frames);
+            var loudest: f32 = 0;
+            for (left[from..to], right[from..to]) |l, r| loudest = @max(loudest, @abs(l), @abs(r));
+            p.* = loudest;
+        }
+        const per = coarse_frames / fine_frames;
+        const coarse = try gpa.alloc(f32, (fine.len + per - 1) / per);
+        for (coarse, 0..) |*p, b| p.* = std.mem.max(f32, fine[b * per .. @min(fine.len, b * per + per)]);
+        return .{ .fine = fine, .coarse = coarse };
+    }
+
+    pub fn deinit(self: *Overview, gpa: std.mem.Allocator) void {
+        gpa.free(self.fine);
+        gpa.free(self.coarse);
+        self.* = .{};
     }
 };
 
@@ -119,7 +171,13 @@ pub fn decodeWav(gpa: std.mem.Allocator, bytes: []const u8) DecodeError!Sample {
         right = new_right;
     }
 
-    return .{ .sample_rate = decoder.sampleRate, .channels = kept, .left = left, .right = right };
+    return .{
+        .sample_rate = decoder.sampleRate,
+        .channels = kept,
+        .left = left,
+        .right = right,
+        .overview = try .build(gpa, left, right),
+    };
 }
 
 /// A NaN or infinity in a float file would poison the meters and, later, every filter.
@@ -164,6 +222,23 @@ test "mono shares one buffer, and a truncated file keeps what it has" {
     defer sample.deinit(std.testing.allocator);
     try std.testing.expectEqual(sample.left.ptr, sample.right.ptr);
     try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.25 }, sample.left);
+}
+
+test "the overview holds each block's loudest point" {
+    const gpa = std.testing.allocator;
+    const left = try gpa.alloc(f32, 3 * Overview.coarse_frames);
+    defer gpa.free(left);
+    @memset(left, 0.1);
+    left[Overview.coarse_frames + 5] = -0.9;
+    var overview: Overview = try .build(gpa, left, left);
+    defer overview.deinit(gpa);
+    try std.testing.expectEqual(3 * Overview.coarse_frames / Overview.fine_frames, overview.fine.len);
+    try std.testing.expectEqualSlices(f32, &.{ 0.1, 0.9, 0.1 }, overview.coarse);
+    const sample: Sample = .{ .sample_rate = 48000, .channels = 1, .left = left, .right = left, .overview = overview };
+    try std.testing.expectEqual(0.9, sample.peak(0, left.len));
+    try std.testing.expectEqual(0.1, sample.peak(0, Overview.coarse_frames));
+    try std.testing.expectEqual(0.9, sample.peak(Overview.coarse_frames, Overview.coarse_frames + 6));
+    try std.testing.expectEqual(0.1, sample.peak(Overview.coarse_frames + 6, Overview.coarse_frames + 10));
 }
 
 test "rejects what isn't a WAV" {

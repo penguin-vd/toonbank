@@ -27,7 +27,8 @@ pub const extension = ".toonbank";
 /// 6: plugins among them.
 /// 7: our own effects as plugins.
 /// 8: clips can be muted and begin inside their pattern; tracks have names.
-const version = 8;
+/// 9: audio clips, which play a channel's sample.
+const version = 9;
 const max_bytes = 64 << 20;
 const max_clips = 10_000;
 
@@ -112,6 +113,8 @@ const File = struct {
         length: u32,
         offset: u32 = 0,
         muted: bool = false,
+        /// An audio clip's channel, by slot; its `pattern` is then unused.
+        channel: ?u8 = null,
     };
 
     const TrackName = struct {
@@ -226,6 +229,7 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
         .length = clip.length,
         .offset = clip.offset,
         .muted = clip.muted,
+        .channel = clip.audio,
     };
 
     const file: File = .{
@@ -363,14 +367,17 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
     for (file.clips) |clip| {
         if (clip.pattern >= project.patterns.items.len or clip.track >= model.max_tracks) return error.BadProject;
         if (clip.length == 0 or clip.start >= song or clip.length > song - clip.start) return error.BadProject;
-        try project.clips.append(gpa, .{
+        if (clip.channel) |slot| if (slot >= graph.max_channels or !used[slot]) return error.BadProject;
+        var added: model.Clip = .{
             .pattern = clip.pattern,
             .track = clip.track,
             .start = clip.start,
             .length = clip.length,
-            .offset = clip.offset % project.patterns.items[clip.pattern].length(),
             .muted = clip.muted,
-        });
+            .audio = clip.channel,
+        };
+        added.offset = project.wrapOffset(added, clip.offset);
+        try project.clips.append(gpa, added);
     }
     for (file.muted_tracks) |track| {
         if (track >= model.max_tracks) return error.BadProject;
@@ -475,6 +482,8 @@ fn example() !Project {
     _ = try project.addNote(1, .{ .tick = 4000, .length = 240, .key = 67, .velocity = 0.5, .pan = 0.25, .fine_pitch = -12, .muted = true });
     _ = try project.addClip(.{ .pattern = 1, .track = 3, .start = bar_ticks, .length = 2 * bar_ticks });
     _ = try project.addClip(.{ .pattern = 0, .track = 1, .start = 0, .length = bar_ticks / 2, .offset = bar_ticks / 2, .muted = true, .selected = true });
+    // An audio clip, sliced: its offset is into the sample, past the pattern's length.
+    _ = try project.addClip(.{ .pattern = 0, .track = 5, .start = bar_ticks, .length = 9000, .offset = 5000, .audio = project.channels.items[bass - 1].slot });
     project.muted_tracks[3] = true;
     project.track_names[1].set("Drums");
     project.mode = .song;
@@ -502,6 +511,9 @@ test "a project comes back as it was saved" {
     try testing.expectEqualStrings("", back.channels.items[back.channels.items.len - 1].path);
     try testing.expectEqual(1, back.current);
     try testing.expectEqual(.song, back.mode);
+    const audio = back.clips.items[back.clips.items.len - 1];
+    try testing.expectEqual(5000, audio.offset);
+    try testing.expectEqual(project.channels.items[0].slot, audio.audio.?);
 
     // Moved along with its folder, the project finds what moved with it.
     var moved = try decode(gpa, text, "/media/stick/song", "/home/other");
@@ -532,7 +544,8 @@ test "refuses what isn't a sound project" {
     const cases = [_]struct { []const u8, anyerror }{
         .{ "RIFF....", error.NotAProject },
         .{ "{\"bpm\": 120}", error.NotAProject },
-        .{ "{\"toonbank\": 9}", error.NewerVersion },
+        .{ "{\"toonbank\": 10}", error.NewerVersion },
+        .{ "{\"toonbank\": 9, \"bpm\": 120, \"patterns\": [{}], \"clips\": [{\"pattern\": 0, \"channel\": 3, \"track\": 0, \"start\": 0, \"length\": 1}]}", error.BadProject }, // no such channel
         .{ "{\"toonbank\": 5, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"effects\": [{\"kind\": \"fuzz\"}]}]}", error.BadProject },
         .{ "{\"toonbank\": 4, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"sends\": [{\"target\": 2}]}, {\"index\": 2, \"sends\": [{\"target\": 1}]}]}", error.BadProject }, // a loop
         .{ "{\"toonbank\": 3, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 33}]}", error.BadProject },

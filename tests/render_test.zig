@@ -810,3 +810,103 @@ test "a render cut at the end holds the pattern exactly, in 16 bits" {
     // Within the dither and a step.
     for (played.left, file.sample.left) |want, got| try testing.expectApproxEqAbs(want, got, 2.0 / 32768.0);
 }
+
+/// `frames` of `level` on both sides.
+fn constant(level: f32, frames: usize) !*Shared {
+    const data = try gpa.alloc(f32, frames);
+    @memset(data, level);
+    return .create(gpa, .{ .sample_rate = 48000, .channels = 1, .left = data, .right = data });
+}
+
+/// A song with `sample` (whose reference it takes over) as an audio clip from tick `start`.
+fn audioClip(rig: *Rig, sample: *Shared, track: u8, start: u32) !usize {
+    defer sample.release(gpa);
+    const clip = try rig.project.addAudioClip("stem", "", sample, track, start);
+    const slot = rig.project.clips.items[clip].audio.?;
+    rig.project.channels.items[rig.project.channelIn(slot).?].params.gain = 1;
+    rig.project.mode = .song;
+    return clip;
+}
+
+test "an audio clip plays through, and from wherever the playhead lands in it, whatever the block size" {
+    var rig: Rig = try .init(120); // 25 frames a tick
+    defer rig.deinit();
+    const sample = try ramp(48000, 200_000);
+    const data = sample.sample.left;
+    _ = try audioClip(&rig, sample, 0, 960);
+    try testing.expectEqual(8000, rig.project.clips.items[0].length);
+    try rig.play();
+    var whole = try rig.render(230_000, 256);
+    defer whole.deinit(gpa);
+    try testing.expect(std.mem.allEqual(f32, whole.left[0..24_000], 0));
+    try expectAt(whole.left, 24_000, data);
+    try testing.expect(std.mem.allEqual(f32, whole.left[224_000..], 0));
+
+    // Into the middle of it: it starts at the frame it would have reached, fading in.
+    var reference: ?core.offline.Buffer = null;
+    defer if (reference) |*r| r.deinit(gpa);
+    for ([_]usize{ 1000, 1, 63, 256 }) |block| {
+        try rig.send(.stop);
+        var quiet = try rig.render(fade, 64);
+        quiet.deinit(gpa);
+        try rig.send(.{ .seek = 960 + 2000 });
+        try rig.send(.play);
+        var out = try rig.render(1000, block);
+        if (reference) |r| {
+            defer out.deinit(gpa);
+            try testing.expectEqualSlices(f32, r.left, out.left);
+            continue;
+        }
+        reference = out;
+        try testing.expect(out.left[0] == 0 and out.left[fade / 2] < data[50_000 + fade / 2]);
+        try expectAt(out.left, fade, data[50_000 + fade .. 51_000]);
+        for (out.left, out.right) |l, r| try testing.expectEqual(-l, r);
+    }
+}
+
+test "an audio clip plays on through an edit, and one placed under the playhead starts there" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const sample = try ramp(48000, 200_000);
+    const data = sample.sample.left;
+    _ = try audioClip(&rig, sample, 0, 0);
+    try rig.play();
+    var first = try rig.render(30_000, 256);
+    defer first.deinit(gpa);
+
+    // Another file, on another track, under the playhead: it joins in; the first doesn't stop.
+    _ = try audioClip(&rig, try constant(0.5, 100_000), 1, 0);
+    try rig.load();
+    var after = try rig.render(1000, 256);
+    defer after.deinit(gpa);
+    _ = rig.drain();
+    try testing.expectEqual(2, rig.engine.sampler.activeVoices());
+    for (after.left[fade..], fade..) |x, i| try testing.expectEqual(data[30_000 + i] + 0.5, x);
+
+    // Moved, a clip is faded out and started again where the playhead is in it.
+    rig.project.clips.items[0].start = 960;
+    try rig.load();
+    var moved = try rig.render(1000, 256);
+    defer moved.deinit(gpa);
+    _ = rig.drain();
+    const into = 31_000 - 24_000;
+    for (moved.left[2 * fade ..], 2 * fade..) |x, i| try testing.expectApproxEqAbs(data[into + i] + 0.5, x, 1e-6);
+}
+
+test "audio clips only play in song mode, and a muted one not at all" {
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const clip = try audioClip(&rig, try constant(0.5, 10_000), 0, 0);
+    rig.project.clips.items[clip].muted = true;
+    try rig.play();
+    var muted = try rig.render(1000, 256);
+    defer muted.deinit(gpa);
+    try testing.expect(std.mem.allEqual(f32, muted.left, 0));
+    rig.project.clips.items[clip].muted = false;
+    rig.project.mode = .pattern;
+    try rig.load();
+    var pattern = try rig.render(1000, 256);
+    defer pattern.deinit(gpa);
+    _ = rig.drain();
+    try testing.expect(std.mem.allEqual(f32, pattern.left, 0));
+}

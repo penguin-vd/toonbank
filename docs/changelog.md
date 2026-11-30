@@ -196,6 +196,11 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   button: the room kept free there for controls was never used.
 - Project files are version 8: clips can be muted and begin inside their pattern (a sliced
   clip's second half), and tracks keep their names. Older files open as before.
+- Audio clips: a WAV dragged from the browser onto a playlist track becomes a clip there, on the
+  snap, as long as the file, drawn as its waveform in its channel's colour. It plays through a
+  channel of its own (the same file again, the same channel) and so through an insert of its
+  own. In song mode it sounds from wherever the playhead is: after a seek, on play, mid-clip,
+  and through edits while playing. Project files are version 9.
 
 ### Decided
 
@@ -204,6 +209,11 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   cables only showed the routing, changing it took two clicks in two places.
 - The snap is not saved, as before, and starts at 1/16, which the piano roll needs most; the
   playlist then places clips on steps until it is set to bars.
+- An audio clip is a channel with clips, as in FL Studio, so each stem gets the channel's knobs
+  and a mixer insert without anything new. The engine "chases" clips the playhead lands inside
+  of, starting them where they would have been with a short fade in; a clip unchanged by an
+  edit plays on. Files are decoded whole into memory, as samples are; streaming waits until
+  that is too much.
 - Settings has no Apply or Cancel: each change is saved as it is made, with Done to close, as
   designed. Folders are typed rather than picked in a folder browser of our own; the threads
   wait for a restart, since changing them while the audio runs would mean stopping it.

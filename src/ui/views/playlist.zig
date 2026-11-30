@@ -1,7 +1,8 @@
 //! The playlist: patterns placed as clips on named tracks, with the piano roll's tools. Draw
 //! places the current pattern and moves clips, paint places a row of it, select boxes clips in,
 //! slice cuts them, erase and mute stroke over them. Right click erases with any tool; double
-//! click opens the clip's pattern in the piano roll.
+//! click opens the clip's pattern in the piano roll. A WAV dropped from the browser becomes an
+//! audio clip, drawn as its waveform.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -226,6 +227,11 @@ pub const Playlist = struct {
         return snaps[self.snap_index].ticks;
     }
 
+    /// Where a file dropped at `point` lands: on the snap before it, on its track.
+    pub fn landing(self: *const Playlist, lanes: Rect, point: rl.Vector2) struct { track: u8, start: u32 } {
+        return .{ .track = self.trackAt(lanes, point.y), .start = @min(snap.floor(self.tickAt(lanes, point.x), self.step()), max_ticks - 1) };
+    }
+
     pub fn frame(self: *Playlist, app: *App, rect: Rect) void {
         const layout: Layout = .init(window.content(rect));
         self.snap_index = app.snap;
@@ -412,7 +418,7 @@ pub const Playlist = struct {
             var buffer: [32]u8 = undefined;
             ui.fonts.drawIn(if (current) .strong else .body, text.format(&buffer, "Pattern {d}", .{i + 1}), inner, if (current) theme.color.text else theme.color.soft, .left);
             var uses: usize = 0;
-            for (app.project.clips.items) |clip| uses += @intFromBool(clip.pattern == i);
+            for (app.project.clips.items) |clip| uses += @intFromBool(clip.audio == null and clip.pattern == i);
             if (uses > 0) ui.fonts.drawIn(.label, text.format(&buffer, "{d}\u{d7}", .{uses}), inner, theme.color.soft, .right);
             if (ui.over(row)) ui.tooltip("Click: the pencil places it. Double-click: its notes", .{});
         }
@@ -496,13 +502,13 @@ pub const Playlist = struct {
         if (ui.pressed(lanes)) {
             const tick = self.tickAt(lanes, mouse.x);
             const hit = self.clipAt(app, lanes, mouse);
-            if (hit) |i| {
+            if (hit) |i| if (project.clips.items[i].audio == null) {
                 app.selectPattern(project.clips.items[i].pattern);
                 if (ui.doubleClick(.{ .kind = .clip, .index = @intCast(i) })) {
                     app.openPiano(null);
                     return;
                 }
-            }
+            };
             ui.active = .{ .kind = .clip };
             switch (self.tool) {
                 .draw, .paint, .select => if (hit) |i| self.grab(app, lanes, i, tick) else switch (self.tool) {
@@ -557,7 +563,12 @@ pub const Playlist = struct {
                 if (by != 0) {
                     for (project.clips.items, 0..) |*other, k| {
                         if (k != resize.clip and !(resize.group and other.selected)) continue;
-                        const grown = std.math.clamp(@as(i64, other.length) + by, grid, max_ticks - other.start);
+                        var longest: i64 = max_ticks - other.start;
+                        // An audio clip goes no further than its sample.
+                        if (other.audio) |slot| if (project.audioLength(slot)) |whole| {
+                            longest = @min(longest, @as(i64, whole) - other.offset);
+                        };
+                        const grown = std.math.clamp(@as(i64, other.length) + by, @min(grid, longest), @max(1, longest));
                         other.length = @intCast(grown);
                     }
                     app.dirty = true;
@@ -683,6 +694,7 @@ pub const Playlist = struct {
             paint.fill(.{ .x = lanes.x, .y = row.y, .width = lanes.width, .height = 1 }, theme.color.line);
         }
         for (app.project.clips.items) |clip| self.drawClip(app, lanes, clip);
+        self.drawLanding(app, lanes);
         if (self.drag) |drag| if (drag == .box) {
             const box = boxRect(drag.box.from, ui.input.mouse);
             paint.fill(box, paint.faded(theme.color.accent, theme.opacity.box));
@@ -697,15 +709,37 @@ pub const Playlist = struct {
         paint.circle(x + metrics.playhead / 2.0, layout.ruler.y + theme.space.m, metrics.playhead_dot, theme.color.accent);
     }
 
-    /// A clip: tinted in its pattern's colour, its name and notes in the colour itself. A muted
-    /// one, or one on a muted track, fades; a selected one is ringed.
+    /// Where a file being dragged from the browser would land: as long as its sample if a
+    /// channel has it already, else a bar, which it grows to once loaded.
+    fn drawLanding(self: *const Playlist, app: *App, lanes: Rect) void {
+        const path = app.browser.draggedPath() orelse return;
+        const mouse = app.ui.input.mouse;
+        if (!app.ui.over(lanes)) return;
+        const at = self.landing(lanes, mouse);
+        var length: u32 = bar_ticks;
+        for (app.project.channels.items) |channel| {
+            if (channel.plugin != null or !std.mem.eql(u8, channel.path, path)) continue;
+            if (channel.sample) |sample| length = app.project.ticksOf(sample);
+        }
+        const area = self.clipRect(lanes, .{ .pattern = 0, .track = at.track, .start = at.start, .length = @min(length, max_ticks - at.start) });
+        paint.rounded(area, theme.radius.small, paint.faded(theme.color.accent, theme.opacity.box));
+        paint.outline(area, theme.radius.small, 1, paint.faded(theme.color.accent, theme.opacity.box_edge));
+    }
+
+    /// A clip: tinted in its pattern's (or channel's) colour, its name and notes (or waveform)
+    /// in the colour itself. A muted one, or one on a muted track, fades; a selected one is
+    /// ringed.
     fn drawClip(self: *const Playlist, app: *App, lanes: Rect, clip: Clip) void {
         const ui = &app.ui;
         const area = self.clipRect(lanes, clip);
         if (area.x > lanes.x + lanes.width or area.x + area.width < lanes.x) return;
         if (area.y > lanes.y + lanes.height or area.y + area.height < lanes.y) return;
         const quiet = clip.muted or app.project.muted_tracks[clip.track];
-        var color = theme.patternColor(clip.pattern);
+        const channel: ?*const core.project.Channel = if (clip.audio) |slot|
+            if (app.project.channelIn(slot)) |index| &app.project.channels.items[index] else return
+        else
+            null;
+        var color = if (clip.audio) |slot| theme.channelColor(slot) else theme.patternColor(clip.pattern);
         if (quiet) color = paint.faded(color, theme.opacity.muted);
         paint.rounded(area, theme.radius.small, theme.color.widget);
         paint.rounded(area, theme.radius.small, paint.faded(color, if (quiet) theme.opacity.box else theme.opacity.tint));
@@ -714,7 +748,8 @@ pub const Playlist = struct {
         ui.pushClip(area);
         defer ui.popClip();
         var buffer: [32]u8 = undefined;
-        ui.fonts.drawIn(.caption, text.format(&buffer, "Pattern {d}", .{clip.pattern + 1}), .{
+        const name = if (channel) |c| c.name else text.format(&buffer, "Pattern {d}", .{clip.pattern + 1});
+        ui.fonts.drawIn(.caption, name, .{
             .x = area.x + theme.space.xs + 2,
             .y = area.y + 1,
             .width = area.width - theme.space.s,
@@ -727,7 +762,28 @@ pub const Playlist = struct {
             .width = area.width,
             .height = area.height - metrics.clip_title - theme.space.xs - 2,
         };
-        self.drawContent(app, lanes, clip, notes, color);
+        if (channel) |c| {
+            if (c.sample) |sample| self.drawWave(app, lanes, clip, sample.sample, notes, color);
+        } else self.drawContent(app, lanes, clip, notes, color);
+    }
+
+    /// The sample's loudness from where the clip begins in it, mirrored about the middle: one
+    /// column a pixel, each as loud as the loudest frame under it.
+    fn drawWave(self: *const Playlist, app: *App, lanes: Rect, clip: Clip, sample: core.sample.Sample, area: Rect, color: rl.Color) void {
+        const left = @max(area.x, lanes.x);
+        const right = @min(area.x + area.width, lanes.x + lanes.width);
+        const frames_per_tick = @as(f64, @floatFromInt(sample.sample_rate)) * 60 / (app.project.bpm * ppq);
+        const begin = @as(f64, @floatFromInt(clip.start)) - @as(f64, @floatFromInt(clip.offset));
+        const middle = area.y + area.height / 2;
+        var x = @floor(left);
+        while (x < right) : (x += 1) {
+            const from = (self.tickAt(lanes, x) - begin) * frames_per_tick;
+            const to = (self.tickAt(lanes, x + 1) - begin) * frames_per_tick;
+            if (to <= 0) continue;
+            const peak = sample.peak(@intFromFloat(@max(0, from)), @intFromFloat(@max(0, to)));
+            const half = @max(metrics.wave_floor, @min(1, peak) * area.height / 2);
+            paint.fill(.{ .x = x, .y = middle - half, .width = 1, .height = 2 * half }, color);
+        }
     }
 
     /// The pattern's notes in miniature, pass after pass: one-shots (steps) on their channel's
