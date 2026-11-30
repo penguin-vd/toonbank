@@ -3,6 +3,7 @@
 const SpscQueue = @import("../util/spsc.zig").SpscQueue;
 const graph = @import("graph.zig");
 const effect = @import("effect.zig");
+const midi = @import("midi.zig");
 
 /// UI → audio, applied in order at the start of a block.
 pub const Command = union(enum) {
@@ -28,6 +29,9 @@ pub const Command = union(enum) {
     audition: struct { slot: u8, key: u8 = graph.root_key },
     /// Lets go of a slot's audition.
     audition_end: u8,
+    /// A message as if from a controller, now: the piano roll's play tool plays the notes under
+    /// the mouse this way.
+    live: midi.Message,
     /// The slot a controller's notes play on: the selected channel's; null for none.
     set_midi_target: ?u8,
     /// Stops, lets every note go and, after that block, plays nothing and leaves the plugins

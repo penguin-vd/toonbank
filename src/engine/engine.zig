@@ -147,7 +147,7 @@ pub const Engine = struct {
             _ = self.commands.pop();
             // Held, nothing that reaches into a plugin happens: they belong to another thread.
             if (self.held) switch (command) {
-                .set_plugin_param, .set_instrument_param, .audition, .play => continue,
+                .set_plugin_param, .set_instrument_param, .audition, .play, .live => continue,
                 else => {},
             };
             switch (command) {
@@ -190,6 +190,7 @@ pub const Engine = struct {
                     self.sampler.releaseAuditions(slot);
                     self.instruments.release(slot, true);
                 },
+                .live => |message| self.play(message),
                 .set_midi_target => |slot| self.retarget(slot),
             }
         }

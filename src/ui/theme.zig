@@ -100,8 +100,6 @@ pub const opacity = struct {
     pub const muted = 0.35;
     /// The other channels' notes behind the piano roll's own.
     pub const ghost = 0.22;
-    /// The cables of the channels not chosen.
-    pub const cable = 0.55;
 };
 
 pub const radius = struct {
@@ -144,7 +142,7 @@ pub const TextStyle = enum {
             .body => .{ .weight = .regular, .size = 12 },
             .strong => .{ .weight = .semibold, .size = 12 },
             .title => .{ .weight = .semibold, .size = 13 },
-            .display => .{ .weight = .semibold, .size = 26, .tracking = -0.5 },
+            .display => .{ .weight = .semibold, .size = 20, .tracking = -0.3 },
             .wordmark => .{ .weight = .bold, .size = 24, .tracking = -0.5 },
         };
     }
@@ -167,8 +165,6 @@ pub const desktop = struct {
 pub const widget = struct {
     pub const title_height = 44;
     pub const title_pad = space.l;
-    /// Where a widget puts its own controls in the title bar, left of the close button.
-    pub const controls_width = 120;
     /// The title's own room before anything a widget adds beside it.
     pub const title_width = 96;
     /// The close button.
@@ -186,43 +182,64 @@ pub const widget = struct {
 };
 
 pub const dock = struct {
-    pub const height = 72;
-    pub const pad = space.l;
-    pub const logo_width = 172;
-    pub const tempo_width = 88;
-    pub const position_width = 70;
-    pub const pattern_width = 80;
-    pub const chevron = 26;
-    pub const stop = 40;
-    pub const play_width = 54;
-    pub const play_height = 40;
-    pub const toggle = 52;
-    /// The Pattern / Song switch.
-    pub const mode_width = 60;
-    pub const mode_line = 18;
-    pub const toggle_icon = 20;
-    pub const toggle_dot = 4;
-    pub const toggle_icon_top = 6;
-    pub const toggle_label_gap = 2;
-    pub const toggle_label_height = 16;
-    pub const toggle_dot_bottom = 3;
+    pub const height = 60;
+    pub const pad = space.m;
+    /// The logo's icon, and with the project's name beside it the button for the project menu.
+    pub const logo = 32;
+    pub const project_width = 176;
     pub const logo_gap = space.s + 2;
-    /// The name under the logo's wordmark: from the icon's top to each line.
-    pub const word_top = -2;
-    pub const project_top = 26;
-    pub const project_height = 16;
-    /// Room around the logo that opens the project menu.
-    pub const logo_pad = space.xs + 2;
-    pub const number_pad = space.xs + 2;
+    pub const project_pad = space.xs;
+    pub const tempo_width = 80;
+    pub const position_width = 64;
+    pub const stop = 36;
+    pub const play_width = 48;
+    /// What play plays: the song or a pattern, each as a tile with a little picture of itself.
+    pub const tile_height = 40;
+    pub const song_width = 92;
+    pub const song_narrow = 56;
+    pub const pattern_width = 150;
+    pub const picture_width = 40;
+    pub const picture_height = 22;
+    /// The song's picture: a line per track, the first few.
+    pub const picture_rows = 4;
+    pub const picture_line = 5;
+    pub const tile_gap = 2;
+    pub const tile_pad = space.s;
+    /// The snap's ruler and its label.
+    pub const snap_width = 72;
+    pub const ruler_height = 12;
+    pub const toggle = 36;
+    pub const toggle_height = 40;
+    pub const toggle_icon = 16;
+    pub const toggle_dot = 4;
+    pub const toggle_dot_gap = 4;
+    pub const number_pad = space.xs;
     pub const unit_gap = space.xs + 1;
     /// Puts a small unit on a large number's baseline, as a part of their height difference.
-    pub const baseline = 0.78;
-    pub const meter_width = 96;
-    pub const meter_height = 5;
+    pub const baseline = 0.72;
+    pub const meter_width = 92;
+    pub const meter_height = 3;
     /// From the dock's middle up to the first meter.
-    pub const meter_rise = 16;
+    pub const meter_rise = 12;
     pub const status_height = 14;
-    pub const group_gap = space.m;
+    pub const small_gap = space.xs + 2;
+    pub const group_gap = space.l + 2;
+    /// The pattern list's tiles.
+    pub const patterns_columns = 3;
+};
+
+/// A pattern in miniature, in the dock and the pattern list.
+pub const picture = struct {
+    pub const note_weight = 2;
+};
+
+/// The snap's ruler.
+pub const snap = struct {
+    pub const beat_share = 0.7;
+    pub const line_share = 0.4;
+    /// In the snap list, before each label.
+    pub const list_ruler = 56;
+    pub const list_ruler_height = 10;
 };
 
 pub const browser = struct {
@@ -244,25 +261,33 @@ pub const channels = struct {
     pub const min_width = 680;
     pub const min_height = 150;
     pub const pad = space.m;
+    /// The small names above the columns.
+    pub const header_height = 18;
     pub const row_height = 44;
+    pub const row_gap = 2;
+    /// The mute light's room.
+    pub const mute_width = 26;
     pub const icon_button = 30;
     pub const icon = 14;
     pub const gap = space.s + 2;
-    pub const row_inset = space.xs + 2;
+    pub const row_inset = space.xs;
     /// The name's share of a row, kept between its bounds.
     pub const name_share = 0.16;
     pub const name_min = 80;
     pub const name_max = 150;
     pub const knob = 26;
     pub const slider_width = 70;
-    pub const step_height = 28;
-    pub const step_min = 10;
-    pub const step_max = 48;
-    pub const step_gap = 3;
-    pub const beat_gap = 8;
-    pub const playing_ring = 2;
-    /// The button that opens the piano roll.
-    pub const piano_button = 26;
+    /// The mixer insert the channel plays into, a dropdown.
+    pub const insert_width = 124;
+    pub const insert_number = 18;
+    /// Opens a plugin's parameters and window.
+    pub const editor_button = 28;
+    /// The picture of the channel's notes in the pattern, which opens the piano roll.
+    pub const notes_height = 32;
+    pub const notes_min = 60;
+    pub const note_weight = 3;
+    /// The add button in the title bar.
+    pub const add_width = 72;
 };
 
 pub const mixer = struct {
@@ -333,42 +358,34 @@ pub const effect = struct {
     pub const param_value_width = 96;
 };
 
-pub const routing = struct {
-    /// The cables' room between the channels and the inserts.
-    pub const cables_width = 86;
-    pub const inserts_width = 112;
-    pub const insert_height = 30;
-    pub const number_width = 18;
-    pub const plug = 3.5;
-    pub const cable = 2;
-    pub const cable_chosen = 3.5;
-    /// The modes' buttons in the title bar.
-    pub const mode_width = 64;
-    /// The title bar's button that adds a plugin instrument.
-    pub const add_width = 72;
-};
-
 pub const playlist = struct {
     pub const default_width = 900;
     pub const default_height = 420;
-    pub const min_width = 520;
+    pub const min_width = 620;
     pub const min_height = 180;
     pub const pad = space.s + 2;
-    pub const patterns_width = 116;
+    /// The pattern the pencil places, in the title bar.
+    pub const brush_width = 130;
+    pub const patterns_width = 150;
     pub const pattern_height = 30;
-    pub const dot = 8;
+    pub const swatch = 9;
     pub const ruler_height = 22;
-    pub const header_width = 70;
+    pub const header_width = 110;
+    /// The mute light's room in a track's header.
+    pub const light_width = 24;
     pub const track_height = 44;
     pub const clip_inset = 2;
     pub const clip_title = 14;
     pub const note_weight = 2;
+    pub const selected_ring = 1.5;
     /// Zoom, in pixels per bar.
     pub const bar_width = 64;
     pub const bar_min = 16;
     pub const bar_max = 256;
     /// Below this, only every fourth bar is numbered.
     pub const numbered_min = 28;
+    /// From this on, the beats have lines.
+    pub const beats_min = 48;
     pub const resize_edge = 8;
     pub const playhead = 2;
     pub const playhead_dot = 5;
@@ -443,6 +460,11 @@ pub const knob = struct {
     pub const sweep = 270;
 };
 
+/// The light that mutes a channel, a track or a MIDI input.
+pub const mute = struct {
+    pub const dot = 8;
+};
+
 pub const slider = struct {
     pub const height = 14;
     pub const track = 4;
@@ -473,12 +495,24 @@ pub const dropdown = struct {
     pub const width = 150;
     /// For lists with shortcuts beside their items.
     pub const wide = 190;
+    /// For lists with long items.
+    pub const widest = 250;
+    /// A colour's dot before a label.
+    pub const dot = 8;
     pub const row_height = 26;
     pub const pad = space.xs;
     pub const gap = space.xs;
     pub const text_pad = space.s + 2;
     pub const caption_gap = 6;
     pub const chevron = 8;
+    /// A list of tiles, each a picture over its label.
+    pub const tile_width = 92;
+    pub const tile_height = 54;
+    pub const tile_gap = 6;
+    pub const tile_pad = space.s;
+    pub const tile_inset = 6;
+    pub const tile_label = 14;
+    pub const tile_ring = 1.5;
 };
 
 pub const dialog = struct {
@@ -512,8 +546,7 @@ pub const settings = struct {
     pub const row = 30;
     /// Before a row's text, inside its hover.
     pub const row_pad = 6;
-    /// The dot that turns a MIDI input on, and the room it is clicked in.
-    pub const dot = 9;
+    /// The room of the light that turns a MIDI input on.
     pub const toggle = 22;
     pub const remove_icon = 9;
     pub const add_icon = 10;

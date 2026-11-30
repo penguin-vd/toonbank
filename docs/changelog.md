@@ -170,9 +170,40 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   helper threads and the Wine for yabridge. Each change is written to `config.json` at once;
   folders and MIDI inputs take effect while running, the buffer, threads and Wine at the next
   start. Folders are typed as paths and checked. MIDI inputs no longer wanted are disconnected.
+- A UI round (designed on the canvas, page "UI-ronde"). The channels are one view: a mute light,
+  pan, volume, pitch, the mixer insert as a dropdown, a button for a plugin's parameters and
+  window, and a picture of the channel's notes that opens the piano roll. The Routing and Steps
+  tabs, the cables and the step buttons are gone; steps are drawn in the piano roll.
+- The dock is two groups: on the left the logo with the project's name (the project menu), stop
+  and play, tempo and position, Song and the current pattern as tiles with a little picture of
+  each (the lit one is what play plays; a click on the lit pattern shows all patterns as tiles,
+  with a new one), and the snap. On the right the widget switches, as icons, and the meters.
+- One snap for the playlist and the piano roll, in the dock, drawn as a ruler as fine as it,
+  with all the piano roll's settings ("Off" is now "Free"); the wheel over it goes finer or
+  coarser. It is no longer in the widgets' title bars.
+- The playlist has the piano roll's tools: draw, paint (a row of clips), select (a box, Shift
+  adds; the selection moves and stretches together), slice, erase and mute; and an Edit menu: cut,
+  copy, paste, duplicate, select all, delete, make unique, fit to its pattern, select the
+  pattern's clips, and insert or remove a bar at the playhead. Clips are tinted in their
+  pattern's colour, a muted one fades, a selected one is ringed; every other four bars are a
+  shade lighter. Tracks have a mute light and a name (double click). The pattern list shows
+  each pattern's colour and how many clips play it.
+- A play tool (Y) in the piano roll, as FL Studio's playback tool: held down, it sounds the
+  channel's notes under the mouse, each from when the mouse reaches it until it leaves, and draws
+  a line where it plays. The notes go to the engine as a controller's keys, so the keyboard lights.
+- The Song tile's picture is framed like the pattern's, so an empty playlist no longer leaves a
+  gap before "Song". The piano roll's and playlist's title bars move the widget up to the close
+  button: the room kept free there for controls was never used.
+- Project files are version 8: clips can be muted and begin inside their pattern (a sliced
+  clip's second half), and tracks keep their names. Older files open as before.
 
 ### Decided
 
+- The channels drop step drawing (the owner never used it for that); the model's steps stay, as
+  one-shot notes, so older projects play the same. The insert dropdown replaces the cables: the
+  cables only showed the routing, changing it took two clicks in two places.
+- The snap is not saved, as before, and starts at 1/16, which the piano roll needs most; the
+  playlist then places clips on steps until it is set to bars.
 - Settings has no Apply or Cancel: each change is saved as it is made, with Done to close, as
   designed. Folders are typed rather than picked in a folder browser of our own; the threads
   wait for a restart, since changing them while the audio runs would mean stopping it.

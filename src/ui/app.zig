@@ -14,6 +14,7 @@ const Input = input_zig.Input;
 const dialogs = @import("dialogs.zig");
 const settings_dialog = @import("settings_dialog.zig");
 const dropdown = @import("components/dropdown.zig");
+const snap = @import("components/snap.zig");
 const desktop_zig = @import("desktop.zig");
 const dock_zig = @import("dock.zig");
 const browser_zig = @import("views/browser.zig");
@@ -85,6 +86,8 @@ pub const App = struct {
     playlist: Playlist = .{},
     piano: Piano = .{},
     mixer: Mixer = .{},
+    /// The playlist's and the piano roll's grid, set in the dock.
+    snap: usize = snap.default,
     /// The plugin widgets, by `WindowId.effectIndex`.
     effects: [desktop_zig.max_effects]Effect = @splat(.{}),
     plugins: core.plugin.Host,
@@ -198,6 +201,7 @@ pub const App = struct {
         self.loader.deinit();
         self.browser.deinit();
         self.piano.deinit(self.gpa);
+        self.playlist.deinit(self.gpa);
         self.history.deinit();
         self.dialog.deinit(self.gpa);
         if (self.project_path) |path| self.gpa.free(path);
@@ -481,7 +485,7 @@ pub const App = struct {
         self.plugins_edited = false;
         self.selected = null;
         self.piano.reset();
-        self.playlist = .{};
+        self.playlist.reset();
         self.channels = .{};
         self.pending_audition = null;
         self.pending_seek = null;
@@ -501,7 +505,7 @@ pub const App = struct {
     }
 
     /// Notes that the project may have changed.
-    fn touch(self: *App) void {
+    pub fn touch(self: *App) void {
         self.edited = true;
         self.edit_time = self.ui.input.time;
         self.edit_by_wheel = self.ui.input.wheel != 0;
@@ -908,9 +912,11 @@ pub const App = struct {
             .settings => self.openSettings(),
             .undo => self.undo(),
             .redo => self.redo(),
-            // Editing belongs to the piano roll while it is in front.
-            .select_all, .cut, .copy, .paste, .duplicate, .glue => if (self.desktop.front() == .piano and self.ui.focus.kind == .none) {
-                self.piano.command(self, which);
+            // Editing belongs to the piano roll or the playlist while it is in front.
+            .select_all, .cut, .copy, .paste, .duplicate, .glue => if (self.ui.focus.kind == .none) switch (self.desktop.front() orelse return) {
+                .piano => self.piano.command(self, which),
+                .playlist => self.playlist.command(self, which),
+                else => {},
             },
         }
     }
@@ -1381,6 +1387,7 @@ pub const App = struct {
             self.dirty = true;
         };
         if (self.desktop.front() == .piano) self.piano.keyboard(self);
+        if (self.desktop.front() == .playlist) self.playlist.keyboard(self);
     }
 
     fn browserAction(self: *App, action: browser_zig.Action, area: Rect) void {

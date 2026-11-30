@@ -7,6 +7,7 @@ const rl = @import("raylib");
 const theme = @import("theme.zig");
 const window = @import("components/window.zig");
 const piano = @import("views/piano.zig");
+const playlist = @import("views/playlist.zig");
 const channels = @import("views/channels.zig");
 const effect_view = @import("views/effect.zig");
 const Ui = @import("ui.zig").Ui;
@@ -88,9 +89,8 @@ pub const WindowId = enum {
     /// Whether `point` is on a control of its own in its title bar, where a press doesn't move it.
     fn onControl(self: WindowId, at: Rect, point: rl.Vector2) bool {
         return switch (self) {
-            .playlist => rl.checkCollisionPointRec(point, window.controls(at)),
-            .piano => rl.checkCollisionPointRec(point, piano.Bar.init(at).controls()) or
-                rl.checkCollisionPointRec(point, window.controls(at)),
+            .playlist => rl.checkCollisionPointRec(point, playlist.Bar.init(at).controls()),
+            .piano => rl.checkCollisionPointRec(point, piano.Bar.init(at).controls()),
             .channels => channels.Bar.init(at).holds(point),
             .browser, .mixer => false,
             else => effect_view.Bar.init(at).holds(point),

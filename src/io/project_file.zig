@@ -25,7 +25,9 @@ pub const extension = ".toonbank";
 /// 4: an insert's sends.
 /// 5: an insert's effects.
 /// 6: plugins among them.
-const version = 7;
+/// 7: our own effects as plugins.
+/// 8: clips can be muted and begin inside their pattern; tracks have names.
+const version = 8;
 const max_bytes = 64 << 20;
 const max_clips = 10_000;
 
@@ -34,8 +36,10 @@ const File = struct {
     bpm: f64,
     channels: []const Channel = &.{},
     patterns: []const FilePattern = &.{},
-    clips: []const model.Clip = &.{},
+    clips: []const Clip = &.{},
     muted_tracks: []const u8 = &.{},
+    /// Only the tracks that have one.
+    track_names: []const TrackName = &.{},
     /// Only the master and inserts that aren't as they start, fader or sends.
     mixer: []const Insert = &.{},
     /// The selected pattern, and what play plays.
@@ -98,6 +102,21 @@ const File = struct {
         /// Version 1 only: the lit steps, 0 to 15, repeated every bar of the pattern.
         steps: []const u8 = &.{},
         notes: []const Note = &.{},
+    };
+
+    /// A clip as saved: without the selection.
+    const Clip = struct {
+        pattern: u16,
+        track: u8,
+        start: u32,
+        length: u32,
+        offset: u32 = 0,
+        muted: bool = false,
+    };
+
+    const TrackName = struct {
+        track: u8,
+        name: []const u8,
     };
 
     /// A note as saved: without the selection.
@@ -197,14 +216,26 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
 
     var muted: std.ArrayList(u8) = .empty;
     for (project.muted_tracks, 0..) |is_muted, track| if (is_muted) try muted.append(arena, @intCast(track));
+    var names: std.ArrayList(File.TrackName) = .empty;
+    for (&project.track_names, 0..) |*name, track| if (name.len > 0) try names.append(arena, .{ .track = @intCast(track), .name = name.get() });
+    const clips = try arena.alloc(File.Clip, project.clips.items.len);
+    for (clips, project.clips.items) |*out, clip| out.* = .{
+        .pattern = clip.pattern,
+        .track = clip.track,
+        .start = clip.start,
+        .length = clip.length,
+        .offset = clip.offset,
+        .muted = clip.muted,
+    };
 
     const file: File = .{
         .toonbank = version,
         .bpm = project.bpm,
         .channels = channels,
         .patterns = patterns,
-        .clips = project.clips.items,
+        .clips = clips,
         .muted_tracks = muted.items,
+        .track_names = names.items,
         .mixer = inserts.items,
         .pattern = project.current,
         .mode = project.mode,
@@ -332,11 +363,22 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
     for (file.clips) |clip| {
         if (clip.pattern >= project.patterns.items.len or clip.track >= model.max_tracks) return error.BadProject;
         if (clip.length == 0 or clip.start >= song or clip.length > song - clip.start) return error.BadProject;
-        try project.clips.append(gpa, clip);
+        try project.clips.append(gpa, .{
+            .pattern = clip.pattern,
+            .track = clip.track,
+            .start = clip.start,
+            .length = clip.length,
+            .offset = clip.offset % project.patterns.items[clip.pattern].length(),
+            .muted = clip.muted,
+        });
     }
     for (file.muted_tracks) |track| {
         if (track >= model.max_tracks) return error.BadProject;
         project.muted_tracks[track] = true;
+    }
+    for (file.track_names) |named| {
+        if (named.track >= model.max_tracks) return error.BadProject;
+        project.track_names[named.track].set(named.name);
     }
     project.current = @min(file.pattern, project.patterns.items.len - 1);
     project.mode = file.mode;
@@ -432,7 +474,9 @@ fn example() !Project {
     try project.addPattern();
     _ = try project.addNote(1, .{ .tick = 4000, .length = 240, .key = 67, .velocity = 0.5, .pan = 0.25, .fine_pitch = -12, .muted = true });
     _ = try project.addClip(.{ .pattern = 1, .track = 3, .start = bar_ticks, .length = 2 * bar_ticks });
+    _ = try project.addClip(.{ .pattern = 0, .track = 1, .start = 0, .length = bar_ticks / 2, .offset = bar_ticks / 2, .muted = true, .selected = true });
     project.muted_tracks[3] = true;
+    project.track_names[1].set("Drums");
     project.mode = .song;
     return project;
 }
@@ -445,6 +489,7 @@ test "a project comes back as it was saved" {
     defer gpa.free(text);
     try testing.expect(std.mem.find(u8, text, "\"sounds/bass.wav\"") != null);
     try testing.expect(std.mem.find(u8, text, "\"/srv/loops/loop.wav\"") != null);
+    try testing.expect(std.mem.find(u8, text, "selected") == null);
 
     var back = try decode(gpa, text, "/home/someone/music/song", "/home/someone");
     defer back.deinit();
@@ -487,7 +532,7 @@ test "refuses what isn't a sound project" {
     const cases = [_]struct { []const u8, anyerror }{
         .{ "RIFF....", error.NotAProject },
         .{ "{\"bpm\": 120}", error.NotAProject },
-        .{ "{\"toonbank\": 8}", error.NewerVersion },
+        .{ "{\"toonbank\": 9}", error.NewerVersion },
         .{ "{\"toonbank\": 5, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"effects\": [{\"kind\": \"fuzz\"}]}]}", error.BadProject },
         .{ "{\"toonbank\": 4, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"sends\": [{\"target\": 2}]}, {\"index\": 2, \"sends\": [{\"target\": 1}]}]}", error.BadProject }, // a loop
         .{ "{\"toonbank\": 3, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 33}]}", error.BadProject },

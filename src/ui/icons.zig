@@ -3,7 +3,7 @@
 const rl = @import("raylib");
 const paint = @import("paint.zig");
 
-pub const Icon = enum { play, stop, previous, next, down, plus, draw, paint, select, slice, erase, mute, close, search, folder, sound, browser, channels, playlist, piano, mixer, plug };
+pub const Icon = enum { play, stop, previous, next, down, plus, draw, paint, select, slice, erase, mute, close, search, folder, sound, browser, channels, playlist, piano, mixer, plug, window, up };
 
 const grid = 14.0;
 /// Line weight on the grid.
@@ -17,6 +17,12 @@ pub fn draw(icon: Icon, area: rl.Rectangle, color: rl.Color) void {
         .previous => pen.path(&.{ .{ 9, 3 }, .{ 5, 7 }, .{ 9, 11 } }),
         .next => pen.path(&.{ .{ 5, 3 }, .{ 9, 7 }, .{ 5, 11 } }),
         .down => pen.path(&.{ .{ 3, 5 }, .{ 7, 9 }, .{ 11, 5 } }),
+        .up => pen.path(&.{ .{ 3, 9 }, .{ 7, 5 }, .{ 11, 9 } }),
+        // A window with its title bar: a plugin's parameters and editor.
+        .window => {
+            pen.path(&.{ .{ 2, 3 }, .{ 12, 3 }, .{ 12, 11 }, .{ 2, 11 }, .{ 2, 3 } });
+            pen.path(&.{ .{ 2, 5.5 }, .{ 12, 5.5 } });
+        },
         // The piano roll's tools.
         .draw => pen.path(&.{ .{ 2, 12 }, .{ 3, 9 }, .{ 10, 2 }, .{ 12, 4 }, .{ 5, 11 }, .{ 2, 12 } }),
         // A roller.

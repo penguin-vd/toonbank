@@ -13,8 +13,14 @@ const Ui = @import("../ui.zig").Ui;
 const Rect = rl.Rectangle;
 const metrics = theme.dropdown;
 
+/// Draws an item's picture: in a tile, above its label; in a list, before it.
+pub const Picture = struct {
+    context: *const anyopaque,
+    draw: *const fn (context: *const anyopaque, n: usize, area: Rect) void,
+};
+
 /// Who opened the list, so the choice goes back to them.
-pub const Owner = enum { piano_snap, piano_channel, piano_edit, piano_lane, playlist_snap, mixer_send, mixer_effect, channels_add };
+pub const Owner = enum { snap, patterns, piano_channel, piano_edit, piano_lane, playlist_brush, playlist_edit, mixer_send, mixer_effect, channels_add, channel_insert };
 
 pub const max_items = 64;
 
@@ -26,7 +32,7 @@ pub const Item = struct {
     /// A channel's colour, as a dot before the label.
     dot: ?rl.Color = null,
     enabled: bool = true,
-    /// A line above it, between groups.
+    /// A line above it, between groups; as a tile, outlined: an action set apart from the choices.
     divided: bool = false,
 
     pub fn label(self: *const Item) []const u8 {
@@ -43,6 +49,11 @@ pub const List = struct {
     /// The item shown as chosen, if any.
     current: ?usize = null,
     width: f32 = metrics.width,
+    /// Tiles in this many columns in place of a list.
+    columns: usize = 0,
+    picture: ?Picture = null,
+    /// In a list, the picture's width before each label.
+    picture_width: f32 = 0,
 
     /// Adds an item; past `max_items` they are left out.
     pub fn add(self: *List, label: []const u8, extra: struct { hint: [:0]const u8 = "", dot: ?rl.Color = null, enabled: bool = true, divided: bool = false }) void {
@@ -57,7 +68,14 @@ pub const List = struct {
     /// Below the button, or above it where there is no room below; kept inside the window, over
     /// the button if it fits neither way.
     pub fn rect(self: *const List, window_width: f32, window_height: f32) Rect {
-        const tall = @as(f32, @floatFromInt(self.count)) * metrics.row_height + 2 * metrics.pad;
+        const tall, const wide = if (self.columns > 0) blk: {
+            const lines: f32 = @floatFromInt((self.count + self.columns - 1) / self.columns);
+            const across: f32 = @floatFromInt(self.columns);
+            break :blk .{
+                lines * metrics.tile_height + (lines - 1) * metrics.tile_gap + 2 * metrics.tile_pad,
+                across * metrics.tile_width + (across - 1) * metrics.tile_gap + 2 * metrics.tile_pad,
+            };
+        } else .{ @as(f32, @floatFromInt(self.count)) * metrics.row_height + 2 * metrics.pad, @max(self.width, self.anchor.width) };
         const below = self.anchor.y + self.anchor.height + metrics.gap;
         const above = self.anchor.y - metrics.gap - tall;
         const y = if (below + tall <= window_height)
@@ -66,8 +84,7 @@ pub const List = struct {
             above
         else
             std.math.clamp(below, 0, @max(0, window_height - tall));
-        const w = @max(self.width, self.anchor.width);
-        return .{ .x = std.math.clamp(self.anchor.x, 0, @max(0, window_width - w)), .y = y, .width = w, .height = tall };
+        return .{ .x = std.math.clamp(self.anchor.x, 0, @max(0, window_width - wide)), .y = y, .width = wide, .height = tall };
     }
 
     pub fn row(area: Rect, n: usize) Rect {
@@ -79,20 +96,42 @@ pub const List = struct {
         };
     }
 
+    /// Where item `n` is: a row, or a tile.
+    pub fn itemRect(self: *const List, area: Rect, n: usize) Rect {
+        if (self.columns == 0) return row(area, n);
+        const column: f32 = @floatFromInt(n % self.columns);
+        const line: f32 = @floatFromInt(n / self.columns);
+        return .{
+            .x = area.x + metrics.tile_pad + column * (metrics.tile_width + metrics.tile_gap),
+            .y = area.y + metrics.tile_pad + line * (metrics.tile_height + metrics.tile_gap),
+            .width = metrics.tile_width,
+            .height = metrics.tile_height,
+        };
+    }
+
     /// Draws the list in `area`. Returns the item clicked.
     pub fn draw(self: *const List, ui: *Ui, area: Rect) ?usize {
         paint.shadow(area, theme.radius.control);
         paint.rounded(area, theme.radius.control, theme.color.raised);
         var picked: ?usize = null;
         for (self.items[0..self.count], 0..) |*item, n| {
+            if (self.columns > 0) {
+                if (self.tile(ui, area, n)) picked = n;
+                continue;
+            }
             const line = row(area, n);
             if (item.divided) paint.fill(.{ .x = line.x + metrics.text_pad / 2, .y = line.y, .width = line.width - metrics.text_pad, .height = 1 }, theme.color.line);
             if (item.enabled and ui.over(line)) paint.rounded(line, theme.radius.small, theme.color.hover);
             var label = paint.inset(line, metrics.text_pad);
+            if (self.picture) |picture| {
+                picture.draw(picture.context, n, .{ .x = label.x, .y = line.y, .width = self.picture_width, .height = line.height });
+                label.x += self.picture_width + theme.space.s;
+                label.width -= self.picture_width + theme.space.s;
+            }
             if (item.dot) |color| {
-                paint.circle(label.x + theme.playlist.dot / 2.0, line.y + line.height / 2, theme.playlist.dot / 2.0, color);
-                label.x += theme.playlist.dot + theme.space.s;
-                label.width -= theme.playlist.dot + theme.space.s;
+                paint.circle(label.x + theme.dropdown.dot / 2.0, line.y + line.height / 2, theme.dropdown.dot / 2.0, color);
+                label.x += theme.dropdown.dot + theme.space.s;
+                label.width -= theme.dropdown.dot + theme.space.s;
             }
             const chosen = if (self.current) |c| c == n else false;
             const color = if (!item.enabled or (self.current != null and !chosen)) theme.color.soft else theme.color.text;
@@ -101,6 +140,24 @@ pub const List = struct {
             if (item.enabled and ui.pressed(line)) picked = n;
         }
         return picked;
+    }
+
+    /// Item `n` as a tile: its picture over its label, the chosen one ringed.
+    fn tile(self: *const List, ui: *Ui, area: Rect, n: usize) bool {
+        const item = &self.items[n];
+        const at = self.itemRect(area, n);
+        const chosen = if (self.current) |c| c == n else false;
+        if (item.divided) {
+            paint.outline(at, theme.radius.control, 1, theme.color.hover);
+        } else paint.rounded(at, theme.radius.control, if (chosen) theme.color.hover else if (ui.over(at)) theme.color.line else theme.color.raised);
+        if (chosen) paint.outline(at, theme.radius.control, metrics.tile_ring, theme.color.accent);
+        const inner = paint.inset(at, metrics.tile_inset);
+        const label: Rect = .{ .x = inner.x, .y = inner.y + inner.height - metrics.tile_label, .width = inner.width, .height = metrics.tile_label };
+        if (self.picture) |picture| picture.draw(picture.context, n, .{ .x = inner.x, .y = inner.y, .width = inner.width, .height = inner.height - metrics.tile_label - theme.space.xs });
+        if (item.divided) {
+            ui.fonts.drawIn(.label, item.label(), inner, theme.color.soft, .centre);
+        } else ui.fonts.drawIn(.label, item.label(), label, theme.color.text, .left);
+        return item.enabled and ui.pressed(at);
     }
 };
 
@@ -111,8 +168,8 @@ pub fn frame(ui: *Ui, area: Rect, caption: []const u8, value: []const u8, dot: ?
     var x = area.x + metrics.text_pad;
     const middle = area.y + area.height / 2;
     if (dot) |color| {
-        paint.circle(x + theme.playlist.dot / 2.0, middle, theme.playlist.dot / 2.0, color);
-        x += theme.playlist.dot + theme.space.s;
+        paint.circle(x + theme.dropdown.dot / 2.0, middle, theme.dropdown.dot / 2.0, color);
+        x += theme.dropdown.dot + theme.space.s;
     }
     var buffer: [64]u8 = undefined;
     if (caption.len > 0) {

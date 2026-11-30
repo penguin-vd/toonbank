@@ -101,9 +101,46 @@ pub const Clip = struct {
     track: u8,
     start: u32,
     length: u32,
+    /// Where in its pattern it begins, in ticks: the second half of a sliced clip.
+    offset: u32 = 0,
+    muted: bool = false,
+    /// In the playlist; not part of the song.
+    selected: bool = false,
 
     pub fn end(self: Clip) u32 {
         return self.start + self.length;
+    }
+
+    /// Whether two clips are the same part of the song, selected or not.
+    pub fn same(a: Clip, b: Clip) bool {
+        var x = a;
+        var y = b;
+        x.selected = false;
+        y.selected = false;
+        return std.meta.eql(x, y);
+    }
+};
+
+/// A playlist track's name; empty is "Track n".
+pub const TrackName = struct {
+    pub const max_len = 24;
+    bytes: [max_len]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn get(self: *const TrackName) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    /// Cut to `max_len` bytes, on a whole character.
+    pub fn set(self: *TrackName, name: []const u8) void {
+        var len = @min(name.len, max_len);
+        while (len > 0 and len < name.len and (name[len] & 0xc0) == 0x80) len -= 1;
+        @memcpy(self.bytes[0..len], name[0..len]);
+        self.len = @intCast(len);
+    }
+
+    pub fn eql(a: TrackName, b: TrackName) bool {
+        return std.mem.eql(u8, a.get(), b.get());
     }
 };
 
@@ -119,6 +156,7 @@ pub const Project = struct {
     /// The playlist, in no particular order; later ones are drawn on top.
     clips: std.ArrayList(Clip) = .empty,
     muted_tracks: [max_tracks]bool = @splat(false),
+    track_names: [max_tracks]TrackName = @splat(.{}),
     /// The mixer's master and inserts, and where each sends its output.
     inserts: [insert_count]InsertParams = @splat(.{}),
     routes: [insert_count]Route = graph_zig.default_routes,
@@ -251,7 +289,8 @@ pub const Project = struct {
         return effect.max_effects;
     }
 
-    fn freeInsert(self: *const Project) u8 {
+    /// The first insert no channel plays into, else the master.
+    pub fn freeInsert(self: *const Project) u8 {
         var used: [insert_count]bool = @splat(false);
         for (self.channels.items) |channel| used[channel.insert] = true;
         for (1..insert_count) |i| if (!used[i]) return @intCast(i);
@@ -291,6 +330,7 @@ pub const Project = struct {
             .bpm = self.bpm,
             .current = self.current,
             .muted_tracks = self.muted_tracks,
+            .track_names = self.track_names,
             .inserts = self.inserts,
             .routes = self.routes,
             .effects = self.effects,
@@ -324,10 +364,11 @@ pub const Project = struct {
         if (a.bpm != b.bpm or !std.mem.eql(bool, &a.muted_tracks, &b.muted_tracks)) return false;
         if (a.channels.items.len != b.channels.items.len or a.patterns.items.len != b.patterns.items.len) return false;
         if (a.clips.items.len != b.clips.items.len) return false;
+        for (a.track_names, b.track_names) |x, y| if (!x.eql(y)) return false;
         if (!std.meta.eql(a.inserts, b.inserts)) return false;
         for (a.routes, b.routes) |x, y| if (!x.eql(y)) return false;
         for (a.effects, b.effects) |x, y| for (x, y) |l, r| if (!l.eql(r)) return false;
-        for (a.clips.items, b.clips.items) |x, y| if (!std.meta.eql(x, y)) return false;
+        for (a.clips.items, b.clips.items) |x, y| if (!x.same(y)) return false;
         for (a.channels.items, b.channels.items) |x, y| {
             if (x.slot != y.slot or x.insert != y.insert or !std.meta.eql(x.params, y.params)) return false;
             if (!effect.samePlugin(x.plugin, y.plugin)) return false;
@@ -416,6 +457,16 @@ pub const Project = struct {
         self.current = self.patterns.items.len - 1;
     }
 
+    /// Appends a copy of pattern `index`; returns the copy's index.
+    pub fn copyPattern(self: *Project, index: usize) !usize {
+        if (self.patterns.items.len == max_patterns) return error.TooManyPatterns;
+        var copied: Pattern = .{};
+        errdefer copied.deinit(self.gpa);
+        for (&copied.notes, self.patterns.items[index].notes) |*list, from| try list.appendSlice(self.gpa, from.items);
+        try self.patterns.append(self.gpa, copied);
+        return self.patterns.items.len - 1;
+    }
+
     /// Returns the clip's index.
     pub fn addClip(self: *Project, clip: Clip) !usize {
         std.debug.assert(clip.pattern < self.patterns.items.len and clip.track < max_tracks);
@@ -457,16 +508,17 @@ pub const Project = struct {
         const loop = switch (mode) {
             .pattern => blk: {
                 const pattern = self.currentPattern();
-                try self.place(gpa, &events, pattern, 0, pattern.length());
+                try self.place(gpa, &events, pattern, 0, 0, pattern.length());
                 break :blk pattern.length();
             },
             .song => blk: {
                 for (self.clips.items) |clip| {
-                    if (self.muted_tracks[clip.track]) continue;
+                    if (self.muted_tracks[clip.track] or clip.muted) continue;
                     const pattern = &self.patterns.items[clip.pattern];
-                    var from = clip.start;
+                    // A clip that begins inside its pattern starts its first pass before itself.
+                    var from = @as(i64, clip.start) - clip.offset % pattern.length();
                     while (from < clip.end()) : (from += pattern.length()) {
-                        try self.place(gpa, &events, pattern, from, clip.end());
+                        try self.place(gpa, &events, pattern, from, clip.start, clip.end());
                     }
                 }
                 break :blk self.songLength();
@@ -507,19 +559,21 @@ pub const Project = struct {
         return graph;
     }
 
-    /// One pass of `pattern` from tick `from`, cut off at `end`.
+    /// One pass of `pattern` from tick `from`, its notes from `begin` up to `end`.
     fn place(
         self: *const Project,
         gpa: std.mem.Allocator,
         events: *std.ArrayList(NoteEvent),
         pattern: *const Pattern,
-        from: u32,
+        from: i64,
+        begin: u32,
         end: u32,
     ) !void {
         for (self.channels.items) |channel| {
             for (pattern.notes[channel.slot].items) |note| {
-                const tick = from + note.tick;
-                if (tick >= end or note.muted) continue;
+                const at = from + note.tick;
+                if (at < begin or at >= end or note.muted) continue;
+                const tick: u32 = @intCast(at);
                 // A one-shot plays on past the clip's end, as a whole sample does; a plugin has
                 // no whole sample, so its notes always end.
                 const whole = note.one_shot and channel.plugin == null;
@@ -666,6 +720,28 @@ test "a song places clips, repeating and cutting their patterns" {
         .{ .tick = 0, .slot = 0, .length = 2000, .key = 60 },
         .{ .tick = bar_ticks, .slot = 0, .length = 960, .key = 60 }, // cut with the clip
         .{ .tick = 2 * bar_ticks + 8 * step_ticks, .slot = 0 },
+    }, graph.events);
+}
+
+test "a clip can begin inside its pattern, and a muted one is silent" {
+    const sample = try testSample();
+    defer sample.release(testing.allocator);
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    const c = try project.addChannel("c", "", sample);
+    _ = project.setStep(c, 0, true);
+    _ = project.setStep(c, 12, true);
+    // The second half of a bar's pattern, then the whole of it again; and a muted clip.
+    _ = try project.addClip(.{ .pattern = 0, .track = 0, .start = bar_ticks, .length = bar_ticks + bar_ticks / 2, .offset = bar_ticks / 2 });
+    _ = try project.addClip(.{ .pattern = 0, .track = 1, .start = 0, .length = bar_ticks, .muted = true });
+    project.mode = .song;
+
+    const graph = try project.compile(testing.allocator);
+    defer graph.destroy(testing.allocator);
+    try testing.expectEqualSlices(NoteEvent, &.{
+        .{ .tick = bar_ticks + 4 * step_ticks, .slot = 0 },
+        .{ .tick = 3 * bar_ticks / 2, .slot = 0 },
+        .{ .tick = 3 * bar_ticks / 2 + 12 * step_ticks, .slot = 0 },
     }, graph.events);
 }
 

@@ -28,24 +28,7 @@ const max_key = core.graph.max_key;
 const max_ticks = core.project.max_pattern_bars * bar_ticks;
 const metrics = theme.piano;
 
-pub const snaps = [_]snap.Setting{
-    .{ .label = "Bar", .ticks = bar_ticks },
-    .{ .label = "1/2", .ticks = 2 * ppq },
-    .{ .label = "1/4", .ticks = ppq, .hint = "beat" },
-    .{ .label = "1/8", .ticks = ppq / 2 },
-    .{ .label = "1/16", .ticks = ppq / 4, .hint = "step" },
-    .{ .label = "1/32", .ticks = ppq / 8 },
-    .{ .label = "1/64", .ticks = ppq / 16 },
-    .{ .label = "1/4.", .ticks = 3 * ppq / 2, .hint = "dotted" },
-    .{ .label = "1/8.", .ticks = 3 * ppq / 4, .hint = "dotted" },
-    .{ .label = "1/16.", .ticks = 3 * ppq / 8, .hint = "dotted" },
-    .{ .label = "1/4T", .ticks = 2 * ppq / 3, .hint = "triplet" },
-    .{ .label = "1/8T", .ticks = ppq / 3, .hint = "triplet" },
-    .{ .label = "1/16T", .ticks = ppq / 6, .hint = "triplet" },
-    .{ .label = "Off", .ticks = 1, .hint = "free" },
-};
-/// 1/16, a step.
-const default_snap = 4;
+const snaps = snap.settings;
 /// The shortest note made by hand without snapping.
 const min_length = ppq / 32;
 
@@ -175,14 +158,17 @@ pub const Tool = enum {
     slice,
     erase,
     mute,
+    /// Held down, plays the channel's notes under the mouse as it moves, as FL Studio's
+    /// playback tool does.
+    play,
 
-    fn icon(self: Tool) icons.Icon {
+    pub fn icon(self: Tool) icons.Icon {
         return switch (self) {
             inline else => |tool| @field(icons.Icon, @tagName(tool)),
         };
     }
 
-    fn name(self: Tool) [:0]const u8 {
+    pub fn name(self: Tool) [:0]const u8 {
         return switch (self) {
             .draw => "Draw",
             .paint => "Paint",
@@ -190,6 +176,7 @@ pub const Tool = enum {
             .slice => "Slice",
             .erase => "Erase",
             .mute => "Mute",
+            .play => "Play what is under the mouse",
         };
     }
 
@@ -202,6 +189,7 @@ pub const Tool = enum {
             .slice => 'c',
             .erase => 'd',
             .mute => 't',
+            .play => 'y',
         };
     }
 };
@@ -303,7 +291,7 @@ pub const Bar = struct {
         }
         bar.edit = .{ .x = x - metrics.tool_gap + theme.space.s, .y = channel.y, .width = metrics.edit_width, .height = theme.dropdown.height };
         const left = bar.edit.x + bar.edit.width + theme.space.m;
-        bar.pattern = .{ .x = left, .y = rect.y, .width = @max(0, window.controls(rect).x - left - theme.space.s), .height = title };
+        bar.pattern = .{ .x = left, .y = rect.y, .width = @max(0, window.closeButton(rect).x - left - theme.space.s), .height = title };
         return bar;
     }
 
@@ -335,6 +323,8 @@ const Drag = union(enum) {
     slice: struct { tick: u32, key: u8 },
     /// What the stroke passes is erased, muted or unmuted.
     stroke: Stroke,
+    /// The play tool held down.
+    listen,
 };
 
 const Stroke = enum { erase, mute, unmute };
@@ -344,7 +334,8 @@ pub const Piano = struct {
     scroll_y: f32 = 0,
     scroll_x: f32 = 0,
     beat_width: f32 = metrics.beat_width,
-    snap_index: usize = default_snap,
+    /// The dock's snap, taken at the start of each frame.
+    snap_index: usize = snap.default,
     tool: Tool = .draw,
     /// Copied notes, from any channel. Owned.
     clipboard: std.ArrayList(Note) = .empty,
@@ -358,6 +349,8 @@ pub const Piano = struct {
     drag: ?Drag = null,
     /// The key sounding because the mouse holds it, and on which slot.
     audition: ?struct { slot: u8, key: u8 } = null,
+    /// What the play tool sounds: per key, the start of the note under the mouse.
+    listening: [128]?u32 = @splat(null),
     /// Whether the keys have been scrolled to the middle once.
     centred: bool = false,
 
@@ -383,9 +376,9 @@ pub const Piano = struct {
         self.clipboard.deinit(gpa);
     }
 
-    /// For another project: forgets the view, keeps the tool, the snap, the lane and the clipboard.
+    /// For another project: forgets the view, keeps the tool, the lane and the clipboard.
     pub fn reset(self: *Piano) void {
-        self.* = .{ .tool = self.tool, .snap_index = self.snap_index, .lane_open = self.lane_open, .lane_param = self.lane_param, .clipboard = self.clipboard };
+        self.* = .{ .tool = self.tool, .lane_open = self.lane_open, .lane_param = self.lane_param, .clipboard = self.clipboard };
     }
 
     fn snapTicks(self: *const Piano) u32 {
@@ -408,16 +401,10 @@ pub const Piano = struct {
         };
     }
 
-    /// Where in the widget's title bar the snap setting is.
-    pub fn snapButton(self: *const Piano, ui: *const Ui, rect: Rect) Rect {
-        return snap.place(ui, window.controls(rect), snaps[self.snap_index]);
-    }
-
     pub fn frame(self: *Piano, app: *App, rect: Rect) void {
         const ui = &app.ui;
         const content = window.content(rect);
-        if (snap.button(ui, window.controls(rect), .piano_snap, &snaps, self.snap_index, app.dropdownOpen(.piano_snap))) |list| app.openDropdown(list);
-        if (app.takePick(.piano_snap)) |n| self.snap_index = n;
+        self.snap_index = app.snap;
         if (app.takePick(.piano_channel)) |n| if (n < app.project.channels.items.len) {
             self.release(app);
             app.selected = n;
@@ -643,6 +630,10 @@ pub const Piano = struct {
     pub fn release(self: *Piano, app: *App) void {
         if (self.audition) |playing| app.send(.{ .audition_end = playing.slot });
         self.audition = null;
+        for (&self.listening, 0..) |*sounding, key| if (sounding.* != null) {
+            app.send(.{ .live = .{ .note_off = @intCast(key) } });
+            sounding.* = null;
+        };
         self.drag = null;
     }
 
@@ -741,6 +732,10 @@ pub const Piano = struct {
             .slice => {
                 self.drag = .{ .slice = .{ .tick = snap.round(tick, self.snapTicks()), .key = key } };
                 return;
+            },
+            .play => {
+                self.drag = .listen;
+                return self.listen(app, grid, index);
             },
             .draw, .paint, .select => {},
         }
@@ -842,7 +837,31 @@ pub const Piano = struct {
                 }
             },
             .stroke => |action| self.stroke(app, grid, index, action),
+            .listen => self.listen(app, grid, index),
             .slice => {},
+        }
+    }
+
+    /// Sounds the channel's notes under the mouse, as a controller's keys on the channel a
+    /// controller plays: a note starts when the mouse reaches it and ends when it leaves.
+    fn listen(self: *Piano, app: *App, grid: Rect, index: usize) void {
+        const tick = self.tickAt(grid, app.ui.input.mouse.x);
+        var under: [128]?Note = @splat(null);
+        for (app.project.notes(index)) |note| {
+            const from: f64 = @floatFromInt(note.tick);
+            if (note.muted or tick < from or tick >= from + @as(f64, @floatFromInt(@max(note.length, 1)))) continue;
+            if (under[note.key] == null) under[note.key] = note;
+        }
+        for (&self.listening, under, 0..) |*sounding, wanted, key| {
+            const start: ?u32 = if (wanted) |note| note.tick else null;
+            if (sounding.* == start) continue;
+            // Another note on the same key starts it again.
+            if (sounding.* != null) app.send(.{ .live = .{ .note_off = @intCast(key) } });
+            if (wanted) |note| {
+                const velocity: u8 = @intFromFloat(std.math.clamp(@round(note.velocity * 127), 1, 127));
+                app.send(.{ .live = .{ .note_on = .{ .key = @intCast(key), .velocity = velocity } } });
+            }
+            sounding.* = start;
         }
     }
 
@@ -1009,6 +1028,11 @@ pub const Piano = struct {
                 paint.fill(.{ .x = self.xOf(grid, cut.tick) - metrics.slice_line / 2.0, .y = top, .width = metrics.slice_line, .height = bottom - top }, theme.color.accent);
             },
             else => {},
+        };
+        // The play tool's line: where it plays.
+        if (self.drag) |drag| if (drag == .listen) {
+            const x = std.math.clamp(app.ui.input.mouse.x, grid.x, grid.x + grid.width);
+            paint.fill(.{ .x = x - metrics.playhead / 2.0, .y = grid.y, .width = metrics.playhead, .height = grid.height }, theme.color.soft);
         };
         if (app.project.mode == .pattern) {
             const x = self.playheadX(app, grid);

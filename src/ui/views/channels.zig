@@ -1,5 +1,5 @@
-//! The channels widget: a row per channel with its mute and knobs, and either its routing (a cable
-//! to the mixer insert it plays into) or the pattern's sixteen steps.
+//! The channels widget: a row per channel with its mute, knobs, the mixer insert it plays into,
+//! and a picture of its notes in the pattern that opens the piano roll.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -11,6 +11,7 @@ const icons = @import("../icons.zig");
 const knob = @import("../components/knob.zig");
 const slider = @import("../components/slider.zig").slider;
 const button = @import("../components/button.zig");
+const mute = @import("../components/mute.zig");
 const window = @import("../components/window.zig");
 const dropdown = @import("../components/dropdown.zig");
 const mixer = @import("mixer.zig");
@@ -20,60 +21,53 @@ const App = @import("../app.zig").App;
 const Rect = rl.Rectangle;
 const Fonts = text.Fonts;
 const ChannelParams = core.graph.ChannelParams;
-const steps = core.graph.steps_per_bar;
 const metrics = theme.channels;
-const routing_metrics = theme.routing;
 const max_inserts = core.graph.insert_count - 1;
 
-/// What the rows show after the knobs.
-pub const Mode = enum { routing, steps };
-
-/// The title bar's mode buttons, pure so the probe can click them.
+/// The title bar's controls, pure so the probe can click them.
 pub const Bar = struct {
-    routing: Rect,
-    steps: Rect,
+    /// The pattern the rows show, beside the title.
+    pattern: Rect,
     /// Adds a channel played by a plugin instrument.
     add: Rect,
 
     pub fn init(rect: Rect) Bar {
         const x = rect.x + theme.widget.title_pad + theme.widget.title_width;
         const y = rect.y + (theme.widget.title_height - theme.dropdown.height) / 2;
-        const w = routing_metrics.mode_width;
         const close = window.closeButton(rect);
+        const add_x = close.x - theme.space.s - metrics.add_width;
         return .{
-            .routing = .{ .x = x, .y = y, .width = w, .height = theme.dropdown.height },
-            .steps = .{ .x = x + w, .y = y, .width = w, .height = theme.dropdown.height },
-            .add = .{ .x = close.x - theme.space.s - routing_metrics.add_width, .y = y, .width = routing_metrics.add_width, .height = theme.dropdown.height },
+            .pattern = .{ .x = x, .y = y, .width = @max(0, add_x - x), .height = theme.dropdown.height },
+            .add = .{ .x = add_x, .y = y, .width = metrics.add_width, .height = theme.dropdown.height },
         };
     }
 
     /// Whether `point` is on one of them, where a press doesn't move the widget.
     pub fn holds(self: Bar, point: rl.Vector2) bool {
-        const modes: Rect = .{ .x = self.routing.x, .y = self.routing.y, .width = self.steps.x + self.steps.width - self.routing.x, .height = self.routing.height };
-        return rl.checkCollisionPointRec(point, modes) or rl.checkCollisionPointRec(point, self.add);
+        return rl.checkCollisionPointRec(point, self.add);
     }
 };
 
-/// How many inserts the routing shows besides the master: as many as there are channels, and
-/// at least up to the highest in use.
+/// How many inserts the insert list offers besides the master: as many as there are channels,
+/// and at least up to the highest in use.
 pub fn shownInserts(app: *const App) usize {
     var highest: usize = 0;
     for (app.project.channels.items) |channel| highest = @max(highest, channel.insert);
     return std.math.clamp(@max(app.project.channels.items.len, highest), 1, max_inserts);
 }
 
-/// The routing's row for `insert`: the inserts in order, the master last.
-pub fn insertRow(app: *const App, insert: u8) usize {
-    return if (insert == core.graph.master) shownInserts(app) else insert - 1;
+/// The insert list's item for `insert`: the master first, then the inserts in order.
+pub fn insertItem(insert: u8) usize {
+    return if (insert == core.graph.master) 0 else insert;
 }
 
-/// The rows' area within the widget's content.
+/// The rows' area within the widget's content, below the column names.
 pub fn list(content: Rect) Rect {
     return .{
         .x = content.x + metrics.pad,
-        .y = content.y,
+        .y = content.y + metrics.header_height,
         .width = content.width - 2 * metrics.pad,
-        .height = content.height - metrics.pad,
+        .height = content.height - metrics.header_height - metrics.pad,
     };
 }
 
@@ -81,94 +75,88 @@ pub fn list(content: Rect) Rect {
 pub const Row = struct {
     area: Rect,
     mute: Rect,
+    /// The channel's icon; with the name, a click selects and auditions it.
+    tile: Rect,
     name: Rect,
     pan: Rect,
     volume: Rect,
     pitch: Rect,
-    piano: Rect,
-    steps_x: f32,
-    step_width: f32,
+    insert: Rect,
+    /// Only a plugin's channel has it.
+    editor: Rect,
+    /// The picture of its notes, which opens the piano roll.
+    notes: Rect,
 
     pub fn init(content: Rect, i: usize, scroll: f32) Row {
         const rows = list(content);
         const area: Rect = .{
             .x = rows.x,
-            .y = rows.y + @as(f32, @floatFromInt(i)) * metrics.row_height - scroll,
+            .y = rows.y + @as(f32, @floatFromInt(i)) * (metrics.row_height + metrics.row_gap) - scroll,
             .width = rows.width,
             .height = metrics.row_height,
         };
         var x = area.x + metrics.row_inset;
         const place = struct {
-            fn f(at: *f32, row: Rect, w: f32, h: f32) Rect {
+            fn f(at: *f32, row: Rect, w: f32, h: f32, gap: f32) Rect {
                 const r: Rect = .{ .x = at.*, .y = @round(row.y + (row.height - h) / 2), .width = w, .height = h };
-                at.* += w + metrics.gap;
+                at.* += w + gap;
                 return r;
             }
         }.f;
-        const mute = place(&x, area, metrics.icon_button, metrics.icon_button);
+        const light = place(&x, area, metrics.mute_width, metrics.icon_button, theme.space.xs);
+        const tile = place(&x, area, metrics.icon_button, metrics.icon_button, metrics.gap);
         const name_width = std.math.clamp(@round(area.width * metrics.name_share), metrics.name_min, metrics.name_max);
-        const name = place(&x, area, name_width, area.height);
-        const pan = place(&x, area, metrics.knob, metrics.knob);
-        const volume = place(&x, area, metrics.slider_width, theme.slider.height);
-        const pitch = place(&x, area, metrics.knob, metrics.knob);
-        const piano = place(&x, area, metrics.piano_button, metrics.piano_button);
-        x += theme.space.xs;
-        const room = area.x + area.width - theme.space.xs - x;
-        const gaps = (steps - 4) * metrics.step_gap + 3 * metrics.beat_gap;
+        const name = place(&x, area, name_width, area.height, metrics.gap);
+        const pan = place(&x, area, metrics.knob, metrics.knob, metrics.gap);
+        const volume = place(&x, area, metrics.slider_width, theme.slider.height, metrics.gap);
+        const pitch = place(&x, area, metrics.knob, metrics.knob, metrics.gap);
+        const insert = place(&x, area, metrics.insert_width, theme.dropdown.height, theme.space.xs);
+        const editor = place(&x, area, metrics.editor_button, metrics.editor_button, theme.space.s);
+        const end = area.x + area.width - theme.space.xs;
         return .{
             .area = area,
-            .mute = mute,
+            .mute = light,
+            .tile = tile,
             .name = name,
             .pan = pan,
             .volume = volume,
             .pitch = pitch,
-            .piano = piano,
-            .steps_x = x,
-            .step_width = std.math.clamp(@floor((room - gaps) / steps), metrics.step_min, metrics.step_max),
+            .insert = insert,
+            .editor = editor,
+            .notes = .{ .x = x, .y = @round(area.y + (area.height - metrics.notes_height) / 2), .width = @max(metrics.notes_min, end - x), .height = metrics.notes_height },
         };
     }
 
-    /// The routing's button for the insert on this row.
-    pub fn insert(self: Row) Rect {
-        const x = self.steps_x + routing_metrics.cables_width;
-        return .{
-            .x = x,
-            .y = @round(self.area.y + (self.area.height - routing_metrics.insert_height) / 2),
-            .width = routing_metrics.inserts_width,
-            .height = routing_metrics.insert_height,
-        };
+    /// Where the click selects the channel: its icon and its name.
+    pub fn selects(self: Row) Rect {
+        return .{ .x = self.tile.x, .y = self.area.y, .width = self.name.x + self.name.width - self.tile.x, .height = self.area.height };
     }
+};
 
-    pub fn step(self: Row, s: usize) Rect {
-        const beats: f32 = @floatFromInt(s / 4);
-        const within: f32 = @floatFromInt(s - s / 4);
-        return .{
-            .x = self.steps_x + @as(f32, @floatFromInt(s)) * self.step_width +
-                within * metrics.step_gap + beats * metrics.beat_gap,
-            .y = @round(self.area.y + (self.area.height - metrics.step_height) / 2),
-            .width = self.step_width,
-            .height = metrics.step_height,
-        };
-    }
+/// The column names, at the x of the first row's parts.
+const columns = [_]struct { label: [:0]const u8, part: enum { name, pan, volume, pitch, insert } }{
+    .{ .label = "Channel", .part = .name },
+    .{ .label = "Pan", .part = .pan },
+    .{ .label = "Volume", .part = .volume },
+    .{ .label = "Pitch", .part = .pitch },
+    .{ .label = "Mixer insert", .part = .insert },
 };
 
 pub const Channels = struct {
     scroll: f32 = 0,
-    mode: Mode = .routing,
     /// The plugins the open "Add" list offers, as indices into the plugin host's offers.
     choices: [dropdown.max_items]usize = undefined,
     /// The item of "Add" that scans for plugins again.
     rescan_item: ?usize = null,
+    /// The channel whose insert list is open.
+    routing: usize = 0,
 
     pub fn frame(self: *Channels, app: *App, rect: Rect) void {
         const ui = &app.ui;
         const bar: Bar = .init(rect);
-        for ([_]Mode{ .routing, .steps }, [_]Rect{ bar.routing, bar.steps }) |mode, area| {
-            if (ui.pressed(area)) self.mode = mode;
-            const label = if (mode == .routing) "Routing" else "Steps";
-            const color = if (self.mode == mode) theme.color.accent else if (ui.over(area)) theme.color.text else theme.color.soft;
-            ui.fonts.drawIn(.strong, label, area, color, .left);
-        }
+        var name_buffer: [24]u8 = undefined;
+        ui.fonts.drawIn(.body, text.format(&name_buffer, "Pattern {d}", .{app.project.current + 1}), bar.pattern, theme.color.soft, .left);
+
         if (app.takePick(.channels_add)) |n| {
             if (n == self.rescan_item) app.rescanPlugins() else app.addInstrumentChannel(app.plugins.offers.items[self.choices[n]]);
         }
@@ -196,11 +184,20 @@ pub const Channels = struct {
         ui.fonts.drawIn(.strong, "Add", .{ .x = plus.x + metrics.icon + theme.space.xs, .y = bar.add.y, .width = plus.width, .height = bar.add.height }, theme.color.text, .left);
         if (ui.over(bar.add)) ui.tooltip("Add a channel played by a plugin", .{});
 
+        if (app.takePick(.channel_insert)) |n| {
+            if (self.routing < app.project.channels.items.len) {
+                const shown = shownInserts(app);
+                const insert: u8 = if (n == 0) core.graph.master else if (n <= shown) @intCast(n) else app.project.freeInsert();
+                app.route(self.routing, insert);
+            }
+        }
+
         const content = window.content(rect);
         ui.pushClip(content);
         defer ui.popClip();
         const rows = list(content);
         const count = app.project.channels.items.len;
+        if (count > 0) self.header(app, content);
 
         // The wheel scrolls the rows, except over a control it turns.
         var over_control = false;
@@ -209,8 +206,7 @@ pub const Channels = struct {
             over_control = over_control or ui.over(row.pan) or ui.over(row.volume) or ui.over(row.pitch);
         }
         if (ui.over(rows) and !over_control) self.scroll -= ui.input.wheel * metrics.row_height;
-        const lines = if (self.mode == .routing and count > 0) @max(count, shownInserts(app) + 1) else count;
-        const height = @as(f32, @floatFromInt(lines)) * metrics.row_height;
+        const height = @as(f32, @floatFromInt(count)) * (metrics.row_height + metrics.row_gap);
         self.scroll = std.math.clamp(self.scroll, 0, @max(0, height - rows.height));
 
         ui.pushClip(rows);
@@ -224,67 +220,24 @@ pub const Channels = struct {
             if (row.area.y + row.area.height < rows.y or row.area.y > rows.y + rows.height) continue;
             self.channel(app, i, row);
         }
-        if (self.mode == .routing) self.routing(app, content);
     }
 
-    /// The inserts down the right, and a cable from each channel to its own; the selected
-    /// channel's on top. A click on an insert sends the selected channel there.
-    fn routing(self: *Channels, app: *App, content: Rect) void {
-        const ui = &app.ui;
-        const channels = app.project.channels.items;
-        const chosen: ?usize = if (app.selected) |s| (if (s < channels.len) s else null) else null;
-        const shown = shownInserts(app);
-        for (0..shown + 1) |k| {
-            const insert: u8 = if (k < shown) @intCast(k + 1) else core.graph.master;
-            const area = Row.init(content, k, self.scroll).insert();
-            const routed = if (chosen) |c| channels[c].insert == insert else false;
-            const tint = if (chosen) |c| paint.faded(theme.channelColor(channels[c].slot), theme.opacity.tint) else theme.color.raised;
-            paint.rounded(area, theme.radius.control, if (routed) tint else if (ui.over(area)) theme.color.hover else theme.color.raised);
-            var number: [8]u8 = undefined;
-            const label = paint.inset(area, theme.space.s);
-            ui.fonts.drawIn(.caption, if (insert == core.graph.master) "M" else text.format(&number, "{d}", .{insert}), .{ .x = label.x, .y = label.y, .width = routing_metrics.number_width, .height = label.height }, theme.color.soft, .left);
-            var buffer: [24]u8 = undefined;
-            const name = mixer.insertName(app, insert, &buffer);
-            ui.fonts.drawIn(.strong, name, .{ .x = label.x + routing_metrics.number_width, .y = label.y, .width = label.width - routing_metrics.number_width, .height = label.height }, theme.color.text, .left);
-            if (ui.pressed(area)) if (chosen) |c| app.route(c, insert);
-            if (ui.over(area)) {
-                if (chosen) |c| ui.tooltip("Send {s} to {s}", .{ channels[c].name, name }) else ui.tooltip("Select a channel, then its insert", .{});
-            }
+    /// The column names above the rows.
+    fn header(self: *const Channels, app: *App, content: Rect) void {
+        _ = self;
+        const first: Row = .init(content, 0, 0);
+        for (columns) |column| {
+            const part = switch (column.part) {
+                .name => first.selects(),
+                .pan => first.pan,
+                .volume => first.volume,
+                .pitch => first.pitch,
+                .insert => first.insert,
+            };
+            const centred = column.part == .pan or column.part == .volume or column.part == .pitch;
+            const slack: f32 = if (centred) theme.space.l else 0;
+            app.ui.fonts.drawIn(.caption, column.label, .{ .x = part.x - slack, .y = content.y, .width = part.width + 2 * slack, .height = metrics.header_height }, theme.color.soft, if (centred) .centre else .left);
         }
-        for (0..2) |pass| for (channels, 0..) |item, i| {
-            // The chosen one last, so it lies on top.
-            if ((chosen == i) != (pass == 1)) continue;
-            const row: Row = .init(content, i, self.scroll);
-            const to = Row.init(content, insertRow(app, item.insert), self.scroll).insert();
-            const from: rl.Vector2 = .{ .x = row.steps_x + routing_metrics.plug, .y = row.area.y + row.area.height / 2 };
-            const end: rl.Vector2 = .{ .x = to.x, .y = to.y + to.height / 2 };
-            const color = if (item.params.muted) theme.color.soft else theme.channelColor(item.slot);
-            const on = chosen == i;
-            const shade = if (on) color else paint.faded(color, theme.opacity.cable);
-            paint.cable(from, end, if (on) routing_metrics.cable_chosen else routing_metrics.cable, shade);
-            paint.circle(from.x, from.y, routing_metrics.plug, shade);
-        };
-    }
-
-    /// A row whose channel a plugin plays: its name and what it is, then the knobs as any.
-    fn instrumentRow(self: *Channels, app: *App, i: usize, row: Row, plugin: *core.plugin.Plugin, params: ChannelParams, shown: rl.Color) void {
-        const ui = &app.ui;
-        const item = &app.project.channels.items[i];
-        const title_height = Fonts.height(.strong);
-        const detail_height = Fonts.height(.caption);
-        const top = row.name.y + (row.name.height - title_height - detail_height) / 2;
-        ui.fonts.drawIn(.strong, item.name, .{ .x = row.name.x, .y = top, .width = row.name.width, .height = title_height }, theme.color.text, .left);
-        const loaded = plugin.instance != null;
-        const kind = switch (core.plugin.Format.of(plugin.bundle)) {
-            .vst3 => "VST 3 instrument",
-            .vst2 => "VST 2 instrument",
-            .clap => "CLAP instrument",
-        };
-        ui.fonts.drawIn(.caption, if (loaded) kind else "Plugin not found", .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, if (loaded) theme.color.soft else theme.color.alert, .left);
-        if (ui.over(row.name)) {
-            if (loaded) ui.tooltip("Double-click for its parameters, Delete to remove", .{}) else ui.tooltip("Not found: {s}", .{plugin.bundle});
-        }
-        self.knobs(app, i, row, params, shown);
     }
 
     fn channel(self: *Channels, app: *App, i: usize, row: Row) void {
@@ -296,40 +249,59 @@ pub const Channels = struct {
 
         if (app.selected == i) paint.rounded(row.area, theme.radius.control, theme.color.raised);
 
-        if (ui.pressed(row.mute)) params.muted = !params.muted;
-        const shown = if (params.muted) theme.color.soft else color;
-        paint.rounded(row.mute, theme.radius.control, if (params.muted) theme.color.hover else paint.faded(color, theme.opacity.tint));
-        icons.draw(if (item.plugin != null) .plug else .sound, paint.centred(row.mute, metrics.icon, metrics.icon), shown);
+        if (mute.light(ui, row.mute, !params.muted)) params.muted = !params.muted;
         if (ui.over(row.mute)) ui.tooltip("{s}: click to {s}", .{ item.name, if (params.muted) "unmute" else "mute" });
+        const shown = if (params.muted) theme.color.soft else color;
+        paint.rounded(row.tile, theme.radius.control, paint.faded(shown, theme.opacity.tint));
+        icons.draw(if (item.plugin != null) .plug else .sound, paint.centred(row.tile, metrics.icon, metrics.icon), shown);
 
-        if (ui.pressed(row.name)) {
+        if (ui.pressed(row.selects())) {
             if (item.plugin != null and ui.doubleClick(.{ .kind = .channel_name, .index = slot })) app.openInstrument(i) else app.selectAndAudition(i);
         }
-        if (item.plugin) |plugin| return self.instrumentRow(app, i, row, plugin, params, shown);
+
         const title_height = Fonts.height(.strong);
         const detail_height = Fonts.height(.caption);
         const top = row.name.y + (row.name.height - title_height - detail_height) / 2;
-        ui.fonts.drawIn(.strong, item.name, .{ .x = row.name.x, .y = top, .width = row.name.width, .height = title_height }, theme.color.text, .left);
+        ui.fonts.drawIn(.strong, item.name, .{ .x = row.name.x, .y = top, .width = row.name.width, .height = title_height }, if (params.muted) theme.color.soft else theme.color.text, .left);
         var buffer: [48]u8 = undefined;
-        const missing = item.sample == null and !app.loader.busy();
-        const detail = if (item.sample) |sample|
+        var failed = false;
+        const detail = if (item.plugin) |plugin| blk: {
+            failed = plugin.instance == null;
+            break :blk if (failed) "Plugin not found" else switch (core.plugin.Format.of(plugin.bundle)) {
+                .vst3 => "VST 3 instrument",
+                .vst2 => "VST 2 instrument",
+                .clap => "CLAP instrument",
+            };
+        } else if (item.sample) |sample|
             text.format(&buffer, "Sampler \u{b7} {d:.2} s", .{sample.sample.seconds()})
-        else if (missing) "Sample not found" else "Loading\u{2026}";
-        ui.fonts.drawIn(.caption, detail, .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, if (missing) theme.color.alert else theme.color.soft, .left);
-        if (ui.over(row.name)) {
-            if (missing) ui.tooltip("Not found: {s}. Drag a file here to replace it", .{item.path}) else ui.tooltip("Click to hear, Delete to remove", .{});
+        else blk: {
+            failed = !app.loader.busy();
+            break :blk if (failed) "Sample not found" else "Loading\u{2026}";
+        };
+        ui.fonts.drawIn(.caption, detail, .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, if (failed) theme.color.alert else theme.color.soft, .left);
+        if (ui.over(row.selects())) {
+            if (item.plugin) |plugin| {
+                if (failed) ui.tooltip("Not found: {s}", .{plugin.bundle}) else ui.tooltip("Double-click for its parameters, Delete to remove", .{});
+            } else if (failed) ui.tooltip("Not found: {s}. Drag a file here to replace it", .{item.path}) else ui.tooltip("Click to hear, Delete to remove", .{});
         }
 
-        self.knobs(app, i, row, params, shown);
+        self.knobs(app, i, row, &params, shown);
+        if (!std.meta.eql(params, item.params)) app.setParams(i, params);
+        self.insertButton(app, i, row);
+
+        if (item.plugin != null) {
+            if (button.frame(ui, row.editor, .ghost)) app.openInstrument(i);
+            icons.draw(.window, paint.centred(row.editor, metrics.icon, metrics.icon), if (ui.over(row.editor)) theme.color.text else theme.color.soft);
+            if (ui.over(row.editor)) ui.tooltip("{s}'s parameters and window", .{item.name});
+        }
+        notesOf(app, i, row.notes, shown);
     }
 
-    /// Pan, volume, pitch and the piano roll's button; then the steps or the routing.
-    fn knobs(self: *Channels, app: *App, i: usize, row: Row, start: ChannelParams, shown: rl.Color) void {
+    /// Pan, volume and pitch.
+    fn knobs(self: *Channels, app: *App, i: usize, row: Row, params: *ChannelParams, shown: rl.Color) void {
+        _ = self;
         const ui = &app.ui;
-        const item = &app.project.channels.items[i];
-        var params = start;
-        const slot: u32 = item.slot;
-        const color = theme.channelColor(slot);
+        const slot: u32 = app.project.channels.items[i].slot;
         const pan_id: ui_zig.Id = .{ .kind = .pan, .index = slot };
         if (knob.knob(ui, pan_id, row.pan, params.pan, .{
             .min = -1,
@@ -372,41 +344,70 @@ pub const Channels = struct {
             const semitones: i32 = @intFromFloat(params.pitch);
             ui.tooltip("Pitch: {s}{d} semitones", .{ if (semitones > 0) "+" else "", semitones });
         }
-
-        if (!std.meta.eql(params, item.params)) app.setParams(i, params);
-
-        const drawn = app.project.notes(i).len;
-        if (button.frame(ui, row.piano, .ghost)) app.openPiano(i);
-        const lit_color = if (drawn > 0) color else if (ui.over(row.piano)) theme.color.text else theme.color.soft;
-        icons.draw(.piano, paint.centred(row.piano, metrics.icon, metrics.icon), lit_color);
-        if (ui.over(row.piano)) ui.tooltip("Piano roll ({d} note{s})", .{ drawn, if (drawn == 1) "" else "s" });
-        if (self.mode == .steps) stepsOf(app, i, row, shown);
     }
 
-    fn stepsOf(app: *App, i: usize, row: Row, color: rl.Color) void {
+    /// The mixer insert the channel plays into; a click lists the others.
+    fn insertButton(self: *Channels, app: *App, i: usize, row: Row) void {
         const ui = &app.ui;
-        // The steps repeat every bar; in song mode the playhead isn't in this pattern.
-        const current: ?usize = if (app.playing and app.project.mode == .pattern)
-            @as(usize, @intFromFloat(app.tick / core.graph.step_ticks)) % steps
-        else
-            null;
-        for (0..steps) |s| {
-            const area = row.step(s);
-            // Left paints steps on, right paints them off, along the whole stroke.
-            if (ui.over(area) and !ui.press_taken) {
-                if (ui.input.left_pressed) ui.active = .{ .kind = .paint_on };
-                if (ui.input.right_pressed) ui.active = .{ .kind = .paint_off };
+        const current = app.project.channels.items[i].insert;
+        if (button.frame(ui, row.insert, .raised)) {
+            self.routing = i;
+            app.selected = i;
+            var menu: dropdown.List = .{ .owner = .channel_insert, .anchor = row.insert, .current = insertItem(current) };
+            var names: [24]u8 = undefined;
+            menu.add("Master", .{ .dot = mixer.insertColor(app, core.graph.master) });
+            for (1..shownInserts(app) + 1) |k| {
+                var label: [40]u8 = undefined;
+                menu.add(text.format(&label, "{d}  {s}", .{ k, mixer.insertName(app, k, &names) }), .{ .dot = mixer.insertColor(app, k) });
             }
-            const on_stroke = ui.active.kind == .paint_on and ui.input.left_down;
-            const off_stroke = ui.active.kind == .paint_off and ui.input.right_down;
-            if ((on_stroke or off_stroke) and ui.stroked(area)) {
-                if (app.project.setStep(i, s, on_stroke)) app.dirty = true;
-            }
+            menu.add("A free insert", .{ .divided = true });
+            app.openDropdown(menu);
+        }
+        if (ui.over(row.insert)) ui.tooltip("The mixer insert {s} plays into", .{app.project.channels.items[i].name});
+        const inner = paint.inset(row.insert, theme.space.s);
+        var number: [8]u8 = undefined;
+        const label = if (current == core.graph.master) "M" else text.format(&number, "{d}", .{current});
+        ui.fonts.drawIn(.caption, label, .{ .x = inner.x, .y = row.insert.y, .width = metrics.insert_number, .height = row.insert.height }, theme.color.soft, .left);
+        var buffer: [24]u8 = undefined;
+        const chevron = theme.dropdown.chevron;
+        const name_x = inner.x + metrics.insert_number;
+        ui.fonts.drawIn(.body, mixer.insertName(app, current, &buffer), .{ .x = name_x, .y = row.insert.y, .width = inner.x + inner.width - chevron - theme.space.xs - name_x, .height = row.insert.height }, theme.color.text, .left);
+        icons.draw(.down, .{ .x = inner.x + inner.width - chevron, .y = row.insert.y + (row.insert.height - chevron) / 2, .width = chevron, .height = chevron }, theme.color.soft);
+    }
 
-            const lit = app.project.step(i, s);
-            paint.rounded(area, theme.radius.small, if (lit) color else theme.color.hover);
-            if (current == s) paint.outline(area, theme.radius.small, metrics.playing_ring, theme.color.accent);
-            if (ui.over(area)) ui.tooltip("Step {d}: left click on, right click off", .{s + 1});
+    /// A picture of the channel's notes in the pattern: a click opens them in the piano roll.
+    fn notesOf(app: *App, i: usize, area: Rect, color: rl.Color) void {
+        const ui = &app.ui;
+        paint.rounded(area, theme.radius.small, if (ui.over(area)) theme.color.hover else theme.color.raised);
+        if (ui.pressed(area)) app.openPiano(i);
+        const notes = app.project.notes(i);
+        if (ui.over(area)) ui.tooltip("{s} in the piano roll ({d} note{s})", .{ app.project.channels.items[i].name, notes.len, if (notes.len == 1) "" else "s" });
+        const length: f32 = @floatFromInt(app.project.currentPattern().length());
+        // A line per beat, and the bars stronger.
+        const beats: usize = @intFromFloat(length / core.time.ppq);
+        for (1..beats) |b| {
+            const x = @round(area.x + @as(f32, @floatFromInt(b)) / @as(f32, @floatFromInt(beats)) * area.width);
+            paint.fill(.{ .x = x, .y = area.y, .width = 1, .height = area.height }, if (b % 4 == 0) theme.color.hover else theme.color.line);
+        }
+        if (notes.len == 0) {
+            ui.fonts.drawIn(.caption, "Nothing in this pattern \u{b7} click to draw", paint.inset(area, theme.space.s), theme.color.soft, .left);
+            return;
+        }
+        // The keys in use, spread over a few rows.
+        var low: u8 = 255;
+        var high: u8 = 0;
+        for (notes) |note| {
+            low = @min(low, note.key);
+            high = @max(high, note.key);
+        }
+        const inner = paint.inset(area, theme.space.xs);
+        const span: f32 = @floatFromInt(@max(1, high - low));
+        for (notes) |note| {
+            const x = inner.x + @as(f32, @floatFromInt(note.tick)) / length * inner.width;
+            const w = @max(metrics.note_weight, @as(f32, @floatFromInt(note.length)) / length * inner.width - 1);
+            const share: f32 = if (high == low) 0.5 else @as(f32, @floatFromInt(high - note.key)) / span;
+            const y = inner.y + share * (inner.height - metrics.note_weight);
+            paint.fill(.{ .x = x, .y = @round(y), .width = @min(w, inner.x + inner.width - x), .height = metrics.note_weight }, color);
         }
     }
 };

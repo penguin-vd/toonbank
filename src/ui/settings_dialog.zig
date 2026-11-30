@@ -10,6 +10,7 @@ const paint = @import("paint.zig");
 const text = @import("text.zig");
 const icons = @import("icons.zig");
 const button = @import("components/button.zig");
+const mute = @import("components/mute.zig");
 const tab = @import("components/tab.zig");
 const window = @import("components/window.zig");
 const TextField = @import("components/text_field.zig").TextField;
@@ -535,8 +536,7 @@ fn drawLines(ui: *Ui, io: std.Io, area: Rect, self: *SettingsDialog, context: Co
                 const dot = toggle(rect);
                 const hovered = ui.over(rect);
                 if (hovered) paint.rounded(rect, theme.radius.control, theme.color.raised);
-                const middle = paint.middleOf(dot);
-                paint.circle(middle.x, middle.y, metrics.dot / 2, if (on) theme.color.meter else theme.color.hover);
+                mute.draw(dot, on);
                 const words: Rect = .{ .x = dot.x + dot.width + theme.space.s, .y = rect.y, .width = padded.x + padded.width - dot.x - dot.width - theme.space.s, .height = rect.height };
                 const name = if (line == .input) shownDevice(&buffer, inputs.names[line.input]) else "Every device, also ones plugged in later";
                 ui.fonts.drawIn(.body, name, words, if (on) theme.color.text else theme.color.soft, .left);

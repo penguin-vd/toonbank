@@ -22,6 +22,7 @@ pub const workers = @import("engine/workers.zig");
 pub const Workers = workers.Workers;
 pub const project = @import("model/project.zig");
 pub const notes = @import("model/notes.zig");
+pub const clips = @import("model/clips.zig");
 pub const offline = @import("backend/offline.zig");
 pub const render_file = @import("backend/render_file.zig");
 pub const vst3 = @import("plugin/vst3.zig");
@@ -50,6 +51,7 @@ test {
     _ = effect;
     _ = project;
     _ = notes;
+    _ = clips;
     _ = offline;
     _ = render_file;
     _ = vst3;

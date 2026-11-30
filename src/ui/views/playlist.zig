@@ -1,5 +1,7 @@
-//! The playlist: patterns placed as clips on tracks. Left click places, moves and stretches;
-//! right click erases; double click opens the clip's pattern in the piano roll.
+//! The playlist: patterns placed as clips on named tracks, with the piano roll's tools. Draw
+//! places the current pattern and moves clips, paint places a row of it, select boxes clips in,
+//! slice cuts them, erase and mute stroke over them. Right click erases with any tool; double
+//! click opens the clip's pattern in the piano roll.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -7,24 +9,103 @@ const core = @import("core");
 const theme = @import("../theme.zig");
 const paint = @import("../paint.zig");
 const text = @import("../text.zig");
+const icons = @import("../icons.zig");
+const button = @import("../components/button.zig");
+const dropdown = @import("../components/dropdown.zig");
+const mute = @import("../components/mute.zig");
 const window = @import("../components/window.zig");
 const snap = @import("../components/snap.zig");
+const TextField = @import("../components/text_field.zig").TextField;
+const Tool = @import("piano.zig").Tool;
 const App = @import("../app.zig").App;
 
 const Rect = rl.Rectangle;
 const Clip = core.project.Clip;
-const Pattern = core.project.Pattern;
+const edits = core.clips;
 const ppq = core.time.ppq;
 const bar_ticks = core.time.bar_ticks;
 const step_ticks = core.graph.step_ticks;
 const max_tracks = core.project.max_tracks;
 const max_ticks = core.project.max_song_bars * bar_ticks;
 const metrics = theme.playlist;
+const snaps = snap.settings;
+/// The piano roll's tools but play, which plays a channel's notes.
+const tools = std.enums.values(Tool)[0 .. std.enums.values(Tool).len - 1];
 
-pub const snaps = [_]snap.Setting{
-    .{ .label = "Bar", .ticks = bar_ticks },
-    .{ .label = "Beat", .ticks = ppq },
-    .{ .label = "Step", .ticks = step_ticks },
+/// The edit menu, in order.
+pub const EditItem = enum {
+    cut,
+    copy,
+    paste,
+    duplicate,
+    select_all,
+    delete,
+    // On the selected clips.
+    make_unique,
+    fit,
+    select_pattern,
+    // At the playhead.
+    insert_bar,
+    remove_bar,
+
+    fn label(self: EditItem) []const u8 {
+        return switch (self) {
+            .cut => "Cut",
+            .copy => "Copy",
+            .paste => "Paste",
+            .duplicate => "Duplicate",
+            .select_all => "Select all",
+            .delete => "Delete",
+            .make_unique => "Make unique",
+            .fit => "Fit to its pattern",
+            .select_pattern => "Select the pattern's clips",
+            .insert_bar => "Insert a bar at the playhead",
+            .remove_bar => "Remove the bar at the playhead",
+        };
+    }
+
+    fn keys(self: EditItem) [:0]const u8 {
+        return switch (self) {
+            .cut => "Ctrl+X",
+            .copy => "Ctrl+C",
+            .paste => "Ctrl+V",
+            .duplicate => "Ctrl+B",
+            .select_all => "Ctrl+A",
+            .delete => "Del",
+            else => "",
+        };
+    }
+};
+
+/// The title bar's controls, pure so the probe can click them.
+pub const Bar = struct {
+    /// What the pencil places: the current pattern.
+    brush: Rect,
+    tools: [tools.len]Rect,
+    edit: Rect,
+
+    pub fn init(rect: Rect) Bar {
+        const title = theme.widget.title_height;
+        const brush: Rect = .{
+            .x = rect.x + theme.widget.title_pad + theme.widget.title_width,
+            .y = rect.y + (title - theme.dropdown.height) / 2,
+            .width = metrics.brush_width,
+            .height = theme.dropdown.height,
+        };
+        var bar: Bar = .{ .brush = brush, .tools = undefined, .edit = undefined };
+        var x = brush.x + brush.width + theme.space.m;
+        for (&bar.tools) |*area| {
+            area.* = .{ .x = x, .y = rect.y + (title - theme.piano.tool) / 2, .width = theme.piano.tool, .height = theme.piano.tool };
+            x += theme.piano.tool + theme.piano.tool_gap;
+        }
+        bar.edit = .{ .x = x - theme.piano.tool_gap + theme.space.s, .y = brush.y, .width = theme.piano.edit_width, .height = theme.dropdown.height };
+        return bar;
+    }
+
+    /// The brush, tools and Edit, from end to end: the rest of the title bar moves the widget.
+    pub fn controls(self: Bar) Rect {
+        return .{ .x = self.brush.x, .y = self.brush.y, .width = self.edit.x + self.edit.width - self.brush.x, .height = self.brush.height };
+    }
 };
 
 /// The widget's fixed parts, pure so the probe can click them.
@@ -61,11 +142,21 @@ pub const Layout = struct {
     }
 };
 
-const Drag = struct {
-    kind: enum { move, resize },
-    clip: usize,
-    /// How far into the clip it was grabbed, in ticks.
-    offset: f64 = 0,
+const Drag = union(enum) {
+    /// The grabbed clip, and the selection with it if it is selected.
+    move: struct {
+        clip: usize,
+        group: bool,
+        /// How far into the clip it was grabbed, in ticks.
+        offset: f64,
+    },
+    resize: struct { clip: usize, group: bool },
+    /// A row of the current pattern, painted on from `next`.
+    paint: struct { next: u32, track: u8 },
+    /// A selection box; with `add`, it only adds to the selection.
+    box: struct { from: rl.Vector2, add: bool },
+    /// What the stroke passes is erased, muted or unmuted.
+    stroke: enum { erase, mute, unmute },
 };
 
 pub const Playlist = struct {
@@ -73,8 +164,23 @@ pub const Playlist = struct {
     scroll_y: f32 = 0,
     patterns_scroll: f32 = 0,
     bar_width: f32 = metrics.bar_width,
-    snap_index: usize = 0,
+    /// The dock's snap, taken at the start of each frame.
+    snap_index: usize = snap.default,
+    tool: Tool = .draw,
     drag: ?Drag = null,
+    clipboard: std.ArrayList(Clip) = .empty,
+    /// The track whose name is being typed, in `name`.
+    naming: ?u8 = null,
+    name: TextField = .{ .icon = false },
+
+    pub fn deinit(self: *Playlist, gpa: std.mem.Allocator) void {
+        self.clipboard.deinit(gpa);
+    }
+
+    /// For another project: forgets the view, keeps the tool and the clipboard.
+    pub fn reset(self: *Playlist) void {
+        self.* = .{ .tool = self.tool, .clipboard = self.clipboard };
+    }
 
     pub fn tickAt(self: *const Playlist, lanes: Rect, x: f32) f64 {
         return @max(0, (x - lanes.x + self.scroll_x) / self.bar_width * bar_ticks);
@@ -93,6 +199,13 @@ pub const Playlist = struct {
         };
     }
 
+    /// A track's header: its mute light and its name.
+    pub fn header(self: *const Playlist, layout: Layout, track: usize) struct { light: Rect, name: Rect } {
+        const row = self.trackRect(layout.lanes, track);
+        const light: Rect = .{ .x = layout.headers.x, .y = row.y, .width = metrics.light_width, .height = row.height };
+        return .{ .light = light, .name = .{ .x = light.x + light.width, .y = row.y + metrics.clip_inset, .width = layout.headers.width - light.width - theme.space.s, .height = row.height - 2 * metrics.clip_inset } };
+    }
+
     pub fn clipRect(self: *const Playlist, lanes: Rect, clip: Clip) Rect {
         const row = self.trackRect(lanes, clip.track);
         const x = self.xOf(lanes, @floatFromInt(clip.start));
@@ -109,11 +222,16 @@ pub const Playlist = struct {
         return @intFromFloat(std.math.clamp(row, 0, max_tracks - 1));
     }
 
+    fn step(self: *const Playlist) u32 {
+        return snaps[self.snap_index].ticks;
+    }
+
     pub fn frame(self: *Playlist, app: *App, rect: Rect) void {
-        const ui = &app.ui;
         const layout: Layout = .init(window.content(rect));
-        if (snap.button(ui, window.controls(rect), .playlist_snap, &snaps, self.snap_index, app.dropdownOpen(.playlist_snap))) |list| app.openDropdown(list);
-        if (app.takePick(.playlist_snap)) |n| self.snap_index = n;
+        self.snap_index = app.snap;
+        if (app.takePick(.playlist_edit)) |n| self.editItem(app, @fromBackingInt(@intCast(n)));
+        if (app.takePick(.playlist_brush)) |n| app.selectPattern(n);
+        self.titleBar(app, rect);
 
         self.scrolling(app, layout);
         self.patternList(app, layout);
@@ -121,6 +239,122 @@ pub const Playlist = struct {
         self.tracks(app, layout);
         self.edit(app, layout);
         self.draw(app, layout);
+    }
+
+    /// The brush, the tools and the edit menu.
+    fn titleBar(self: *Playlist, app: *App, rect: Rect) void {
+        const ui = &app.ui;
+        const bar: Bar = .init(rect);
+        const project = app.project;
+        var buffer: [24]u8 = undefined;
+        const name = text.format(&buffer, "Pattern {d}", .{project.current + 1});
+        if (dropdown.frame(ui, bar.brush, "", name, theme.patternColor(project.current), app.dropdownOpen(.playlist_brush))) {
+            var list: dropdown.List = .{ .owner = .playlist_brush, .anchor = bar.brush, .current = project.current };
+            for (0..@min(project.patterns.items.len, dropdown.max_items)) |k| {
+                var label: [24]u8 = undefined;
+                list.add(text.format(&label, "Pattern {d}", .{k + 1}), .{ .dot = theme.patternColor(k) });
+            }
+            app.openDropdown(list);
+        }
+        if (ui.over(bar.brush)) ui.tooltip("What the pencil places", .{});
+        for (tools, bar.tools) |tool, area| {
+            if (button.icon(ui, area, if (tool == self.tool) .accent else .ghost, tool.icon(), theme.piano.tool_icon)) self.tool = tool;
+            if (ui.over(area)) ui.tooltip("{s} ({c})", .{ tool.name(), std.ascii.toUpper(tool.key()) });
+        }
+        if (dropdown.frame(ui, bar.edit, "", "Edit", null, app.dropdownOpen(.playlist_edit))) {
+            const clips = project.clips.items;
+            const selection = edits.anySelected(clips);
+            var list: dropdown.List = .{ .owner = .playlist_edit, .anchor = bar.edit, .width = theme.dropdown.widest };
+            for (std.enums.values(EditItem)) |item| list.add(item.label(), .{
+                .hint = item.keys(),
+                .divided = item == .make_unique or item == .insert_bar,
+                .enabled = switch (item) {
+                    .cut, .copy, .duplicate, .delete, .make_unique, .fit => selection,
+                    .paste => self.clipboard.items.len > 0,
+                    .select_all, .remove_bar => clips.len > 0,
+                    .select_pattern, .insert_bar => true,
+                },
+            });
+            app.openDropdown(list);
+        }
+    }
+
+    /// The tools' letters, Escape to deselect, Delete, and the arrows to move the selection
+    /// (with Shift, by bars).
+    pub fn keyboard(self: *Playlist, app: *App) void {
+        const in = app.ui.input;
+        if (!in.ctrl and !in.alt) for (in.characters()) |c| for (tools) |tool| {
+            if (c == tool.key() or c == std.ascii.toUpper(tool.key())) self.tool = tool;
+        };
+        if (self.drag != null) return;
+        const clips = app.project.clips.items;
+        if (in.escape) edits.selectAll(clips, false);
+        if (in.delete) self.editItem(app, .delete);
+        const arrow = in.arrow orelse return;
+        const along: i64 = if (in.shift) bar_ticks else self.step();
+        if (switch (arrow) {
+            .left => shift(clips, -along, 0),
+            .right => shift(clips, along, 0),
+            .up => shift(clips, 0, -1),
+            .down => shift(clips, 0, 1),
+        }) app.dirty = true;
+    }
+
+    /// The editing shortcuts with Ctrl.
+    pub fn command(self: *Playlist, app: *App, which: @import("../input.zig").Command) void {
+        self.editItem(app, switch (which) {
+            .select_all => .select_all,
+            .cut => .cut,
+            .copy => .copy,
+            .paste => .paste,
+            .duplicate => .duplicate,
+            else => return,
+        });
+    }
+
+    pub fn editItem(self: *Playlist, app: *App, item: EditItem) void {
+        self.drag = null;
+        const project = app.project;
+        const clips = project.clips.items;
+        // At the playhead's bar.
+        const at = @as(u32, @intFromFloat(@max(0, app.tick))) / bar_ticks * bar_ticks;
+        const changed = switch (item) {
+            .select_all => blk: {
+                edits.selectAll(clips, true);
+                break :blk false;
+            },
+            .select_pattern => blk: {
+                edits.selectPattern(clips, @intCast(project.current));
+                break :blk false;
+            },
+            .copy, .cut => blk: {
+                const count = edits.copy(app.gpa, &self.clipboard, clips) catch |err| {
+                    app.fail("Can't copy: {s}", .{@errorName(err)});
+                    break :blk false;
+                };
+                break :blk item == .cut and count > 0 and edits.deleteSelected(project);
+            },
+            .paste => edits.paste(project, self.clipboard.items) catch |err| blk: {
+                app.fail("Can't paste: {s}", .{@errorName(err)});
+                break :blk false;
+            },
+            .duplicate => edits.duplicate(project) catch |err| blk: {
+                app.fail("Can't duplicate: {s}", .{@errorName(err)});
+                break :blk false;
+            },
+            .delete => edits.deleteSelected(project),
+            .make_unique => edits.makeUnique(project) catch |err| blk: {
+                app.fail("Can't make a pattern: {s}", .{@errorName(err)});
+                break :blk false;
+            },
+            .fit => edits.fit(project),
+            .insert_bar => edits.insertBar(project, at) catch |err| blk: {
+                app.fail("Can't insert a bar: {s}", .{@errorName(err)});
+                break :blk false;
+            },
+            .remove_bar => edits.removeBar(project, at),
+        };
+        if (changed) app.dirty = true;
     }
 
     /// The wheel scrolls tracks; with Shift, time; with Ctrl it zooms around the mouse.
@@ -153,27 +387,34 @@ pub const Playlist = struct {
         self.scroll_x = std.math.clamp(self.scroll_x, 0, @max(0, longest - layout.lanes.width));
     }
 
+    /// The patterns, each with its colour and how many clips play it. A click makes it the
+    /// current one, what the pencil places; a double click opens it in the piano roll.
     fn patternList(self: *Playlist, app: *App, layout: Layout) void {
         const ui = &app.ui;
         ui.pushClip(layout.patterns);
         defer ui.popClip();
         for (0..app.project.patterns.items.len) |i| {
             const row = layout.pattern(i, self.patterns_scroll);
-            if (ui.pressed(row)) app.selectPattern(i);
-            if (i == app.project.current) {
+            if (row.y > layout.patterns.y + layout.patterns.height or row.y + row.height < layout.patterns.y) continue;
+            if (ui.pressed(row)) {
+                app.selectPattern(i);
+                if (ui.doubleClick(.{ .kind = .track, .index = @intCast(i + max_tracks) })) app.openPiano(null);
+            }
+            const current = i == app.project.current;
+            if (current) {
                 paint.rounded(row, theme.radius.control, theme.color.raised);
             } else if (ui.over(row)) {
                 paint.rounded(row, theme.radius.control, theme.color.hover);
             }
-            const dot = metrics.dot / 2.0;
-            paint.circle(row.x + theme.space.s + dot, row.y + row.height / 2, dot, theme.patternColor(i));
+            const square = metrics.swatch;
+            paint.rounded(.{ .x = row.x + theme.space.s, .y = row.y + (row.height - square) / 2, .width = square, .height = square }, theme.radius.small, theme.patternColor(i));
+            const inner: Rect = .{ .x = row.x + 2 * theme.space.s + square, .y = row.y, .width = row.width - 3 * theme.space.s - square, .height = row.height };
             var buffer: [32]u8 = undefined;
-            ui.fonts.drawIn(.body, text.format(&buffer, "Pattern {d}", .{i + 1}), .{
-                .x = row.x + 2 * theme.space.s + metrics.dot,
-                .y = row.y,
-                .width = row.width - 3 * theme.space.s - metrics.dot,
-                .height = row.height,
-            }, theme.color.text, .left);
+            ui.fonts.drawIn(if (current) .strong else .body, text.format(&buffer, "Pattern {d}", .{i + 1}), inner, if (current) theme.color.text else theme.color.soft, .left);
+            var uses: usize = 0;
+            for (app.project.clips.items) |clip| uses += @intFromBool(clip.pattern == i);
+            if (uses > 0) ui.fonts.drawIn(.label, text.format(&buffer, "{d}\u{d7}", .{uses}), inner, theme.color.soft, .right);
+            if (ui.over(row)) ui.tooltip("Click: the pencil places it. Double-click: its notes", .{});
         }
     }
 
@@ -187,7 +428,7 @@ pub const Playlist = struct {
         }
         if (ui.active.kind != .ruler or !ui.input.left_down) return;
         const last = app.project.songLength() - 1;
-        const tick = @min(snap.floor(self.tickAt(layout.lanes, ui.input.mouse.x), snaps[self.snap_index].ticks), last);
+        const tick = @min(snap.floor(self.tickAt(layout.lanes, ui.input.mouse.x), self.step()), last);
         // Only when it moves: holding still mustn't pin the playhead while playing.
         if (@as(f64, @floatFromInt(tick)) != ui.grab_value) {
             ui.grab_value = @floatFromInt(tick);
@@ -195,29 +436,42 @@ pub const Playlist = struct {
         }
     }
 
+    /// The tracks' headers: a light that mutes, and a name a double click changes.
     fn tracks(self: *Playlist, app: *App, layout: Layout) void {
         const ui = &app.ui;
         ui.pushClip(layout.headers);
         defer ui.popClip();
+        if (self.naming) |track| if (!ui.focus.eql(.{ .kind = .track, .index = track })) {
+            self.naming = null;
+        };
         for (0..max_tracks) |track| {
-            const row = self.trackRect(layout.lanes, track);
-            if (row.y + row.height < layout.headers.y or row.y > layout.headers.y + layout.headers.height) continue;
-            const area: Rect = .{ .x = layout.headers.x, .y = row.y, .width = layout.headers.width, .height = row.height };
+            const parts = self.header(layout, track);
+            if (parts.light.y + parts.light.height < layout.headers.y or parts.light.y > layout.headers.y + layout.headers.height) continue;
             const muted = &app.project.muted_tracks[track];
-            if (ui.pressed(area)) {
+            if (mute.light(ui, parts.light, !muted.*)) {
                 muted.* = !muted.*;
                 app.dirty = true;
             }
-            if (ui.over(area)) ui.tooltip("Track {d}: click to {s}", .{ track + 1, if (muted.*) "unmute" else "mute" });
-            const dot = metrics.dot / 2.0;
-            paint.circle(area.x + dot + 1, area.y + area.height / 2, dot - 1, if (muted.*) theme.color.hover else theme.color.meter);
-            var buffer: [24]u8 = undefined;
-            ui.fonts.drawIn(.body, text.format(&buffer, "Track {d}", .{track + 1}), .{
-                .x = area.x + metrics.dot + theme.space.s,
-                .y = area.y,
-                .width = area.width - metrics.dot - theme.space.s,
-                .height = area.height,
-            }, if (muted.*) theme.color.hover else theme.color.soft, .left);
+            const name = &app.project.track_names[track];
+            if (ui.over(parts.light)) ui.tooltip("Click to {s}", .{if (muted.*) "unmute" else "mute"});
+            if (self.naming != null and self.naming.? == track) {
+                const id: @import("../ui.zig").Id = .{ .kind = .track, .index = @intCast(track) };
+                if (self.name.frame(ui, id, parts.name, "Track name")) {
+                    name.set(self.name.text());
+                    app.touch();
+                }
+                continue;
+            }
+            if (ui.pressed(parts.name) and ui.doubleClick(.{ .kind = .track, .index = @intCast(track) })) {
+                self.naming = @intCast(track);
+                self.name.set(name.get());
+                ui.focus = .{ .kind = .track, .index = @intCast(track) };
+            }
+            if (ui.over(parts.name)) ui.tooltip("Double-click to name it", .{});
+            var buffer: [32]u8 = undefined;
+            const shown = if (name.len > 0) name.get() else text.format(&buffer, "Track {d}", .{track + 1});
+            const color = if (muted.*) theme.color.hover else if (name.len > 0) theme.color.text else theme.color.soft;
+            ui.fonts.drawIn(.body, shown, paint.inset(parts.name, theme.space.xs), color, .left);
         }
     }
 
@@ -225,72 +479,164 @@ pub const Playlist = struct {
         const ui = &app.ui;
         const lanes = layout.lanes;
         const mouse = ui.input.mouse;
-        const step = snaps[self.snap_index].ticks;
         const project = app.project;
+        const grid = self.step();
 
-        if (!ui.input.left_down) self.drag = null;
+        if (!ui.input.left_down and !ui.input.right_down) {
+            if (self.drag) |drag| if (drag == .box) self.selectBox(app, lanes, drag.box.from, drag.box.add);
+            self.drag = null;
+        }
+
+        // Right click erases with any tool.
+        if (ui.input.right_pressed and ui.over(lanes)) {
+            self.drag = .{ .stroke = .erase };
+            ui.active = .{ .kind = .clip };
+        }
 
         if (ui.pressed(lanes)) {
             const tick = self.tickAt(lanes, mouse.x);
-            if (self.clipAt(app, lanes, mouse)) |i| {
-                const clip = project.clips.items[i];
-                app.selectPattern(clip.pattern);
+            const hit = self.clipAt(app, lanes, mouse);
+            if (hit) |i| {
+                app.selectPattern(project.clips.items[i].pattern);
                 if (ui.doubleClick(.{ .kind = .clip, .index = @intCast(i) })) {
                     app.openPiano(null);
                     return;
                 }
-                const area = self.clipRect(lanes, clip);
-                const edge = @min(metrics.resize_edge, area.width / 2);
-                self.drag = if (mouse.x >= area.x + area.width - edge)
-                    .{ .kind = .resize, .clip = i }
-                else
-                    .{ .kind = .move, .clip = i, .offset = tick - @as(f64, @floatFromInt(clip.start)) };
-                ui.active = .{ .kind = .clip };
-            } else {
-                const length = project.currentPattern().length();
-                const start = @min(snap.floor(tick, step), max_ticks - length);
-                const clip: Clip = .{
-                    .pattern = @intCast(project.current),
-                    .track = self.trackAt(lanes, mouse.y),
-                    .start = start,
-                    .length = length,
-                };
-                if (project.addClip(clip)) |i| {
-                    app.dirty = true;
-                    // A double click here opens the piano roll, as on any clip.
-                    _ = ui.doubleClick(.{ .kind = .clip, .index = @intCast(i) });
-                    self.drag = .{ .kind = .move, .clip = i, .offset = tick - @as(f64, @floatFromInt(start)) };
-                    ui.active = .{ .kind = .clip };
-                } else |err| app.fail("Can't add a clip: {s}", .{@errorName(err)});
+            }
+            ui.active = .{ .kind = .clip };
+            switch (self.tool) {
+                .draw, .paint, .select => if (hit) |i| self.grab(app, lanes, i, tick) else switch (self.tool) {
+                    .select => {
+                        if (!ui.input.shift) edits.selectAll(project.clips.items, false);
+                        self.drag = .{ .box = .{ .from = mouse, .add = ui.input.shift } };
+                    },
+                    else => {
+                        edits.selectAll(project.clips.items, false);
+                        const placed = self.place(app, lanes, tick, mouse.y) orelse return;
+                        const clip = project.clips.items[placed];
+                        self.drag = if (self.tool == .paint)
+                            .{ .paint = .{ .next = clip.end(), .track = clip.track } }
+                        else
+                            .{ .move = .{ .clip = placed, .group = false, .offset = tick - @as(f64, @floatFromInt(clip.start)) } };
+                    },
+                },
+                .slice => if (hit) |i| {
+                    const clip = project.clips.items[i];
+                    const at = snap.round(tick, grid);
+                    if (edits.slice(project, clip.track, at) catch false) app.dirty = true;
+                },
+                .erase => self.drag = .{ .stroke = .erase },
+                .mute => self.drag = .{ .stroke = if (hit) |i| (if (project.clips.items[i].muted) .unmute else .mute) else .mute },
+                // Only the piano roll's.
+                .play => {},
             }
         }
 
-        if (self.drag) |drag| if (ui.active.kind == .clip and drag.clip < project.clips.items.len) {
-            const clip = &project.clips.items[drag.clip];
-            const before = clip.*;
-            const tick = self.tickAt(lanes, mouse.x);
-            switch (drag.kind) {
-                .move => {
-                    const wanted = tick - drag.offset;
-                    const moved = @abs(wanted - @as(f64, @floatFromInt(clip.start)));
-                    if (moved >= @as(f64, @floatFromInt(step)) / 2) clip.start = @min(snap.round(wanted, step), max_ticks - clip.length);
-                    clip.track = self.trackAt(lanes, mouse.y);
-                },
-                .resize => clip.length = std.math.clamp(snap.round(tick, step) -| clip.start, step, max_ticks - clip.start),
-            }
-            if (!std.meta.eql(before, clip.*)) app.dirty = true;
-        };
+        const drag = self.drag orelse return;
+        if (ui.active.kind != .clip) return;
+        const tick = self.tickAt(lanes, mouse.x);
+        switch (drag) {
+            .move => |move| if (move.clip < project.clips.items.len) {
+                const clip = project.clips.items[move.clip];
+                const wanted = tick - move.offset;
+                var ticks: i64 = 0;
+                if (@abs(wanted - @as(f64, @floatFromInt(clip.start))) >= @as(f64, @floatFromInt(grid)) / 2) {
+                    ticks = @as(i64, snap.round(@max(0, wanted), grid)) - clip.start;
+                }
+                const tracks_moved = @as(i32, self.trackAt(lanes, mouse.y)) - clip.track;
+                const moved = if (move.group)
+                    shift(project.clips.items, ticks, tracks_moved)
+                else
+                    shiftOne(&project.clips.items[move.clip], ticks, tracks_moved);
+                if (moved) app.dirty = true;
+            },
+            .resize => |resize| if (resize.clip < project.clips.items.len) {
+                const clip = &project.clips.items[resize.clip];
+                const length = std.math.clamp(snap.round(tick, grid) -| clip.start, grid, max_ticks - clip.start);
+                const by = @as(i64, length) - clip.length;
+                if (by != 0) {
+                    for (project.clips.items, 0..) |*other, k| {
+                        if (k != resize.clip and !(resize.group and other.selected)) continue;
+                        const grown = std.math.clamp(@as(i64, other.length) + by, grid, max_ticks - other.start);
+                        other.length = @intCast(grown);
+                    }
+                    app.dirty = true;
+                }
+            },
+            .paint => |row| {
+                const length = project.currentPattern().length();
+                var next = row.next;
+                while (@as(f64, @floatFromInt(next)) <= tick and next + length <= max_ticks) : (next += length) {
+                    _ = project.addClip(.{ .pattern = @intCast(project.current), .track = row.track, .start = next, .length = length }) catch break;
+                    app.dirty = true;
+                }
+                self.drag = .{ .paint = .{ .next = next, .track = row.track } };
+            },
+            .box => {},
+            .stroke => |stroke| {
+                var i = project.clips.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const clip = &project.clips.items[i];
+                    if (!ui.stroked(paint.intersect(lanes, self.clipRect(lanes, clip.*)))) continue;
+                    switch (stroke) {
+                        .erase => project.removeClip(i),
+                        .mute, .unmute => {
+                            if (clip.muted == (stroke == .mute)) continue;
+                            clip.muted = stroke == .mute;
+                        },
+                    }
+                    app.dirty = true;
+                }
+            },
+        }
+    }
 
-        if (ui.input.right_pressed and ui.over(lanes)) ui.active = .{ .kind = .erase };
-        if (ui.active.kind == .erase and ui.input.right_down) {
-            var i = project.clips.items.len;
-            while (i > 0) {
-                i -= 1;
-                if (!ui.stroked(paint.intersect(lanes, self.clipRect(lanes, project.clips.items[i])))) continue;
-                project.removeClip(i);
-                self.drag = null;
-                app.dirty = true;
-            }
+    /// A press on clip `i`: its right edge stretches it, the rest moves it; the selection goes
+    /// with it if it is part of it.
+    fn grab(self: *Playlist, app: *App, lanes: Rect, i: usize, tick: f64) void {
+        const ui = &app.ui;
+        const clips = app.project.clips.items;
+        if (!clips[i].selected) {
+            if (!ui.input.shift) edits.selectAll(clips, false);
+            if (self.tool == .select or ui.input.shift) clips[i].selected = true;
+        }
+        const clip = clips[i];
+        const area = self.clipRect(lanes, clip);
+        const edge = @min(metrics.resize_edge, area.width / 2);
+        self.drag = if (ui.input.mouse.x >= area.x + area.width - edge)
+            .{ .resize = .{ .clip = i, .group = clip.selected } }
+        else
+            .{ .move = .{ .clip = i, .group = clip.selected, .offset = tick - @as(f64, @floatFromInt(clip.start)) } };
+    }
+
+    /// Places the current pattern at `tick` on the snap, on the track at `y`. Returns its index.
+    fn place(self: *Playlist, app: *App, lanes: Rect, tick: f64, y: f32) ?usize {
+        const project = app.project;
+        const length = project.currentPattern().length();
+        const clip: Clip = .{
+            .pattern = @intCast(project.current),
+            .track = self.trackAt(lanes, y),
+            .start = @min(snap.floor(tick, self.step()), max_ticks - length),
+            .length = length,
+        };
+        const i = project.addClip(clip) catch |err| {
+            app.fail("Can't add a clip: {s}", .{@errorName(err)});
+            return null;
+        };
+        app.dirty = true;
+        // A double click here opens the piano roll, as on any clip.
+        _ = app.ui.doubleClick(.{ .kind = .clip, .index = @intCast(i) });
+        return i;
+    }
+
+    /// Selects what the box from `from` to the mouse touches; without `add`, only that.
+    fn selectBox(self: *const Playlist, app: *App, lanes: Rect, from: rl.Vector2, add: bool) void {
+        const box = boxRect(from, app.ui.input.mouse);
+        for (app.project.clips.items) |*clip| {
+            const touched = paint.intersect(box, self.clipRect(lanes, clip.*));
+            const in = touched.width > 0 and touched.height > 0;
+            if (in) clip.selected = true else if (!add) clip.selected = false;
         }
     }
 
@@ -309,19 +655,25 @@ pub const Playlist = struct {
         const lanes = layout.lanes;
         const right = lanes.x + lanes.width;
 
-        // Bar numbers, and the grid beneath the clips.
+        // Every other group of four bars a shade lighter; bar numbers, and the grid.
         const grid: Rect = .{ .x = lanes.x, .y = layout.ruler.y, .width = lanes.width, .height = lanes.y + lanes.height - layout.ruler.y };
         ui.pushClip(grid);
         const every: u32 = if (self.bar_width >= metrics.numbered_min) 1 else 4;
+        const beats = self.bar_width >= metrics.beats_min;
         var bar: u32 = @intFromFloat(self.tickAt(lanes, lanes.x) / bar_ticks);
         while (true) : (bar += 1) {
             const x = @round(self.xOf(lanes, @floatFromInt(bar * bar_ticks)));
             if (x > right) break;
-            const color = if (bar % 4 == 0) theme.color.hover else paint.faded(theme.color.line, theme.opacity.faint);
-            paint.fill(.{ .x = x, .y = lanes.y, .width = 1, .height = lanes.height }, color);
+            if ((bar / 4) % 2 == 1) paint.fill(.{ .x = x, .y = lanes.y, .width = self.bar_width, .height = lanes.height }, paint.faded(theme.color.text, theme.opacity.lane));
+            if (beats) for (1..4) |b| {
+                const at = @round(x + self.bar_width * @as(f32, @floatFromInt(b)) / 4);
+                paint.fill(.{ .x = at, .y = lanes.y, .width = 1, .height = lanes.height }, paint.faded(theme.color.line, theme.opacity.faint));
+            };
+            const strong = bar % 4 == 0;
+            paint.fill(.{ .x = x, .y = lanes.y, .width = 1, .height = lanes.height }, if (strong) theme.color.hover else theme.color.line);
             if (bar % every != 0) continue;
             var buffer: [12]u8 = undefined;
-            ui.fonts.draw(.caption, text.format(&buffer, "{d}", .{bar + 1}), x + theme.space.xs, layout.ruler.y + theme.space.xs, theme.color.soft);
+            ui.fonts.draw(if (strong) .strong else .caption, text.format(&buffer, "{d}", .{bar + 1}), x + theme.space.xs, layout.ruler.y + theme.space.xs, if (strong) theme.color.text else theme.color.soft);
         }
         ui.popClip();
 
@@ -331,6 +683,11 @@ pub const Playlist = struct {
             paint.fill(.{ .x = lanes.x, .y = row.y, .width = lanes.width, .height = 1 }, theme.color.line);
         }
         for (app.project.clips.items) |clip| self.drawClip(app, lanes, clip);
+        if (self.drag) |drag| if (drag == .box) {
+            const box = boxRect(drag.box.from, ui.input.mouse);
+            paint.fill(box, paint.faded(theme.color.accent, theme.opacity.box));
+            paint.outline(box, 0, 1, paint.faded(theme.color.accent, theme.opacity.box_edge));
+        };
         ui.popClip();
 
         if (app.project.mode != .song) return;
@@ -340,16 +697,19 @@ pub const Playlist = struct {
         paint.circle(x + metrics.playhead / 2.0, layout.ruler.y + theme.space.m, metrics.playhead_dot, theme.color.accent);
     }
 
+    /// A clip: tinted in its pattern's colour, its name and notes in the colour itself. A muted
+    /// one, or one on a muted track, fades; a selected one is ringed.
     fn drawClip(self: *const Playlist, app: *App, lanes: Rect, clip: Clip) void {
         const ui = &app.ui;
         const area = self.clipRect(lanes, clip);
         if (area.x > lanes.x + lanes.width or area.x + area.width < lanes.x) return;
         if (area.y > lanes.y + lanes.height or area.y + area.height < lanes.y) return;
-        const muted = app.project.muted_tracks[clip.track];
+        const quiet = clip.muted or app.project.muted_tracks[clip.track];
         var color = theme.patternColor(clip.pattern);
-        if (muted) color = paint.faded(color, theme.opacity.muted);
+        if (quiet) color = paint.faded(color, theme.opacity.muted);
         paint.rounded(area, theme.radius.small, theme.color.widget);
-        paint.rounded(area, theme.radius.small, paint.faded(color, theme.opacity.tint));
+        paint.rounded(area, theme.radius.small, paint.faded(color, if (quiet) theme.opacity.box else theme.opacity.tint));
+        if (clip.selected) paint.outline(area, theme.radius.small, metrics.selected_ring, theme.color.accent);
 
         ui.pushClip(area);
         defer ui.popClip();
@@ -360,6 +720,7 @@ pub const Playlist = struct {
             .width = area.width - theme.space.s,
             .height = metrics.clip_title,
         }, color, .left);
+        if (clip.muted) icons.draw(.mute, .{ .x = area.x + area.width - metrics.clip_title - theme.space.xs, .y = area.y + 1, .width = metrics.clip_title - 2, .height = metrics.clip_title - 2 }, color);
         const notes: Rect = .{
             .x = area.x,
             .y = area.y + metrics.clip_title + 2,
@@ -390,7 +751,8 @@ pub const Playlist = struct {
         const rows: f32 = @floatFromInt(@max(1, project.channels.items.len));
         const usable = area.height - metrics.note_weight;
 
-        var from = clip.start;
+        // A clip that begins inside its pattern starts its first pass before itself.
+        var from = @as(i64, clip.start) - clip.offset % length;
         while (from < clip.end()) : (from += length) {
             if (self.xOf(lanes, @floatFromInt(from)) > lanes.x + lanes.width) break;
             if (self.xOf(lanes, @floatFromInt(from + length)) < lanes.x) continue;
@@ -398,11 +760,13 @@ pub const Playlist = struct {
                 const step_y = area.y + @as(f32, @floatFromInt(row)) / rows * usable;
                 for (pattern.notes[channel.slot].items) |note| {
                     if (note.muted) continue;
+                    const at = from + note.tick;
+                    if (at < clip.start) continue;
                     if (note.one_shot) {
-                        self.dash(lanes, clip, from + note.tick, step_ticks / 2, step_y, color);
+                        self.dash(lanes, clip, @intCast(at), step_ticks / 2, step_y, color);
                     } else {
                         const y = area.y + (1 - @as(f32, @floatFromInt(note.key -| low)) / span) * usable;
-                        self.dash(lanes, clip, from + note.tick, note.length, y, color);
+                        self.dash(lanes, clip, @intCast(at), note.length, y, color);
                     }
                 }
             }
@@ -416,3 +780,32 @@ pub const Playlist = struct {
         paint.fill(.{ .x = x + 1, .y = @round(y), .width = @max(1, end - x - 2), .height = metrics.note_weight }, color);
     }
 };
+
+fn boxRect(a: rl.Vector2, b: rl.Vector2) Rect {
+    return .{ .x = @min(a.x, b.x), .y = @min(a.y, b.y), .width = @abs(a.x - b.x), .height = @abs(a.y - b.y) };
+}
+
+/// Moves the selection by `ticks` and `tracks`, as far as all of it can go.
+fn shift(clips: []Clip, ticks: i64, tracks: i32) bool {
+    var along = ticks;
+    var across = tracks;
+    for (clips) |clip| if (clip.selected) {
+        along = std.math.clamp(along, -@as(i64, clip.start), @as(i64, max_ticks - clip.end()));
+        across = std.math.clamp(across, -@as(i32, clip.track), @as(i32, max_tracks - 1 - clip.track));
+    };
+    if (along == 0 and across == 0) return false;
+    for (clips) |*clip| if (clip.selected) {
+        clip.start = @intCast(@as(i64, clip.start) + along);
+        clip.track = @intCast(@as(i32, clip.track) + across);
+    };
+    return true;
+}
+
+fn shiftOne(clip: *Clip, ticks: i64, tracks: i32) bool {
+    const along = std.math.clamp(ticks, -@as(i64, clip.start), @as(i64, max_ticks - clip.end()));
+    const across = std.math.clamp(tracks, -@as(i32, clip.track), @as(i32, max_tracks - 1 - clip.track));
+    if (along == 0 and across == 0) return false;
+    clip.start = @intCast(@as(i64, clip.start) + along);
+    clip.track = @intCast(@as(i32, clip.track) + across);
+    return true;
+}

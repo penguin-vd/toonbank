@@ -1,5 +1,7 @@
-//! The bar along the bottom, the "toonbank" itself: logo, tempo and position on the left,
-//! pattern and transport in the middle, the widget switches and output meters on the right.
+//! The bar along the bottom, the "toonbank" itself, in two groups. On the left, the song: the
+//! logo and the project's name, stop and play, tempo and position, what play plays (the song or
+//! a pattern, each a tile with a little picture of itself) and the snap. On the right, the app:
+//! the widget switches and the output meters.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -9,10 +11,14 @@ const paint = @import("paint.zig");
 const text = @import("text.zig");
 const icons = @import("icons.zig");
 const button = @import("components/button.zig");
+const dropdown = @import("components/dropdown.zig");
+const snap = @import("components/snap.zig");
 const logo = @import("components/logo.zig");
+const pattern_picture = @import("components/pattern_picture.zig");
 const Meter = @import("components/meter.zig").Meter;
 const desktop = @import("desktop.zig");
 const App = @import("app.zig").App;
+const Ui = @import("ui.zig").Ui;
 
 const Rect = rl.Rectangle;
 const Fonts = text.Fonts;
@@ -23,18 +29,18 @@ const switches = desktop.floating;
 /// Where everything in the dock is, from the window's size alone, so the probe can click it.
 pub const Layout = struct {
     area: Rect,
-    /// Whether there is room for the name beside the logo's icon.
+    /// Whether there is room for the project's name beside the logo, and for the song's picture.
     named: bool,
     logo: Rect,
-    tempo: Rect,
-    position: Rect,
-    previous: Rect,
-    pattern: Rect,
-    next: Rect,
-    add: Rect,
-    mode: Rect,
+    /// The logo and the name: opens the project menu.
+    project: Rect,
     stop: Rect,
     play: Rect,
+    tempo: Rect,
+    position: Rect,
+    song: Rect,
+    pattern: Rect,
+    snap: Rect,
     switches: [switches.len]Rect,
     meters: [2]Rect,
     status: Rect,
@@ -42,17 +48,6 @@ pub const Layout = struct {
     /// The switch that opens and closes `id`, a floating widget.
     pub fn switchOf(self: Layout, id: desktop.WindowId) Rect {
         return self.switches[std.mem.findScalar(desktop.WindowId, &switches, id).?];
-    }
-
-    /// What opens the project menu: the logo, and the name beside it when there is room.
-    pub fn project(self: Layout) Rect {
-        const width = if (self.named) metrics.logo_width else self.logo.width;
-        return .{
-            .x = self.logo.x - metrics.logo_pad,
-            .y = self.logo.y - metrics.logo_pad,
-            .width = width + metrics.logo_pad,
-            .height = self.logo.height + 2 * metrics.logo_pad,
-        };
     }
 
     pub fn init(width: f32, height: f32) Layout {
@@ -65,50 +60,36 @@ pub const Layout = struct {
         };
         const middle = area.y + area.height / 2;
         const row = struct {
-            fn f(x: f32, mid: f32, w: f32, h: f32) Rect {
-                return .{ .x = @round(x), .y = @round(mid - h / 2), .width = w, .height = h };
+            fn f(x: *f32, mid: f32, w: f32, h: f32, gap: f32) Rect {
+                const r: Rect = .{ .x = @round(x.*), .y = @round(mid - h / 2), .width = w, .height = h };
+                x.* += w + gap;
+                return r;
             }
         }.f;
 
-        const icon_size = metrics.stop;
-        const logo_area = row(area.x + metrics.pad, middle, icon_size, icon_size);
-        var tempo = row(logo_area.x + metrics.logo_width + metrics.group_gap, middle, metrics.tempo_width, metrics.play_height);
-        var position = row(tempo.x + tempo.width + metrics.group_gap, middle, metrics.position_width, metrics.play_height);
-
         const right_width = switches.len * metrics.toggle + metrics.group_gap + metrics.meter_width;
         const right = area.x + area.width - metrics.pad - right_width;
+        // In a narrow window the logo is its icon alone and the song's tile its name.
+        const left_width = metrics.project_width + metrics.stop + metrics.play_width + metrics.tempo_width +
+            metrics.position_width + metrics.song_width + metrics.pattern_width + metrics.snap_width +
+            2 * metrics.small_gap + 3 * metrics.group_gap + metrics.tile_gap;
+        const named = area.x + metrics.pad + left_width <= right - metrics.group_gap;
 
-        // The middle group sits in the centre of the window, unless a neighbour is in the way.
-        const gap = theme.space.s;
-        const middle_width = 3 * metrics.chevron + metrics.pattern_width + metrics.group_gap +
-            metrics.stop + gap + metrics.play_width + gap + metrics.mode_width;
-        const centred = (width - middle_width) / 2;
-        // In a narrow window the logo is its icon alone.
-        const full = position.x + position.width + metrics.group_gap;
-        const named = full + middle_width + metrics.group_gap <= right;
-        const shift: f32 = if (named) 0 else metrics.logo_width - metrics.stop;
-        tempo.x -= shift;
-        position.x -= shift;
-        const lowest = full - shift;
-        var x = @max(lowest, @min(centred, right - metrics.group_gap - middle_width));
-        const previous = row(x, middle, metrics.chevron, metrics.chevron);
-        x += metrics.chevron;
-        const pattern = row(x, middle, metrics.pattern_width, metrics.chevron);
-        x += metrics.pattern_width;
-        const next = row(x, middle, metrics.chevron, metrics.chevron);
-        x += metrics.chevron;
-        const add = row(x, middle, metrics.chevron, metrics.chevron);
-        x += metrics.chevron + metrics.group_gap;
-        const stop = row(x, middle, metrics.stop, metrics.stop);
-        x += metrics.stop + gap;
-        const play = row(x, middle, metrics.play_width, metrics.play_height);
-        x += metrics.play_width + gap;
-        const mode = row(x, middle, metrics.mode_width, metrics.play_height);
+        var x = area.x + metrics.pad;
+        const project_width: f32 = if (named) metrics.project_width else metrics.logo + 2 * metrics.project_pad;
+        const project = row(&x, middle, project_width, metrics.tile_height, metrics.small_gap);
+        const logo_area: Rect = .{ .x = project.x + metrics.project_pad, .y = @round(middle - metrics.logo / 2), .width = metrics.logo, .height = metrics.logo };
+        const stop = row(&x, middle, metrics.stop, metrics.stop, metrics.small_gap);
+        const play = row(&x, middle, metrics.play_width, metrics.stop, metrics.group_gap);
+        const tempo = row(&x, middle, metrics.tempo_width, metrics.tile_height, 0);
+        const position = row(&x, middle, metrics.position_width, metrics.tile_height, metrics.group_gap);
+        const song = row(&x, middle, if (named) metrics.song_width else metrics.song_narrow, metrics.tile_height, metrics.tile_gap);
+        const pattern = row(&x, middle, metrics.pattern_width, metrics.tile_height, metrics.group_gap);
+        const snap_area = row(&x, middle, metrics.snap_width, metrics.tile_height, 0);
 
         var toggles: [switches.len]Rect = undefined;
-        for (&toggles, 0..) |*toggle, i| {
-            toggle.* = row(right + @as(f32, @floatFromInt(i)) * metrics.toggle, middle, metrics.toggle, metrics.toggle);
-        }
+        var at = right;
+        for (&toggles) |*toggle| toggle.* = row(&at, middle, metrics.toggle, metrics.toggle_height, 0);
         const meter_x = right + switches.len * metrics.toggle + metrics.group_gap;
         const meter_h = metrics.meter_height;
         const first: Rect = .{ .x = meter_x, .y = middle - metrics.meter_rise, .width = metrics.meter_width, .height = meter_h };
@@ -120,15 +101,14 @@ pub const Layout = struct {
             .area = area,
             .named = named,
             .logo = logo_area,
-            .tempo = tempo,
-            .position = position,
-            .previous = previous,
-            .pattern = pattern,
-            .next = next,
-            .add = add,
-            .mode = mode,
+            .project = project,
             .stop = stop,
             .play = play,
+            .tempo = tempo,
+            .position = position,
+            .song = song,
+            .pattern = pattern,
+            .snap = snap_area,
             .switches = toggles,
             .meters = .{ first, second },
             .status = status,
@@ -146,6 +126,10 @@ pub const Dock = struct {
         const ui = &app.ui;
         projectButton(app, at);
 
+        if (button.icon(ui, at.stop, .raised, .stop, metrics.toggle_icon)) app.send(.stop);
+        if (button.icon(ui, at.play, if (app.playing) .accent else .raised, .play, metrics.toggle_icon)) app.togglePlay();
+        if (ui.over(at.play) or ui.over(at.stop)) ui.tooltip("Space: play or stop", .{});
+
         tempo(app, at.tempo);
         var buffer: [32]u8 = undefined;
         const total: u32 = @intFromFloat(@max(0, app.tick));
@@ -153,41 +137,43 @@ pub const Dock = struct {
         // Room for the widest digits, so the unit stays put while the position runs.
         number(app, at.position, text.format(&buffer, "{d}.{d}", .{ beat / 4 + 1, beat % 4 + 1 }), "0.0", "bar");
 
-        patterns(app, at);
-
-        if (button.icon(ui, at.stop, .raised, .stop, metrics.toggle_icon)) app.send(.stop);
-        if (button.icon(ui, at.play, if (app.playing) .accent else .raised, .play, metrics.toggle_icon)) app.togglePlay();
-        if (ui.over(at.play) or ui.over(at.stop)) ui.tooltip("Space: play or stop", .{});
-        modeSwitch(app, at.mode);
+        songTile(app, at);
+        patternTile(app, at);
+        snapButton(app, at.snap);
 
         for (switches, at.switches) |id, area| widgetSwitch(app, id, area);
         self.output(app, at);
     }
 
-    /// The logo, the project's name under it and a dot while it has unsaved changes. Clicking
+    /// The logo, the project's name beside it and a dot while it has unsaved changes. Clicking
     /// opens the project menu.
     fn projectButton(app: *App, at: Layout) void {
         const ui = &app.ui;
-        const area = at.project();
-        if (button.frame(ui, area, .ghost)) app.openMenu();
+        if (button.frame(ui, at.project, .ghost)) app.openMenu();
         logo.icon(at.logo);
-        var buffer: [160]u8 = undefined;
         const unsaved = app.unsaved();
-        const name = text.format(&buffer, "{s}{s}", .{ app.projectName(), if (unsaved) "  \u{2022}" else "" });
-        if (ui.over(area)) ui.tooltip("{s}{s}: project menu", .{ app.projectName(), if (unsaved) " (unsaved)" else "" });
+        if (ui.over(at.project)) ui.tooltip("{s}{s}: project menu", .{ app.projectName(), if (unsaved) " (unsaved)" else "" });
         if (!at.named) {
             // No room for the name: the dot alone still says there are changes.
             if (unsaved) paint.circle(at.logo.x + at.logo.width, at.logo.y, metrics.toggle_dot, theme.color.accent);
             return;
         }
         const x = at.logo.x + at.logo.width + metrics.logo_gap;
-        logo.wordmark(ui, x, at.logo.y + metrics.word_top);
-        ui.fonts.drawIn(.caption, name, .{
-            .x = x,
-            .y = at.logo.y + metrics.project_top,
-            .width = area.x + area.width - x,
-            .height = metrics.project_height,
-        }, if (unsaved) theme.color.text else theme.color.soft, .left);
+        const chevron = theme.dropdown.chevron;
+        const end = at.project.x + at.project.width - metrics.project_pad - chevron;
+        var room = end - x - theme.space.s;
+        if (unsaved) room -= metrics.toggle_dot + theme.space.s;
+        var buffer: [160]u8 = undefined;
+        const name = text.format(&buffer, "{s}", .{app.projectName()});
+        const shown = @min(room, ui.fonts.width(.strong, name));
+        const middle = at.project.y + at.project.height / 2;
+        ui.fonts.drawIn(.strong, name, .{ .x = x, .y = at.project.y, .width = shown, .height = at.project.height }, theme.color.text, .left);
+        var after = x + shown + theme.space.s;
+        if (unsaved) {
+            paint.circle(after + metrics.toggle_dot / 2.0, middle, metrics.toggle_dot / 2.0 + 0.5, theme.color.soft);
+            after += metrics.toggle_dot + theme.space.s;
+        }
+        icons.draw(.down, .{ .x = @min(after, end), .y = middle - chevron / 2, .width = chevron, .height = chevron }, theme.color.soft);
     }
 
     fn tempo(app: *App, area: Rect) void {
@@ -224,37 +210,130 @@ pub const Dock = struct {
         fonts.draw(.body, unit, x + width + metrics.unit_gap, baseline, theme.color.soft);
     }
 
-    fn patterns(app: *App, at: Layout) void {
+    /// A tile of what play can play: lit while it is what plays.
+    fn tile(ui: *Ui, area: Rect, lit: bool) bool {
+        return button.frame(ui, area, if (lit) .raised else .ghost);
+    }
+
+    /// The song: a little picture of the playlist. A click plays the song.
+    fn songTile(app: *App, at: Layout) void {
+        const ui = &app.ui;
+        const lit = app.project.mode == .song;
+        if (tile(ui, at.song, lit)) app.setMode(.song);
+        if (ui.over(at.song)) ui.tooltip("Play the song: the whole playlist", .{});
+        var x = at.song.x + metrics.tile_pad;
+        if (at.named) {
+            const area: Rect = .{ .x = x, .y = at.song.y + (at.song.height - metrics.picture_height) / 2, .width = metrics.picture_width, .height = metrics.picture_height };
+            // Framed like the pattern's picture, so an empty playlist still shows where it goes.
+            paint.rounded(area, theme.radius.small, paint.faded(theme.color.soft, theme.opacity.tint));
+            songPicture(app, paint.inset(area, theme.space.xs / 2), lit);
+            x += metrics.picture_width + theme.space.s;
+        }
+        ui.fonts.drawIn(.strong, "Song", .{ .x = x, .y = at.song.y, .width = at.song.x + at.song.width - x, .height = at.song.height }, if (lit) theme.color.text else theme.color.soft, .left);
+    }
+
+    /// The playlist's clips in miniature: a bar of each, on its track.
+    fn songPicture(app: *App, area: Rect, lit: bool) void {
+        const project = app.project;
+        var end: u32 = 1;
+        var tracks: u32 = 1;
+        for (project.clips.items) |clip| {
+            end = @max(end, clip.end());
+            tracks = @max(tracks, clip.track + 1);
+        }
+        const rows: f32 = @floatFromInt(@min(tracks, metrics.picture_rows));
+        const line = @min(metrics.picture_line, area.height / rows);
+        for (project.clips.items) |clip| {
+            if (clip.track >= metrics.picture_rows) continue;
+            const x = area.x + @as(f32, @floatFromInt(clip.start)) / @as(f32, @floatFromInt(end)) * area.width;
+            const w = @as(f32, @floatFromInt(clip.length)) / @as(f32, @floatFromInt(end)) * area.width;
+            const color = if (lit) theme.patternColor(clip.pattern) else paint.faded(theme.patternColor(clip.pattern), theme.opacity.muted);
+            paint.rounded(.{ .x = @round(x), .y = @round(area.y + @as(f32, @floatFromInt(clip.track)) * line), .width = @max(1, w - 1), .height = line - 1 }, 1, color);
+        }
+    }
+
+    /// The pattern play plays in pattern mode: its picture and name. A click plays it; another
+    /// lists them all, and the wheel goes through them.
+    fn patternTile(app: *App, at: Layout) void {
         const ui = &app.ui;
         const project = app.project;
-        const small = metrics.chevron / 2;
-        if (button.icon(ui, at.previous, .ghost, .previous, small)) app.selectPattern(project.current -| 1);
-        if (button.icon(ui, at.next, .ghost, .next, small)) app.selectPattern(project.current + 1);
-        if (button.icon(ui, at.add, .ghost, .plus, small)) app.addPattern();
-        if (ui.over(at.add)) ui.tooltip("New empty pattern", .{});
+        const lit = project.mode == .pattern;
+        const open = app.dropdownOpen(.patterns);
+        if (app.takePick(.patterns)) |n| {
+            if (n < project.patterns.items.len) app.selectPattern(n) else app.addPattern();
+            app.setMode(.pattern);
+        }
+        if (tile(ui, at.pattern, lit or open)) {
+            if (!lit) app.setMode(.pattern) else {
+                var list: dropdown.List = .{ .owner = .patterns, .anchor = at.pattern, .current = project.current, .columns = metrics.patterns_columns, .picture = .{ .context = app, .draw = drawTilePicture } };
+                for (0..project.patterns.items.len) |k| {
+                    if (list.count == dropdown.max_items - 1) break;
+                    var buffer: [24]u8 = undefined;
+                    list.add(text.format(&buffer, "Pattern {d}", .{k + 1}), .{});
+                }
+                list.add("+  New", .{ .divided = true });
+                app.openDropdown(list);
+            }
+        }
         if (ui.over(at.pattern)) {
             if (ui.input.wheel > 0) app.selectPattern(project.current -| 1);
             if (ui.input.wheel < 0) app.selectPattern(project.current + 1);
-            ui.tooltip("Pattern {d} of {d}", .{ project.current + 1, project.patterns.items.len });
+            ui.tooltip("Pattern {d} of {d}: {s}, scroll to change", .{ project.current + 1, project.patterns.items.len, if (lit) "click for all" else "click to play it" });
         }
-        var buffer: [32]u8 = undefined;
-        const name = text.format(&buffer, "Pattern {d}", .{project.current + 1});
-        ui.fonts.drawIn(.strong, name, at.pattern, theme.color.text, .centre);
+        const color = theme.patternColor(project.current);
+        const picture: Rect = .{ .x = at.pattern.x + metrics.tile_pad, .y = at.pattern.y + (at.pattern.height - metrics.picture_height) / 2, .width = metrics.picture_width, .height = metrics.picture_height };
+        paint.rounded(picture, theme.radius.small, paint.faded(color, theme.opacity.tint));
+        pattern_picture.draw(app.project, project.current, paint.inset(picture, theme.space.xs / 2), if (lit) color else paint.faded(color, theme.opacity.muted));
+        const chevron = theme.dropdown.chevron;
+        const end = at.pattern.x + at.pattern.width - metrics.tile_pad - chevron;
+        const x = picture.x + picture.width + theme.space.s;
+        var buffer: [24]u8 = undefined;
+        ui.fonts.drawIn(.strong, text.format(&buffer, "Pattern {d}", .{project.current + 1}), .{ .x = x, .y = at.pattern.y, .width = end - x, .height = at.pattern.height }, if (lit) theme.color.text else theme.color.soft, .left);
+        icons.draw(.up, .{ .x = end, .y = at.pattern.y + (at.pattern.height - chevron) / 2, .width = chevron, .height = chevron }, theme.color.soft);
     }
 
-    /// Pattern or Song: what play plays.
-    fn modeSwitch(app: *App, area: Rect) void {
+    /// A pattern's tile in the list; the last tile, a new pattern, has none.
+    fn drawTilePicture(context: *const anyopaque, n: usize, area: Rect) void {
+        const app: *const App = @ptrCast(@alignCast(context));
+        if (n >= app.project.patterns.items.len) return;
+        const color = theme.patternColor(n);
+        paint.rounded(area, theme.radius.small, paint.faded(color, theme.opacity.tint));
+        pattern_picture.draw(app.project, n, paint.inset(area, theme.space.xs / 2), color);
+    }
+
+    /// The snap for the playlist and the piano roll: a ruler as fine as it, and its name. A click
+    /// lists them all; the wheel goes finer or coarser.
+    fn snapButton(app: *App, area: Rect) void {
         const ui = &app.ui;
-        const song = app.project.mode == .song;
-        if (button.frame(ui, area, .ghost)) app.setMode(if (song) .pattern else .song);
-        var top: Rect = .{ .x = area.x + theme.space.s, .y = area.y + (area.height - 2 * metrics.mode_line) / 2, .width = area.width - theme.space.s, .height = metrics.mode_line };
-        ui.fonts.drawIn(.strong, "Pattern", top, if (song) theme.color.soft else theme.color.accent, .left);
-        top.y += metrics.mode_line;
-        ui.fonts.drawIn(.strong, "Song", top, if (song) theme.color.accent else theme.color.soft, .left);
-        if (ui.over(area)) ui.tooltip("Play the current pattern, or the whole playlist", .{});
+        if (app.takePick(.snap)) |n| app.snap = n;
+        const open = app.dropdownOpen(.snap);
+        if (button.frame(ui, area, if (open) .raised else .ghost)) {
+            var list: dropdown.List = .{ .owner = .snap, .anchor = area, .current = app.snap, .picture = .{ .context = app, .draw = drawSnapRuler }, .picture_width = theme.snap.list_ruler };
+            for (snap.settings) |setting| list.add(setting.label, .{ .hint = setting.hint });
+            list.width = theme.dropdown.wide;
+            app.openDropdown(list);
+        }
+        const setting = snap.settings[app.snap];
+        if (ui.over(area)) {
+            if (ui.input.wheel != 0) app.snap = snap.wheeled(app.snap, ui.input.wheel);
+            ui.tooltip("Snap for the playlist and the piano roll: {s}. Scroll for finer or coarser", .{setting.label});
+        }
+        const inner = paint.inset(area, theme.space.s);
+        const label_height = Fonts.height(.caption);
+        const top = area.y + (area.height - metrics.ruler_height - theme.space.xs - label_height) / 2;
+        snap.ruler(.{ .x = inner.x, .y = top, .width = inner.width, .height = metrics.ruler_height }, setting.ticks, theme.color.text);
+        const label: Rect = .{ .x = inner.x, .y = top + metrics.ruler_height + theme.space.xs, .width = inner.width, .height = label_height };
+        ui.fonts.drawIn(.caption, "Snap", label, theme.color.soft, .left);
+        ui.fonts.drawIn(.caption, setting.label, label, theme.color.text, .right);
     }
 
-    /// Opens or closes a widget: its icon, its name, and a dot while it is open.
+    fn drawSnapRuler(context: *const anyopaque, n: usize, area: Rect) void {
+        _ = context;
+        const height = theme.snap.list_ruler_height;
+        snap.ruler(.{ .x = area.x, .y = area.y + (area.height - height) / 2, .width = area.width, .height = height }, snap.settings[n].ticks, theme.color.soft);
+    }
+
+    /// Opens or closes a widget: its icon, and a dot under it while it is open.
     fn widgetSwitch(app: *App, id: desktop.WindowId, area: Rect) void {
         const ui = &app.ui;
         if (button.frame(ui, area, .ghost)) app.toggleWidget(id);
@@ -269,14 +348,13 @@ pub const Dock = struct {
             .mixer => .mixer,
             else => unreachable, // plugin widgets open from the mixer or a channel, not the dock
         };
-        const top = area.y + metrics.toggle_icon_top;
+        const top = area.y + (area.height - size - metrics.toggle_dot_gap - metrics.toggle_dot) / 2;
         icons.draw(symbol, .{ .x = area.x + (area.width - size) / 2, .y = top, .width = size, .height = size }, color);
-        const label: Rect = .{ .x = area.x, .y = top + size + metrics.toggle_label_gap, .width = area.width, .height = metrics.toggle_label_height };
-        ui.fonts.drawIn(.caption, id.title(), label, if (open) theme.color.text else theme.color.soft, .centre);
         if (open) {
             const dot = metrics.toggle_dot / 2.0;
-            paint.circle(area.x + area.width / 2, area.y + area.height - dot - metrics.toggle_dot_bottom, dot, theme.color.accent);
+            paint.circle(area.x + area.width / 2, top + size + metrics.toggle_dot_gap + dot, dot, theme.color.accent);
         }
+        if (ui.over(area)) ui.tooltip("{s} {s}", .{ if (open) "Hide the" else "Show the", id.title() });
     }
 
     fn output(self: *Dock, app: *App, at: Layout) void {

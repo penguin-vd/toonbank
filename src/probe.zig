@@ -24,6 +24,7 @@ const effect_view = @import("ui/views/effect.zig");
 const dialogs = @import("ui/dialogs.zig");
 const settings_dialog = @import("ui/settings_dialog.zig");
 const dropdown = @import("ui/components/dropdown.zig");
+const snap = @import("ui/components/snap.zig");
 
 const Rect = rl.Rectangle;
 const WindowId = desktop.WindowId;
@@ -260,10 +261,6 @@ const Probe = struct {
         self.app.desktop = windows;
     }
 
-    fn step(self: *Probe, channel: usize, s: usize) Rect {
-        return self.row(channel).step(s);
-    }
-
     fn lanes(self: *Probe) playlist.Layout {
         return .init(self.content(.playlist));
     }
@@ -415,20 +412,20 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try routing(p, &project, bar, shot);
     try pluginWidgets(p, &project);
 
-    // Steps.
-    p.click(channels.Bar.init(p.rect(.channels)).steps);
-    try expect(p.app.channels.mode == .steps, "the title bar switches the channels to their steps");
-    for ([_]usize{ 0, 4, 8, 12 }) |s| p.click(p.step(0, s));
-    for ([_]usize{ 4, 12 }) |s| p.click(p.step(1, s));
-    p.drag(paint.middleOf(p.step(2, 0)), paint.middleOf(p.step(2, 15)), .left);
-    var painted: usize = 0;
-    for (0..16) |s| painted += @intFromBool(project.step(2, s));
-    try expect(painted == 16, "a left stroke paints every step it passes");
-    for ([_]usize{ 1, 3, 5, 7, 9, 11, 13, 15 }) |s| p.drag(paint.middleOf(p.step(2, s)), paint.middleOf(p.step(2, s)), .right);
-    try expect(project.step(2, 0) and !project.step(2, 1), "right click clears a step");
-    try expect(project.step(0, 4) and !project.step(0, 5), "clicks set single steps");
+    // Steps, as the piano roll makes them; a channel's notes open it in the piano roll.
+    for ([_]usize{ 0, 4, 8, 12 }) |s| _ = project.setStep(0, s, true);
+    for ([_]usize{ 4, 12 }) |s| _ = project.setStep(1, s, true);
+    for (0..8) |s| _ = project.setStep(2, 2 * s, true);
+    p.app.dirty = true;
+    p.pause();
+    p.click(p.row(1).notes);
+    try expect(p.app.desktop.isOpen(.piano) and p.app.selected == 1, "a channel's notes open it in the piano roll");
+    p.app.desktop.close(.piano);
+    p.frames(1);
 
-    // The volume slider and the knobs.
+    // The volume slider and the knobs, on the third row: scrolled into view in a small window.
+    p.mouse = paint.middleOf(channels.list(p.content(.channels)));
+    p.frame(.{ .wheel = -10 });
     const volume = p.row(2).volume;
     const middle = paint.middleOf(volume);
     p.pause();
@@ -455,10 +452,14 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     p.wheel(bar.tempo, 8);
     p.frames(1);
     try expect(project.bpm == 128 and engine.bpm == 128, "the wheel over the tempo changes it");
-    p.click(bar.add);
-    try expect(project.current == 1 and !project.step(0, 0), "a new pattern is empty");
-    p.click(bar.previous);
-    try expect(project.current == 0 and project.step(0, 0), "and the first one is still there");
+    try expect(project.mode == .pattern, "play starts on the pattern");
+    p.click(bar.pattern);
+    try expect(p.app.dropdownOpen(.patterns), "a click on the lit pattern lists them all");
+    const patterns = p.app.dialog.dropdown;
+    p.click(patterns.itemRect(patterns.rect(width, height), patterns.count - 1));
+    try expect(project.current == 1 and !project.step(0, 0), "the last tile makes a new, empty pattern");
+    p.wheel(bar.pattern, 1);
+    try expect(project.current == 0 and project.step(0, 0), "the wheel goes back to the first one, still there");
 
     // Playing.
     p.peak = 0;
@@ -498,7 +499,8 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     p.layOut();
     p.pause();
     const home = p.rect(.playlist);
-    const grab: rl.Vector2 = .{ .x = home.x + 150, .y = home.y + 20 };
+    const free = playlist.Bar.init(home).controls();
+    const grab: rl.Vector2 = .{ .x = free.x + free.width + 20, .y = home.y + 20 };
     p.drag(grab, .{ .x = grab.x - 200, .y = grab.y }, .left);
     try expect(p.rect(.playlist).x == home.x - 200, "a widget moves by its title");
     const deep = p.app.browser.location.?.len; // in the folder "more"
@@ -510,7 +512,8 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     p.clickAt(.{ .x = p.rect(.browser).x + 20, .y = p.rect(.browser).y + 20 });
     try expect(p.app.desktop.front() == .playlist, "the browser doesn't come over the others");
     p.pause();
-    const back: rl.Vector2 = .{ .x = p.rect(.playlist).x + 150, .y = p.rect(.playlist).y + 20 };
+    const moved = playlist.Bar.init(p.rect(.playlist)).controls();
+    const back: rl.Vector2 = .{ .x = moved.x + moved.width + 20, .y = p.rect(.playlist).y + 20 };
     p.drag(back, .{ .x = back.x + 200, .y = back.y }, .left);
     p.pause();
     p.click(try p.file(".."));
@@ -576,21 +579,19 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
 
 /// The channels' routing to the mixer, and the mixer's strips.
 fn routing(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:0]const u8) !void {
-    try expect(p.app.channels.mode == .routing, "the channels start on their routing");
     for (project.channels.items, 1..) |channel, i| try expect(channel.insert == i, "each channel starts on an insert of its own");
     p.frames(2);
     try expect(p.app.engine.graph.?.slots[project.channels.items[1].slot].insert == 2, "and the engine plays it there");
     try expect(channels.shownInserts(&p.app) == 3, "as many inserts show as channels");
     p.pause();
-    p.click(p.row(1).name);
-    // The master's row may lie below the widget's edge.
-    p.mouse = paint.middleOf(channels.list(p.content(.channels)));
-    p.frame(.{ .wheel = -10 });
-    p.click(p.row(3).insert()); // the master
-    p.app.channels.scroll = 0;
-    try expect(project.channels.items[1].insert == 0 and project.channels.items[0].insert == 1, "a click on an insert sends the selected channel there");
+    p.click(p.row(1).insert);
+    try expect(p.app.dropdownOpen(.channel_insert), "a channel's insert button lists the inserts");
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), channels.insertItem(core.graph.master)));
+    try expect(project.channels.items[1].insert == 0 and project.channels.items[0].insert == 1, "a pick sends the channel there");
     p.pause();
-    p.click(p.row(1).insert()); // back to insert 2
+    p.click(p.row(1).insert);
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), channels.insertItem(2)));
+    try expect(project.channels.items[1].insert == 2, "and back to its own");
 
     // The mixer: open it, move insert 2's fader, pan and mute it.
     p.click(bar.switchOf(.mixer));
@@ -917,7 +918,6 @@ fn instruments(p: *Probe, project: *core.project.Project, shot: ?[:0]const u8) !
     if (!has_instrument) return;
     if (!p.app.desktop.isOpen(.channels)) p.app.toggleWidget(.channels);
     p.app.desktop.raise(.channels);
-    p.app.channels.mode = .routing;
     p.frames(1);
     p.pause();
     const count = project.channels.items.len;
@@ -1018,22 +1018,14 @@ fn undoing(p: *Probe, project: *core.project.Project) !void {
     p.app.channels.scroll = 0;
     p.frames(2);
 
-    const lit = project.step(0, 1);
-    p.click(p.step(0, 1));
+    const muted = project.channels.items[0].params.muted;
+    p.click(p.row(0).mute);
     p.frames(1);
     p.frame(.{ .command = .undo });
-    try expect(project.step(0, 1) == lit, "Ctrl+Z takes back a click");
+    try expect(project.channels.items[0].params.muted == muted, "Ctrl+Z takes back a click");
     p.frame(.{ .command = .redo });
-    try expect(project.step(0, 1) != lit, "and Ctrl+Y brings it again");
-
-    var before: usize = 0;
-    for (0..16) |s| before += @intFromBool(project.step(1, s));
-    p.drag(paint.middleOf(p.step(1, 0)), paint.middleOf(p.step(1, 15)), .left);
-    p.frames(1);
+    try expect(project.channels.items[0].params.muted != muted, "and Ctrl+Y brings it again");
     p.frame(.{ .command = .undo });
-    var after: usize = 0;
-    for (0..16) |s| after += @intFromBool(project.step(1, s));
-    try expect(after == before, "a whole stroke is one step");
 
     const gain = project.channels.items[0].params.gain;
     const slider = paint.middleOf(p.row(0).volume);
@@ -1095,7 +1087,7 @@ fn settingsDialog(p: *Probe, bar: dock.Layout, shot: ?[:0]const u8) !void {
     p.app.midi_devices.add("Midi-Bridge:JD-Xi: MIDI 1 (capture)");
     p.app.midi_devices.add("Midi-Bridge:Midi Through Port-0 (capture)");
     p.pause();
-    p.click(bar.project());
+    p.click(bar.project);
     p.click(dialogs.menuItem(dialogs.menu(bar.area), .settings));
     try expect(p.app.dialog == .settings, "the menu opens Settings");
     p.frames(1);
@@ -1182,7 +1174,7 @@ fn rendering(p: *Probe, bar: dock.Layout, shot: ?[:0]const u8) !void {
     const path = projects_folder ++ "/Renders/Untitled.wav";
     std.Io.Dir.cwd().deleteFile(p.io, path) catch {};
     p.pause();
-    p.click(bar.project());
+    p.click(bar.project);
     p.click(dialogs.menuItem(menu, .render));
     try expect(p.app.dialog == .render, "the menu renders to WAV");
     const setup = dialogs.renderCard(.setup, width, height);
@@ -1260,7 +1252,7 @@ fn saving(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:
     try expect(p.app.dialog == .none, "escape cancels");
 
     // The menu, from the logo.
-    p.click(bar.project());
+    p.click(bar.project);
     try expect(p.app.dialog == .menu, "the logo opens the menu");
     try picture(p, shot, "menu");
     p.clickAt(.{ .x = menu.x + menu.width + 40, .y = menu.y + 20 });
@@ -1268,7 +1260,7 @@ fn saving(p: *Probe, project: *core.project.Project, bar: dock.Layout, shot: ?[:
 
     p.wheel(bar.tempo, 1);
     p.pause();
-    p.click(bar.project());
+    p.click(bar.project);
     p.click(dialogs.menuItem(menu, .new));
     try expect(p.app.dialog == .unsaved, "a new project asks about unsaved changes");
     const card = dialogs.card(.unsaved, width, height);
@@ -1466,7 +1458,10 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.pause();
     const clips = &project.clips;
 
-    // Placing, moving, stretching and erasing clips.
+    // Placing, moving, stretching and erasing clips, on whole bars.
+    p.click(bar.snap);
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 0));
+    try expect(p.app.snap == 0, "the snap goes to bars");
     p.clickAt(p.onTrack(0.4, 0));
     try expect(clips.items.len == 1 and clips.items[0].start == 0 and clips.items[0].length == bar_ticks, "a click places the current pattern");
     p.pause();
@@ -1486,9 +1481,9 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.drag(unwanted, unwanted, .right);
     try expect(clips.items.len == 2, "right click erases a clip");
     const layout = p.lanes();
-    const header: Rect = .{ .x = layout.headers.x, .y = layout.headers.y, .width = layout.headers.width, .height = theme.playlist.track_height };
+    const header = p.app.playlist.header(layout, 0).light;
     p.click(header);
-    try expect(project.muted_tracks[0], "a click on a track mutes it");
+    try expect(project.muted_tracks[0], "a click on a track's light mutes it");
     p.click(header);
     p.click(layout.pattern(1, 0));
     try expect(project.current == 1, "the pattern list selects");
@@ -1500,10 +1495,13 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.clickAt(p.onTrack(0.5, 0));
     try expect(p.app.desktop.isOpen(.piano) and clips.items.len == 2, "double click opens the piano roll");
     p.click(window.closeButton(p.rect(.piano)));
+    try playlistTools(p, project);
     p.pause();
-    p.click(p.row(0).piano);
+    p.app.snap = snap.default;
+    p.app.channels.scroll = 0;
+    p.click(p.row(0).notes);
     p.frames(2);
-    try expect(p.app.desktop.front() == .piano and p.app.selected == 0, "a channel's button opens it on that channel");
+    try expect(p.app.desktop.front() == .piano and p.app.selected == 0, "a channel's notes open it on that channel");
 
     // A controller plays the channel the piano roll shows, and its keys light up there.
     try expect(p.app.engine.midi_target == project.channels.items[0].slot, "a controller plays the selected channel");
@@ -1607,18 +1605,20 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
 
     // The snap and channel dropdowns, the ruler and the folding lane.
     p.pause();
-    const snap_at = p.app.piano.snapButton(&p.app.ui, p.rect(.piano));
-    p.click(snap_at);
-    try expect(p.app.dropdownOpen(.piano_snap), "the snap button opens its list");
+    p.click(bar.snap);
+    try expect(p.app.dropdownOpen(.snap), "the dock's snap opens its list");
     const snap_list = p.app.dialog.dropdown.rect(width, height);
+    try expect(p.app.dialog.dropdown.count == snap.settings.len, "with every setting the piano roll had");
     p.click(dropdown.List.row(snap_list, 2));
     p.frames(1);
-    try expect(p.app.piano.snap_index == 2 and p.app.dialog == .none, "a pick from the list sets the snap");
-    p.click(snap_at);
+    try expect(p.app.snap == 2 and p.app.piano.snap_index == 2 and p.app.playlist.snap_index == 2 and p.app.dialog == .none, "a pick sets the snap of both");
+    p.click(bar.snap);
     p.clickAt(.{ .x = 2, .y = 2 });
     p.frames(1);
-    try expect(p.app.dialog == .none and p.app.piano.snap_index == 2, "a click elsewhere closes the list");
-    p.app.piano.snap_index = 4;
+    try expect(p.app.dialog == .none and p.app.snap == 2, "a click elsewhere closes the list");
+    p.wheel(bar.snap, -1);
+    try expect(p.app.snap == 3, "the wheel goes finer");
+    p.app.snap = snap.default;
     p.pause();
     p.click(piano.Bar.init(p.rect(.piano)).channel);
     try expect(p.app.dropdownOpen(.piano_channel), "the channel button opens its list");
@@ -1645,7 +1645,7 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.click(window.closeButton(p.rect(.piano)));
 
     // Song mode plays the playlist, and the ruler seeks in it.
-    p.click(bar.mode);
+    p.click(bar.song);
     p.frames(2);
     try expect(project.mode == .song and p.app.engine.graph.?.mode == .song, "the switch selects song mode");
     p.peak = 0;
@@ -1657,9 +1657,64 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.frames(3);
     try expect(p.app.tick >= 4 * bar_ticks and p.app.tick < 4.5 * bar_ticks, "a click on the ruler moves the playhead");
     p.click(bar.stop);
-    p.click(bar.mode);
+    p.click(bar.pattern);
     p.frames(2);
-    try expect(project.mode == .pattern, "and back to the pattern");
+    try expect(project.mode == .pattern and p.app.dialog == .none, "and the pattern's tile goes back to the pattern");
+}
+
+/// The playlist's tools, its edit menu and its tracks' names; undone again at the end.
+fn playlistTools(p: *Probe, project: *core.project.Project) !void {
+    const clips = &project.clips;
+    const patterns = project.patterns.items.len;
+    const current = project.current;
+    p.layOut();
+    p.pause();
+    const tools = playlist.Bar.init(p.rect(.playlist));
+
+    // Select: a box selects what it touches; Edit makes the clips' patterns their own.
+    p.click(tools.tools[@backingInt(piano.Tool.select)]);
+    try expect(p.app.playlist.tool == .select, "the select tool");
+    p.pause();
+    p.drag(p.onTrack(5.5, 2), p.onTrack(0.2, 0), .left);
+    try expect(clips.items[0].selected and clips.items[1].selected, "a box selects the clips it touches");
+    p.click(tools.edit);
+    try expect(p.app.dropdownOpen(.playlist_edit), "Edit opens its menu");
+    p.click(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), @backingInt(playlist.EditItem.make_unique)));
+    try expect(project.patterns.items.len == patterns + 2 and clips.items[0].pattern != clips.items[1].pattern, "make unique gives each a pattern of its own");
+    p.frame(.{ .command = .copy });
+    p.frame(.{ .delete = true });
+    try expect(clips.items.len == 0, "Delete removes the selection");
+    p.frame(.{ .command = .paste });
+    try expect(clips.items.len == 2 and clips.items[0].selected, "and Ctrl+V puts it back");
+
+    // Slice cuts a clip in two; mute strokes over clips; a track takes a name.
+    p.click(tools.tools[@backingInt(piano.Tool.slice)]);
+    p.pause();
+    p.clickAt(p.onTrack(1.0, 0));
+    try expect(clips.items.len == 3, "slice cuts a clip in two");
+    p.click(tools.tools[@backingInt(piano.Tool.mute)]);
+    p.pause();
+    p.drag(p.onTrack(0.5, 0), p.onTrack(4.5, 0), .left);
+    var muted: usize = 0;
+    for (clips.items) |clip| muted += @intFromBool(clip.muted);
+    try expect(muted == 3, "mute strokes over clips");
+    const name = p.app.playlist.header(p.lanes(), 2).name;
+    p.click(name);
+    p.click(name);
+    p.typeText("Keys");
+    p.frame(.{ .enter = true });
+    try expect(std.mem.eql(u8, project.track_names[2].get(), "Keys"), "a double click names a track");
+    p.frames(1);
+
+    // Back to how it was.
+    for (0..30) |_| {
+        if (clips.items.len == 2 and project.patterns.items.len == patterns and project.track_names[2].len == 0 and !clips.items[0].muted) break;
+        p.frame(.{ .command = .undo });
+    }
+    try expect(clips.items.len == 2 and project.patterns.items.len == patterns and project.track_names[2].len == 0, "and all of it undoes");
+    core.clips.selectAll(clips.items, false);
+    p.app.selectPattern(current);
+    p.click(tools.tools[@backingInt(piano.Tool.draw)]);
 }
 
 /// The piano roll's tools, selection, clipboard and keys, on channel 0.
@@ -1769,6 +1824,29 @@ fn pianoTools(p: *Probe, project: *core.project.Project) !void {
     try expect(project.notes(0)[0].tick == first_tick, "and back");
     p.pause();
     p.frame(.{ .escape = true });
+
+    // The play tool, held, sounds the channel's notes under the mouse, as keys do.
+    p.typeText("y");
+    try expect(p.app.piano.tool == .play, "Y picks the play tool");
+    p.pause();
+    const heard = project.notes(0)[0];
+    // A row above the note: what counts is where along the bar the mouse is.
+    const row: u8 = heard.key + 3;
+    p.mouse = p.onKey(heard.tick + heard.length / 2, row);
+    p.frame(.{ .left_down = true, .left_pressed = true });
+    p.frame(.{ .left_down = true });
+    try expect(p.app.piano.listening[heard.key] != null and p.app.midi_keys[heard.key], "the play tool sounds the note under the mouse, at any height");
+    p.mouse = p.onKey(14 * ppq, row);
+    p.frame(.{ .left_down = true });
+    p.frame(.{ .left_down = true });
+    try expect(p.app.piano.listening[heard.key] == null and !p.app.midi_keys[heard.key], "and lets it go when the mouse leaves it");
+    p.mouse = p.onKey(heard.tick + heard.length / 2, row);
+    p.frame(.{ .left_down = true });
+    p.frame(.{ .left_released = true });
+    p.frames(1);
+    try expect(std.mem.allEqual(?u32, &p.app.piano.listening, null) and !p.app.midi_keys[heard.key], "and all of it when the button goes up");
+    try expect(!p.app.playing, "without playing the pattern");
+
     p.typeText("p");
     p.click(p.roll().laneToggle());
 }
@@ -1793,8 +1871,12 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
         .{ .pattern = 0, .track = 0, .start = 0, .length = 4 * bar_ticks },
         .{ .pattern = 0, .track = 0, .start = 4 * bar_ticks, .length = 2 * bar_ticks },
         .{ .pattern = 1, .track = 1, .start = bar_ticks, .length = 4 * bar_ticks },
-        .{ .pattern = 1, .track = 2, .start = 4 * bar_ticks, .length = 2 * bar_ticks },
+        .{ .pattern = 1, .track = 2, .start = 4 * bar_ticks, .length = 2 * bar_ticks, .muted = true },
+        .{ .pattern = 1, .track = 2, .start = 6 * bar_ticks, .length = 2 * bar_ticks, .selected = true },
+        .{ .pattern = 0, .track = 3, .start = 6 * bar_ticks, .length = 2 * bar_ticks, .selected = true },
     }) |clip| _ = try project.addClip(clip);
+    project.track_names[0].set("Drums");
+    project.track_names[1].set("Melody");
     p.app.dirty = true;
     // As the app starts.
     p.app.desktop = .{};
@@ -1814,7 +1896,7 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.click(try p.file("snare.wav"));
     try p.load();
     p.click(p.row(0).name);
-    p.click(bar.mode);
+    p.click(bar.song);
     p.frames(2);
     p.click(bar.play);
     p.frames(90);
@@ -1822,10 +1904,12 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.frames(2);
     p.picture = path;
     p.frame(.{});
+    core.clips.selectAll(project.clips.items, false);
+    project.track_names = @splat(.{});
 
     p.click(bar.stop);
-    p.click(bar.mode);
-    p.click(p.row(0).piano);
+    p.click(bar.pattern);
+    p.click(p.row(0).notes);
     p.frames(2);
     p.app.piano.centred = false;
     // A selection and a muted note, to be seen.
@@ -1853,8 +1937,14 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-dropdown.png", .{stem}, 0);
     p.frame(.{});
     p.frame(.{ .escape = true });
+    // And the pattern list, from the lit pattern's tile.
+    p.click(bar.pattern);
+    p.mouse = paint.middleOf(p.app.dialog.dropdown.itemRect(p.app.dialog.dropdown.rect(width, height), 0));
+    p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-patterns.png", .{stem}, 0);
+    p.frame(.{});
+    p.frame(.{ .escape = true });
     // And the snap list.
-    p.click(p.app.piano.snapButton(&p.app.ui, p.rect(.piano)));
+    p.click(bar.snap);
     p.mouse = paint.middleOf(dropdown.List.row(p.app.dialog.dropdown.rect(width, height), 8));
     p.picture = try std.fmt.bufPrintSentinel(&name_buffer, "{s}-snap.png", .{stem}, 0);
     p.frame(.{});
@@ -1876,7 +1966,6 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.app.addPluginEffect(1, p.app.plugins.ownOffers()[0]);
     p.app.addPluginEffect(1, p.app.plugins.ownOffers()[1]);
     p.app.selected = 1;
-    p.app.channels.mode = .routing;
     p.app.dirty = true;
     p.click(bar.play);
     p.frames(30);
@@ -1900,7 +1989,6 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     project.routes = core.graph.default_routes;
     for (project.effects) |slots| for (slots) |slot| if (slot.plugin) |plugin| plugin.release(project.gpa);
     project.effects = @splat(@splat(.{}));
-    p.app.channels.mode = .steps;
     project.current = 0;
     p.app.dirty = true;
 }
