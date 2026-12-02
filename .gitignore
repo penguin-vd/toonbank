@@ -4,8 +4,7 @@ zig-cache/
 zig-out/
 zig-pkg/
 
-# Image-Line content: FL projects, presets and samples never go into the repo
-Image-Line/
+# third-party projects, presets and samples never go into the repo
 samples/
 *.flp
 *.fst
@@ -26,3 +25,7 @@ samples/
 
 # Tracy captures
 *.tracy
+
+# local working notes
+ARCHITECTURE.md
+docs/handoff.md

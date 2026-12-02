@@ -1,7 +1,7 @@
 # CLAUDE.md
 
-**toonbank**: a personal, FL Studio-style DAW for Linux in Zig: raylib UI, JACK audio through PipeWire, own DSP,
-VST 3, VST2 and CLAP plugins, our own plugins as CLAP. `ARCHITECTURE.md` is the source of truth (stack, threads, data
+**toonbank**: a personal DAW for Linux in Zig: raylib UI, JACK audio through PipeWire, own DSP,
+VST 3, VST2 and CLAP plugins, our own plugins as CLAP. `ARCHITECTURE.md` (kept locally, not in git) is the source of truth (stack, threads, data
 model, milestones); read it before changing anything structural. If something in it turns out wrong
 or impractical, say so before deviating.
 
@@ -10,8 +10,8 @@ or impractical, say so before deviating.
 - **Real-time rules on the audio thread.** `Engine.process`, the JACK process callback and everything
   they call never allocate, free, lock, do I/O, log, call raylib or wait. The other threads talk to
   them only through the SPSC queues in `src/engine/messages.zig`.
-- **Never commit Image-Line content**: no FL projects, presets or samples. `~/Documents/Image-Line`
-  is the owner's own work and for local testing only: read it, never write into it.
+- **Never commit other people's content**: no third-party projects, presets or samples. Local test
+  material is read, never written into.
 - **Permissive dependencies only, no GPL.** The project may go public. Vendored code and fonts sit
   in `vendor/` with their licence beside them.
 - **No loose visual values in the UI.** Colours, corners, spacing, sizes and type styles live in
@@ -88,8 +88,8 @@ in `Project.clone`, `Project.sameContent` and `io/project_file.zig`.
 
 ## Design
 
-The look is designed on a Claude Design canvas before it is built (link in the owner's memory
-notes): read it, comments too, before changing the UI's looks. Check results with the probe's
+The look is designed on a Claude Design canvas before it is built (link kept privately: read it,
+comments too, before changing the UI's looks). Check results with the probe's
 picture.
 
 ## Working style

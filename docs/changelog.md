@@ -7,6 +7,8 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 
 ### Changed
 
+- Ready to go public: an MIT licence, a README with screenshots, and the private working notes (ARCHITECTURE.md, docs/handoff.md) kept out of the repo.
+
 - Milestone 1, the engine skeleton: `zig build run -- sample.wav --bpm 150` loops a WAV in time
   through JACK, auto-connected to the default output, in a window with play/stop, BPM, a seekable
   playhead and peak meters. An offline backend renders the same engine for `zig build test`.
@@ -28,8 +30,8 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   Ctrl+Z and Ctrl+Y undo and redo. Which widgets were open is remembered.
 - The window draws at the monitor's refresh rate (V-sync) instead of 60 fps; the meters' tooltip
   shows the frame rate.
-- Piano roll, round 1: tools in the title bar (draw, paint, select, slice, erase, mute, with FL
-  Studio's letters), a selection box (also Ctrl+drag), moving and stretching the selection
+- Piano roll, round 1: tools in the title bar (draw, paint, select, slice, erase, mute, with the usual
+  letters), a selection box (also Ctrl+drag), moving and stretching the selection
   together, the arrows to move it (Shift: by bars and octaves), Ctrl+A, X, C, V and B and Delete,
   also from an Edit menu. Snap and channel are dropdowns (the playlist's snap too), a ruler moves
   the playhead, the velocity lane folds away, and the keyboard looks like one, with taller rows.
@@ -188,7 +190,7 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   pattern's colour, a muted one fades, a selected one is ringed; every other four bars are a
   shade lighter. Tracks have a mute light and a name (double click). The pattern list shows
   each pattern's colour and how many clips play it.
-- A play tool (Y) in the piano roll, as FL Studio's playback tool: held down, it sounds the
+- A play tool (Y) in the piano roll, as a playback tool: held down, it sounds the
   channel's notes under the mouse, each from when the mouse reaches it until it leaves, and draws
   a line where it plays. The notes go to the engine as a controller's keys, so the keyboard lights.
 - The Song tile's picture is framed like the pattern's, so an empty playlist no longer leaves a
@@ -213,7 +215,7 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   cables only showed the routing, changing it took two clicks in two places.
 - The snap is not saved, as before, and starts at 1/16, which the piano roll needs most; the
   playlist then places clips on steps until it is set to bars.
-- An audio clip is a channel with clips, as in FL Studio, so each stem gets the channel's knobs
+- An audio clip is a channel with clips,, so each stem gets the channel's knobs
   and a mixer insert without anything new. The engine "chases" clips the playhead lands inside
   of, starting them where they would have been with a short fade in; a clip unchanged by an
   edit plays on. Files are decoded whole into memory, as samples are; streaming waits until
@@ -249,7 +251,7 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   wheels (they'd have to become its own parameters); one that takes MIDI too gets them as MIDI.
 - A controller's notes go straight into the engine on their frame within JACK's block, not
   through the UI, and the engine splits its block there: no added latency, and the offline
-  render plays them the same at any block size. Every MIDI channel counts (omni), as FL does
+  render plays them the same at any block size. Every MIDI channel counts (omni)
   by default. The pedal is kept by the engine, so it holds plugin instruments too. Stop and
   seek leave keys held on a controller sounding.
 - VST2's C ABI is declared by hand in `plugin/vst2.zig`: Steinberg's VST2 SDK is no longer
@@ -337,13 +339,13 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - Inserts have no names of their own yet: one is named after the first channel playing into it.
   Fader travel follows the cube root of the volume, 0 dB at four fifths, up to about +6 dB.
 - The Edit menu's tools act at once, measured by the snap (quantize, chop, arpeggio), rather than
-  through a dialog of settings as in FL Studio: with undo, trying one costs nothing. Randomize
+  through a dialog of settings: with undo, trying one costs nothing. Randomize
   loosens velocity and timing a little rather than making up notes.
 - The piano roll's lane has no Release yet, though the design shows one: the sampler has no
   release per note to set.
 - Widgets are refined one at a time, when they start to matter; the playlist's tools and colours
   wait for their own round.
-- Keys are named as in FL Studio: 60, where a sample plays at its own pitch, is C5.
+- Keys are named so that 60, where a sample plays at its own pitch, is C5.
 - When a pattern or song changes length during playback, ticks keep counting and the loop gets a
   new origin, so sounding notes keep their ends and the playhead its place.
 

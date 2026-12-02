@@ -22,7 +22,7 @@ pub const steps_per_bar = 16;
 /// A step is a sixteenth note.
 pub const step_ticks = time.ppq / 4;
 
-/// The key at which a sample plays at its own pitch: MIDI 60, which FL Studio calls C5.
+/// The key at which a sample plays at its own pitch: MIDI 60, named C5.
 pub const root_key = 60;
 pub const max_key = 127;
 

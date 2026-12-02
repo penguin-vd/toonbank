@@ -157,7 +157,7 @@ pub fn decodeWav(gpa: std.mem.Allocator, bytes: []const u8) DecodeError!Sample {
         }
         done += got;
     }
-    // Compressed formats dr_wav can't read (FL ships Ogg-in-WAV samples) decode to nothing.
+    // Compressed formats dr_wav can't read (some sample packs ship Ogg-in-WAV) decode to nothing.
     if (done == 0) return error.UnsupportedWav;
 
     if (done < left.len) {

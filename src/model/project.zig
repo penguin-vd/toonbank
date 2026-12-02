@@ -20,7 +20,7 @@ const bar_ticks = time.bar_ticks;
 pub const Mode = graph_zig.Mode;
 
 pub const min_bpm = 10.0;
-pub const max_bpm = 522.0; // FL Studio's range
+pub const max_bpm = 522.0; // the range of a typical DAW
 pub const default_bpm = 120.0;
 pub const max_patterns = 999;
 pub const max_pattern_bars = 64;

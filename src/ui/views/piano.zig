@@ -158,7 +158,7 @@ pub const Tool = enum {
     slice,
     erase,
     mute,
-    /// Held down, plays the channel's notes under the mouse as it moves, as FL Studio's
+    /// Held down, plays the channel's notes under the mouse as it moves, as a
     /// playback tool does.
     play,
 
@@ -180,7 +180,7 @@ pub const Tool = enum {
         };
     }
 
-    /// Its key, as in FL Studio.
+    /// Its key.
     pub fn key(self: Tool) u8 {
         return switch (self) {
             .draw => 'p',
@@ -1131,7 +1131,7 @@ pub const Piano = struct {
         };
     }
 
-    /// As FL Studio names them: key 60 is C5.
+    /// Named so that key 60 is C5.
     pub fn noteName(buffer: *[8]u8, key: u8) [:0]const u8 {
         const names = [_][]const u8{ "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
         return text.format(buffer, "{s}{d}", .{ names[key % 12], key / 12 });
