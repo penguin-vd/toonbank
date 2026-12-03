@@ -23,6 +23,10 @@ pub const min_bpm = 10.0;
 pub const max_bpm = 522.0; // the range of a typical DAW
 pub const default_bpm = 120.0;
 pub const max_patterns = 999;
+/// As loud as an audio clip's own gain goes: +12 dB.
+pub const max_clip_gain = 3.981072;
+/// And as quiet: -36 dB.
+pub const min_clip_gain = 0.01584893;
 pub const max_pattern_bars = 64;
 pub const max_tracks = 32;
 pub const max_song_bars = 999;
@@ -41,6 +45,8 @@ pub const Channel = struct {
     insert: u8 = graph_zig.master,
     /// A plugin instrument that plays its notes, in place of a sample. Shared.
     plugin: ?*effect.Plugin = null,
+    /// A colour chosen for it, as a place in the palette; null follows its slot.
+    color: ?u8 = null,
 };
 
 /// A note drawn in the piano roll.
@@ -80,6 +86,10 @@ pub fn wholeBars(ticks: u32) u32 {
 /// channels widget is a one-shot note on the root key, a step long, in the first bar.
 pub const Pattern = struct {
     notes: [max_channels]std.ArrayList(Note) = @splat(.empty),
+    /// Empty is "Pattern n".
+    name: TrackName = .{},
+    /// A colour chosen for it, as a place in the palette; null follows its number.
+    color: ?u8 = null,
 
     fn deinit(self: *Pattern, gpa: std.mem.Allocator) void {
         for (&self.notes) |*list| list.deinit(gpa);
@@ -107,6 +117,13 @@ pub const Clip = struct {
     offset: u32 = 0,
     /// For an audio clip: the slot of the channel whose sample it plays.
     audio: ?u8 = null,
+    /// An audio clip's own level, on top of its channel's: 1 is as the file is.
+    gain: f32 = 1,
+    /// An audio clip played backwards: its `offset` then counts from the sample's end.
+    reverse: bool = false,
+    /// How long an audio clip takes to come up at its start and to go down to its end, in ticks.
+    fade_in: u32 = 0,
+    fade_out: u32 = 0,
     muted: bool = false,
     /// In the playlist; not part of the song.
     selected: bool = false,
@@ -123,6 +140,16 @@ pub const Clip = struct {
         y.selected = false;
         return std.meta.eql(x, y);
     }
+};
+
+/// The widgets a project remembers the place of, by the names the file has for them.
+pub const Widget = enum { channels, playlist, piano, mixer };
+
+/// Where a widget was when the project was saved. Not part of the song.
+pub const WidgetPlace = struct {
+    open: bool = false,
+    /// Left, top, width and height in the window; null is the middle, at its usual size.
+    at: ?[4]f32 = null,
 };
 
 /// A playlist track's name; empty is "Track n".
@@ -161,6 +188,11 @@ pub const Project = struct {
     clips: std.ArrayList(Clip) = .empty,
     muted_tracks: [max_tracks]bool = @splat(false),
     track_names: [max_tracks]TrackName = @splat(.{}),
+    /// Where the widgets were when it was saved, for when it opens: null in a file from before
+    /// they were kept. A view of the project, not its content.
+    widgets: ?std.EnumArray(Widget, WidgetPlace) = null,
+    /// The mixer inserts' own names; an insert without one is named after its first channel.
+    insert_names: [insert_count]TrackName = @splat(.{}),
     /// The mixer's master and inserts, and where each sends its output.
     inserts: [insert_count]InsertParams = @splat(.{}),
     routes: [insert_count]Route = graph_zig.default_routes,
@@ -168,6 +200,9 @@ pub const Project = struct {
     effects: [insert_count][effect.max_effects]effect.Settings = @splat(@splat(.{})),
     /// Whether the transport plays the current pattern or the playlist.
     mode: Mode = .pattern,
+    /// The part of the song that plays round, from its first tick to past its last; null is all
+    /// of it. Only for playing: a render is of the whole song.
+    loop: ?[2]u32 = null,
     /// The file being auditioned from the browser.
     preview: ?*Shared = null,
 
@@ -205,6 +240,43 @@ pub const Project = struct {
             .insert = insert,
         });
         return self.channels.items.len - 1;
+    }
+
+    /// Adds a copy of channel `index` below the rack: the same sample, knobs and insert, none of
+    /// its notes or clips. Only a sample's channel. Returns the copy's index.
+    pub fn copyChannel(self: *Project, index: usize) !usize {
+        const from = self.channels.items[index];
+        if (from.plugin != null) return error.NotASample;
+        var buffer: [80]u8 = undefined;
+        const name = std.fmt.bufPrint(&buffer, "{s} #{d}", .{ baseName(from.name), self.copiesOf(from.name) + 1 }) catch from.name;
+        const copied = try self.addChannel(name, from.path, from.sample);
+        self.channels.items[copied].params = from.params;
+        self.channels.items[copied].insert = from.insert;
+        self.channels.items[copied].color = from.color;
+        return copied;
+    }
+
+    /// Gives channel `index` another name.
+    pub fn renameChannel(self: *Project, index: usize, name: []const u8) !void {
+        const owned = try self.gpa.dupeSentinel(u8, name, 0);
+        self.gpa.free(self.channels.items[index].name);
+        self.channels.items[index].name = owned;
+    }
+
+    /// A channel's name without the " #n" a copy gets.
+    fn baseName(name: []const u8) []const u8 {
+        const at = std.mem.findScalarLast(u8, name, '#') orelse return name;
+        if (at == 0 or name[at - 1] != ' ' or at + 1 == name.len) return name;
+        for (name[at + 1 ..]) |c| if (!std.ascii.isDigit(c)) return name;
+        return name[0 .. at - 1];
+    }
+
+    /// How many channels are `name` or a numbered copy of it.
+    fn copiesOf(self: *const Project, name: []const u8) usize {
+        const base = baseName(name);
+        var count: usize = 0;
+        for (self.channels.items) |channel| count += @intFromBool(std.mem.eql(u8, baseName(channel.name), base));
+        return count;
     }
 
     /// Whether `from`'s output reaches `to`, through any sends.
@@ -335,6 +407,9 @@ pub const Project = struct {
             .current = self.current,
             .muted_tracks = self.muted_tracks,
             .track_names = self.track_names,
+            .loop = self.loop,
+            .widgets = self.widgets,
+            .insert_names = self.insert_names,
             .inserts = self.inserts,
             .routes = self.routes,
             .effects = self.effects,
@@ -348,7 +423,7 @@ pub const Project = struct {
         try copy.clips.appendSlice(gpa, self.clips.items);
         try copy.patterns.ensureTotalCapacity(gpa, self.patterns.items.len);
         for (self.patterns.items) |*pattern| {
-            copy.patterns.appendAssumeCapacity(.{});
+            copy.patterns.appendAssumeCapacity(.{ .name = pattern.name, .color = pattern.color });
             const into = &copy.patterns.items[copy.patterns.items.len - 1];
             for (&into.notes, pattern.notes) |*list, from| try list.appendSlice(gpa, from.items);
         }
@@ -357,6 +432,7 @@ pub const Project = struct {
             copy.channels.items[i].slot = channel.slot;
             copy.channels.items[i].params = channel.params;
             copy.channels.items[i].insert = channel.insert;
+            copy.channels.items[i].color = channel.color;
             if (channel.plugin) |plugin| copy.channels.items[i].plugin = plugin.retain();
         }
         return copy;
@@ -366,19 +442,22 @@ pub const Project = struct {
     /// (the selected pattern, the mode, the audition) and whether samples have loaded don't count.
     pub fn sameContent(a: *const Project, b: *const Project) bool {
         if (a.bpm != b.bpm or !std.mem.eql(bool, &a.muted_tracks, &b.muted_tracks)) return false;
+        if (!std.meta.eql(a.loop, b.loop)) return false;
         if (a.channels.items.len != b.channels.items.len or a.patterns.items.len != b.patterns.items.len) return false;
         if (a.clips.items.len != b.clips.items.len) return false;
         for (a.track_names, b.track_names) |x, y| if (!x.eql(y)) return false;
+        for (a.insert_names, b.insert_names) |x, y| if (!x.eql(y)) return false;
         if (!std.meta.eql(a.inserts, b.inserts)) return false;
         for (a.routes, b.routes) |x, y| if (!x.eql(y)) return false;
         for (a.effects, b.effects) |x, y| for (x, y) |l, r| if (!l.eql(r)) return false;
         for (a.clips.items, b.clips.items) |x, y| if (!x.same(y)) return false;
         for (a.channels.items, b.channels.items) |x, y| {
-            if (x.slot != y.slot or x.insert != y.insert or !std.meta.eql(x.params, y.params)) return false;
+            if (x.slot != y.slot or x.insert != y.insert or x.color != y.color or !std.meta.eql(x.params, y.params)) return false;
             if (!effect.samePlugin(x.plugin, y.plugin)) return false;
             if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.path, y.path)) return false;
         }
         for (a.patterns.items, b.patterns.items) |*x, *y| {
+            if (!x.name.eql(y.name) or x.color != y.color) return false;
             for (x.notes, y.notes) |left, right| {
                 if (left.items.len != right.items.len) return false;
                 for (left.items, right.items) |l, r| if (!l.same(r)) return false;
@@ -467,10 +546,56 @@ pub const Project = struct {
         self.current = self.patterns.items.len - 1;
     }
 
+    /// The place in the palette of the colour of the channel in `slot`: its own, else its slot's.
+    pub fn channelHue(self: *const Project, slot: usize) usize {
+        for (self.channels.items) |channel| if (channel.slot == slot) return channel.color orelse slot;
+        return slot;
+    }
+
+    /// The same for pattern `index`: its own, else its number's.
+    pub fn patternHue(self: *const Project, index: usize) usize {
+        if (index < self.patterns.items.len) if (self.patterns.items[index].color) |own| return own;
+        return index;
+    }
+
+    /// Moves channel `from` to place `to` in the rack; its slot, and so its notes, go with it.
+    pub fn moveChannel(self: *Project, from: usize, to: usize) void {
+        if (from == to) return;
+        const channel = self.channels.orderedRemove(from);
+        self.channels.insertAssumeCapacity(to, channel);
+    }
+
+    /// Pattern `index`'s name, or "Pattern n" while it has none.
+    pub fn patternName(self: *const Project, index: usize, buffer: []u8) [:0]const u8 {
+        const name = if (index < self.patterns.items.len) self.patterns.items[index].name.get() else "";
+        if (name.len > 0) return std.fmt.bufPrintSentinel(buffer, "{s}", .{name[0..@min(name.len, buffer.len - 1)]}, 0) catch "";
+        return std.fmt.bufPrintSentinel(buffer, "Pattern {d}", .{index + 1}, 0) catch "";
+    }
+
+    /// Takes pattern `index` out, with the clips that play it; the last pattern left stays.
+    pub fn removePattern(self: *Project, index: usize) bool {
+        if (self.patterns.items.len == 1) return false;
+        var i = self.clips.items.len;
+        while (i > 0) {
+            i -= 1;
+            const clip = &self.clips.items[i];
+            // An audio clip's pattern is unused, but must stay one there is.
+            if (clip.audio != null) {
+                if (clip.pattern >= index) clip.pattern -|= 1;
+            } else if (clip.pattern == index) {
+                _ = self.clips.orderedRemove(i);
+            } else if (clip.pattern > index) clip.pattern -= 1;
+        }
+        var removed = self.patterns.orderedRemove(index);
+        removed.deinit(self.gpa);
+        if (self.current > index or self.current == self.patterns.items.len) self.current -= 1;
+        return true;
+    }
+
     /// Appends a copy of pattern `index`; returns the copy's index.
     pub fn copyPattern(self: *Project, index: usize) !usize {
         if (self.patterns.items.len == max_patterns) return error.TooManyPatterns;
-        var copied: Pattern = .{};
+        var copied: Pattern = .{ .name = self.patterns.items[index].name, .color = self.patterns.items[index].color };
         errdefer copied.deinit(self.gpa);
         for (&copied.notes, self.patterns.items[index].notes) |*list, from| try list.appendSlice(self.gpa, from.items);
         try self.patterns.append(self.gpa, copied);
@@ -558,15 +683,21 @@ pub const Project = struct {
     /// The current pattern or the song, as the engine plays it. The caller owns the graph until
     /// the engine takes it.
     pub fn compile(self: *const Project, gpa: std.mem.Allocator) !*RenderGraph {
-        return self.compileAs(gpa, self.mode);
+        return self.compilePart(gpa, self.mode, self.loop);
+    }
+
+    /// The whole pattern or song, whatever part of it is set to play round: what a render is of.
+    pub fn compileAs(self: *const Project, gpa: std.mem.Allocator, mode: Mode) !*RenderGraph {
+        return self.compilePart(gpa, mode, null);
     }
 
     /// `compile`, for the pattern or the song whichever the project is in.
-    pub fn compileAs(self: *const Project, gpa: std.mem.Allocator, mode: Mode) !*RenderGraph {
+    fn compilePart(self: *const Project, gpa: std.mem.Allocator, mode: Mode, part: ?[2]u32) !*RenderGraph {
         if (!(self.bpm >= min_bpm and self.bpm <= max_bpm)) return error.TempoOutOfRange;
 
         var events: std.ArrayList(NoteEvent) = .empty;
         errdefer events.deinit(gpa);
+        var start: u32 = 0;
         const loop = switch (mode) {
             .pattern => blk: {
                 const pattern = self.currentPattern();
@@ -574,21 +705,40 @@ pub const Project = struct {
                 break :blk pattern.length();
             },
             .song => blk: {
+                // Only what lies in the part that plays, counted from its start.
+                const first = if (part) |p| @min(p[0], self.songLength() - 1) else 0;
+                const last = if (part) |p| std.math.clamp(p[1], first + 1, self.songLength()) else self.songLength();
+                start = first;
                 for (self.clips.items) |clip| {
                     if (self.muted_tracks[clip.track] or clip.muted) continue;
+                    const begin = @max(clip.start, first);
+                    const end = @min(clip.end(), last);
+                    if (begin >= end) continue;
                     if (clip.audio) |slot| {
                         if (self.channelIn(slot) == null) continue;
-                        try events.append(gpa, .{ .tick = clip.start, .slot = slot, .length = clip.length, .audio = true, .offset = clip.offset });
+                        // A fade stays only at an end the part doesn't cut off.
+                        try events.append(gpa, .{
+                            .tick = begin,
+                            .slot = slot,
+                            .length = end - begin,
+                            .velocity = clip.gain,
+                            .audio = true,
+                            .offset = clip.offset + (begin - clip.start),
+                            .reverse = clip.reverse,
+                            .fade_in = if (begin == clip.start) @min(clip.fade_in, end - begin) else 0,
+                            .fade_out = if (end == clip.end()) @min(clip.fade_out, end - begin) else 0,
+                        });
                         continue;
                     }
                     const pattern = &self.patterns.items[clip.pattern];
                     // A clip that begins inside its pattern starts its first pass before itself.
                     var from = @as(i64, clip.start) - clip.offset % pattern.length();
-                    while (from < clip.end()) : (from += pattern.length()) {
-                        try self.place(gpa, &events, pattern, from, clip.start, clip.end());
+                    while (from < end) : (from += pattern.length()) {
+                        try self.place(gpa, &events, pattern, from, begin, end);
                     }
                 }
-                break :blk self.songLength();
+                for (events.items) |*event| event.tick -= first;
+                break :blk last - first;
             },
         };
         // Stable, so notes on the same tick keep their order.
@@ -604,6 +754,7 @@ pub const Project = struct {
             .mode = mode,
             .bpm = self.bpm,
             .loop_ticks = loop,
+            .start_tick = start,
             .inserts = self.inserts,
             .routes = self.routes,
             .effects = self.effects,
@@ -934,6 +1085,74 @@ test "an audio clip plays its file through a channel of its own, once per file" 
     // The channel goes, and its clips with it.
     project.removeChannel(1);
     try testing.expectEqual(0, project.clips.items.len);
+}
+
+test "a pattern goes with its clips, and the ones after it move up" {
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    try testing.expect(!project.removePattern(0));
+    try project.addPattern();
+    try project.addPattern();
+    _ = try project.addClip(.{ .pattern = 0, .track = 0, .start = 0, .length = bar_ticks });
+    _ = try project.addClip(.{ .pattern = 1, .track = 0, .start = bar_ticks, .length = bar_ticks });
+    _ = try project.addClip(.{ .pattern = 2, .track = 0, .start = 2 * bar_ticks, .length = bar_ticks });
+    try testing.expect(project.removePattern(1));
+    try testing.expectEqual(2, project.patterns.items.len);
+    try testing.expectEqual(2, project.clips.items.len);
+    try testing.expectEqual(1, project.clips.items[1].pattern);
+    try testing.expectEqual(1, project.current);
+}
+
+test "a copied channel has the sample and the knobs, and a name of its own" {
+    const data = try testing.allocator.alloc(f32, 100);
+    @memset(data, 0.5);
+    const sample = try Shared.create(testing.allocator, .{ .sample_rate = 48000, .channels = 1, .left = data, .right = data });
+    defer sample.release(testing.allocator);
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    const first = try project.addChannel("violin", "/stems/violin.wav", sample);
+    project.channels.items[first].params.pan = -0.5;
+    const second = try project.copyChannel(first);
+    const third = try project.copyChannel(second);
+    try testing.expectEqualStrings("violin #2", project.channels.items[second].name);
+    try testing.expectEqualStrings("violin #3", project.channels.items[third].name);
+    try testing.expectEqual(sample, project.channels.items[third].sample.?);
+    try testing.expectEqual(-0.5, project.channels.items[third].params.pan);
+    try testing.expect(project.channels.items[third].slot != project.channels.items[first].slot);
+}
+
+test "a part of the song set to play round is all the engine gets, counted from its start" {
+    const data = try testing.allocator.alloc(f32, 96000);
+    @memset(data, 0.5);
+    const sample = try Shared.create(testing.allocator, .{ .sample_rate = 48000, .channels = 1, .left = data, .right = data });
+    defer sample.release(testing.allocator);
+    var project: Project = try .init(testing.allocator);
+    defer project.deinit();
+    const kick = try project.addChannel("kick", "", null);
+    _ = try project.addNote(kick, .{ .tick = 0, .length = time.ppq, .key = 60 });
+    _ = try project.addClip(.{ .pattern = 0, .track = 0, .start = 0, .length = 4 * bar_ticks });
+    // Two seconds of audio from the second bar: a bar at 120 BPM, with fades.
+    const stem = try project.addAudioClip("stem", "/stems/stem.wav", sample, 1, bar_ticks);
+    project.clips.items[stem].fade_in = 100;
+    project.clips.items[stem].fade_out = 100;
+    project.mode = .song;
+    project.loop = .{ bar_ticks + bar_ticks / 2, 2 * bar_ticks + bar_ticks / 2 };
+    const graph = try project.compile(testing.allocator);
+    defer graph.destroy(testing.allocator);
+    try testing.expectEqual(bar_ticks + bar_ticks / 2, graph.start_tick);
+    try testing.expectEqual(bar_ticks, graph.loop_ticks);
+    const slot = project.clips.items[stem].audio.?;
+    // The audio from where the part cuts into it, without the fade in it left behind; the
+    // pattern's note of the third bar, half a bar in.
+    try testing.expectEqualSlices(NoteEvent, &.{
+        .{ .tick = 0, .slot = slot, .length = bar_ticks / 2, .audio = true, .offset = bar_ticks / 2, .fade_out = 100 },
+        .{ .tick = bar_ticks / 2, .slot = project.channels.items[kick].slot, .length = time.ppq, .key = 60 },
+    }, graph.events);
+    // A render is of the whole song.
+    const whole = try project.compileAs(testing.allocator, .song);
+    defer whole.destroy(testing.allocator);
+    try testing.expectEqual(0, whole.start_tick);
+    try testing.expectEqual(4 * bar_ticks, whole.loop_ticks);
 }
 
 test "a track solos, and again brings the others back" {

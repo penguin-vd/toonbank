@@ -20,7 +20,7 @@ pub const Picture = struct {
 };
 
 /// Who opened the list, so the choice goes back to them.
-pub const Owner = enum { snap, patterns, piano_channel, piano_edit, piano_lane, playlist_brush, playlist_edit, mixer_send, mixer_effect, channels_add, channel_insert };
+pub const Owner = enum { snap, patterns, piano_channel, piano_edit, piano_lane, playlist_brush, playlist_edit, playlist_clip, playlist_lane, playlist_track, playlist_pattern, playlist_ruler, mixer_send, mixer_effect, channels_add, channel_insert, channel_menu, mixer_strip, browser_file, color };
 
 pub const max_items = 64;
 
@@ -52,8 +52,23 @@ pub const List = struct {
     /// Tiles in this many columns in place of a list.
     columns: usize = 0,
     picture: ?Picture = null,
+    /// The tiles are small squares of their picture alone: colours to choose from.
+    swatches: bool = false,
     /// In a list, the picture's width before each label.
     picture_width: f32 = 0,
+
+    /// A list at `point` and not below a button: what a right click there is about.
+    pub fn context(owner: Owner, point: rl.Vector2) List {
+        return .{ .owner = owner, .anchor = .{ .x = point.x, .y = point.y - metrics.gap, .width = 0, .height = 0 }, .width = metrics.wide };
+    }
+
+    fn tileWidth(self: *const List) f32 {
+        return if (self.swatches) metrics.swatch else metrics.tile_width;
+    }
+
+    fn tileHeight(self: *const List) f32 {
+        return if (self.swatches) metrics.swatch else metrics.tile_height;
+    }
 
     /// Adds an item; past `max_items` they are left out.
     pub fn add(self: *List, label: []const u8, extra: struct { hint: [:0]const u8 = "", dot: ?rl.Color = null, enabled: bool = true, divided: bool = false }) void {
@@ -72,8 +87,8 @@ pub const List = struct {
             const lines: f32 = @floatFromInt((self.count + self.columns - 1) / self.columns);
             const across: f32 = @floatFromInt(self.columns);
             break :blk .{
-                lines * metrics.tile_height + (lines - 1) * metrics.tile_gap + 2 * metrics.tile_pad,
-                across * metrics.tile_width + (across - 1) * metrics.tile_gap + 2 * metrics.tile_pad,
+                lines * self.tileHeight() + (lines - 1) * metrics.tile_gap + 2 * metrics.tile_pad,
+                across * self.tileWidth() + (across - 1) * metrics.tile_gap + 2 * metrics.tile_pad,
             };
         } else .{ @as(f32, @floatFromInt(self.count)) * metrics.row_height + 2 * metrics.pad, @max(self.width, self.anchor.width) };
         const below = self.anchor.y + self.anchor.height + metrics.gap;
@@ -102,10 +117,10 @@ pub const List = struct {
         const column: f32 = @floatFromInt(n % self.columns);
         const line: f32 = @floatFromInt(n / self.columns);
         return .{
-            .x = area.x + metrics.tile_pad + column * (metrics.tile_width + metrics.tile_gap),
-            .y = area.y + metrics.tile_pad + line * (metrics.tile_height + metrics.tile_gap),
-            .width = metrics.tile_width,
-            .height = metrics.tile_height,
+            .x = area.x + metrics.tile_pad + column * (self.tileWidth() + metrics.tile_gap),
+            .y = area.y + metrics.tile_pad + line * (self.tileHeight() + metrics.tile_gap),
+            .width = self.tileWidth(),
+            .height = self.tileHeight(),
         };
     }
 
@@ -151,6 +166,12 @@ pub const List = struct {
             paint.outline(at, theme.radius.control, 1, theme.color.hover);
         } else paint.rounded(at, theme.radius.control, if (chosen) theme.color.hover else if (ui.over(at)) theme.color.line else theme.color.raised);
         if (chosen) paint.outline(at, theme.radius.control, metrics.tile_ring, theme.color.accent);
+        if (self.swatches) {
+            if (self.picture) |picture| picture.draw(picture.context, n, paint.inset(at, metrics.swatch_inset));
+            // The first is the colour it has by itself: marked with a dot.
+            if (n == 0) paint.circle(at.x + at.width / 2, at.y + at.height / 2, metrics.dot / 2.0, theme.color.ground);
+            return item.enabled and ui.pressed(at);
+        }
         const inner = paint.inset(at, metrics.tile_inset);
         const label: Rect = .{ .x = inner.x, .y = inner.y + inner.height - metrics.tile_label, .width = inner.width, .height = metrics.tile_label };
         if (self.picture) |picture| picture.draw(picture.context, n, .{ .x = inner.x, .y = inner.y, .width = inner.width, .height = inner.height - metrics.tile_label - theme.space.xs });

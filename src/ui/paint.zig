@@ -45,6 +45,12 @@ pub fn circle(x: f32, y: f32, radius: f32, color: rl.Color) void {
     rl.drawCircleV(.{ .x = x, .y = y }, radius, color);
 }
 
+/// A filled triangle, whichever way round its corners are given.
+pub fn triangle(a: rl.Vector2, b: rl.Vector2, c: rl.Vector2, color: rl.Color) void {
+    rl.drawTriangle(a, b, c, color);
+    rl.drawTriangle(a, c, b, color);
+}
+
 /// A line with round ends.
 pub fn line(from: rl.Vector2, to: rl.Vector2, thickness: f32, color: rl.Color) void {
     rl.drawLineEx(from, to, thickness, color);

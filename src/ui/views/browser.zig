@@ -10,6 +10,7 @@ const paint = @import("../paint.zig");
 const text = @import("../text.zig");
 const icons = @import("../icons.zig");
 const TextField = @import("../components/text_field.zig").TextField;
+const scrollbar = @import("../components/scrollbar.zig");
 const Ui = @import("../ui.zig").Ui;
 
 const Rect = rl.Rectangle;
@@ -45,7 +46,12 @@ pub const Action = union(enum) {
     add: []const u8,
     /// Let go after dragging; where is for the caller to see.
     drop: []const u8,
+    /// A right click on a file: `Browser.menuPath` is what its menu is about.
+    menu,
 };
+
+/// What a right click on a file offers, in order.
+pub const MenuItem = enum { add, clip, replace };
 
 // Layout within the widget's content, pure so the probe can click it.
 
@@ -122,6 +128,8 @@ pub const Browser = struct {
     failure: ?anyerror = null,
     scroll: f32 = 0,
     selected: ?usize = null,
+    /// The file whose menu is open.
+    menu: ?usize = null,
     /// The file under a held mouse button, and whether it has been pulled away.
     held: ?usize = null,
     dragging: bool = false,
@@ -298,6 +306,13 @@ pub const Browser = struct {
         }) catch null;
     }
 
+    /// The path of the file whose menu was opened, if it is still listed.
+    pub fn menuPath(self: *Browser) ?[]const u8 {
+        const i = self.menu orelse return null;
+        if (i >= self.entries.len or self.entries[i].folder) return null;
+        return self.fullPath(i);
+    }
+
     pub fn frame(self: *Browser, ui: *Ui, content: Rect) Action {
         if (self.filter.frame(ui, .{ .kind = .search }, search(content), "Search this folder")) self.refilter();
 
@@ -331,6 +346,8 @@ pub const Browser = struct {
             );
         }
 
+        scrollbar.frame(ui, .{ .kind = .scroll, .index = 7 }, scrollbar.outside(area, .right), &self.scroll, area.height, @as(f32, @floatFromInt(self.shown_len)) * metrics.row_height);
+
         if (self.held) |held| {
             if (ui.input.left_down) {
                 const mouse = ui.input.mouse;
@@ -345,6 +362,14 @@ pub const Browser = struct {
             return .none;
         }
 
+        if (ui.input.right_pressed and ui.over(area)) {
+            for (self.visible(), 0..) |i, n| {
+                if (self.entries[i].folder or !ui.over(line(content, n, self.scroll, self.preview != null))) continue;
+                self.selected = i;
+                self.menu = i;
+                return .menu;
+            }
+        }
         if (!ui.pressed(area)) return .none;
         for (self.visible(), 0..) |i, n| {
             if (!ui.over(line(content, n, self.scroll, self.preview != null))) continue;

@@ -36,6 +36,9 @@ const Voice = struct {
     bend_age: u64 = 0,
     bend_source: f64 = 0,
     velocity: f32 = 1,
+    /// Where the velocity is going, a step a frame: an audio clip whose gain was changed.
+    aim: f32 = 1,
+    step: f32 = 0,
     /// The note's own balance.
     pan: [2]f32 = .{ 1, 1 },
     /// The transport tick at which the note ends, if it has a length.
@@ -50,6 +53,29 @@ const Voice = struct {
     rise: bool = false,
     /// The audio clip it plays.
     clip: ?graph_zig.Clip = null,
+    /// Read from its sample's end backwards.
+    reverse: bool = false,
+    /// An audio clip's fades.
+    shape: ?Shape = null,
+};
+
+/// An audio clip's fades as its voice plays them, in output frames.
+pub const Shape = struct {
+    /// How far into the clip the voice started.
+    into: f64 = 0,
+    length: f64,
+    fade_in: f64 = 0,
+    fade_out: f64 = 0,
+
+    /// The level at `age` frames into the voice.
+    fn at(self: Shape, age: u64) f32 {
+        const position = self.into + @as(f64, @floatFromInt(age));
+        var level: f64 = 1;
+        if (position < self.fade_in) level = position / self.fade_in;
+        const left = self.length - position;
+        if (left < self.fade_out) level *= @max(0, left) / self.fade_out;
+        return @floatCast(level);
+    }
 };
 
 /// How a note starts.
@@ -66,6 +92,8 @@ pub const Note = struct {
     skip: f64 = 0,
     rise: bool = false,
     clip: ?graph_zig.Clip = null,
+    reverse: bool = false,
+    shape: ?Shape = null,
 };
 
 pub const Sampler = struct {
@@ -111,7 +139,10 @@ pub const Sampler = struct {
             .bend_source = note.skip * ratio,
             .rise = note.rise,
             .clip = note.clip,
+            .reverse = note.reverse,
+            .shape = note.shape,
             .velocity = note.velocity,
+            .aim = note.velocity,
             .pan = balance(note.pan),
             .end = note.end,
             .audition = note.audition,
@@ -207,12 +238,23 @@ pub const Sampler = struct {
         return false;
     }
 
-    /// Fades out the voices playing an audio clip `graph` doesn't have.
-    pub fn releaseClips(self: *Sampler, graph: *const RenderGraph) void {
+    /// Fades out the voices playing an audio clip `graph` doesn't have, and moves the others to
+    /// the gain and the fades their clip has in it.
+    pub fn releaseClips(self: *Sampler, graph: *const RenderGraph, frames_per_tick: f64) void {
         for (&self.voices) |*voice| {
             if (voice.sample == null or voice.fade != null) continue;
             const clip = voice.clip orelse continue;
-            if (!graph.hasClip(voice.slot, clip)) voice.fade = ramp_frames;
+            const event = graph.clipEvent(voice.slot, clip) orelse {
+                voice.fade = ramp_frames;
+                continue;
+            };
+            if (voice.shape) |*shape| {
+                shape.fade_in = @as(f64, @floatFromInt(event.fade_in)) * frames_per_tick;
+                shape.fade_out = @as(f64, @floatFromInt(event.fade_out)) * frames_per_tick;
+            }
+            if (event.velocity == voice.aim) continue;
+            voice.aim = event.velocity;
+            voice.step = (event.velocity - voice.velocity) / ramp_frames;
         }
     }
 
@@ -259,6 +301,10 @@ pub const Sampler = struct {
                 voice.sample = null;
                 return;
             }
+            if (voice.velocity != voice.aim) {
+                voice.velocity += voice.step;
+                if ((voice.step > 0) == (voice.velocity >= voice.aim)) voice.velocity = voice.aim;
+            }
             var level = voice.velocity;
             if (voice.fade) |remaining| {
                 if (remaining == 0) {
@@ -269,8 +315,11 @@ pub const Sampler = struct {
                 voice.fade = remaining - 1;
             }
             if (voice.rise and voice.age < ramp_frames) level *= @as(f32, @floatFromInt(voice.age)) / ramp_frames;
-            const index: usize = @intFromFloat(source);
-            const t: f32 = @floatCast(source - @as(f64, @floatFromInt(index)));
+            if (voice.shape) |shape| level *= shape.at(voice.age);
+            // Backwards, the same frames from the other end.
+            const place = if (voice.reverse) @max(0, end - 1 - source) else source;
+            const index: usize = @intFromFloat(place);
+            const t: f32 = @floatCast(place - @as(f64, @floatFromInt(index)));
             const g = gain.at(gain.elapsed + i + 1);
             l.* += read(data.left, index, t) * level * g[0] * voice.pan[0];
             r.* += read(data.right, index, t) * level * g[1] * voice.pan[1];

@@ -163,6 +163,17 @@ const Probe = struct {
         self.frame(.{ .left_released = true });
     }
 
+    fn rightClickAt(self: *Probe, point: rl.Vector2) void {
+        self.mouse = point;
+        self.frame(.{ .right_pressed = true, .right_down = true });
+        self.frame(.{});
+    }
+
+    /// Item `n` of the list that is open.
+    fn item(self: *Probe, n: usize) Rect {
+        return dropdown.List.row(self.app.dialog.dropdown.rect(width, height), n);
+    }
+
     fn doubleClick(self: *Probe, area: Rect) void {
         self.click(area);
         self.click(area);
@@ -254,8 +265,9 @@ const Probe = struct {
         const x = margin + theme.browser.width + margin;
         const across = area.width - margin - x;
         const upper = @min(@round(tall * 0.5), tall - margin - theme.channels.min_height);
-        var windows: desktop.Desktop = .{};
+        var windows: desktop.Desktop = .{ .tidy = false };
         windows.windows.set(.browser, .{ .open = true });
+        windows.windows.set(.playlist, .{});
         windows.windows.set(.playlist, .{ .open = true, .placed = .{ .x = x, .y = margin, .width = across, .height = upper } });
         windows.windows.set(.channels, .{ .open = true, .placed = .{ .x = x, .y = margin + upper + margin, .width = across, .height = tall - upper - margin } });
         self.app.desktop = windows;
@@ -573,8 +585,27 @@ fn run(gpa: std.mem.Allocator, io: std.Io, fonts: *const Fonts, shot: ?[:0]const
     try settingsDialog(p, bar, shot);
     try saving(p, &project, bar, shot);
     try remembering(gpa, p);
+    try layoutKept(p);
     // Last: it opens a project of its own.
     if (plugin_folder != null) try plugins(p, &project, bar, shot);
+}
+
+/// A project's file keeps where its widgets were, and opening it puts them back.
+fn layoutKept(p: *Probe) !void {
+    const path = projects_folder ++ "/layout.toonbank";
+    p.layOut();
+    p.app.desktop.close(.channels);
+    p.frames(1);
+    const there = p.rect(.playlist);
+    try expect(p.app.saveProject(path), "the project saves");
+    // Everything elsewhere, then the file again.
+    p.app.desktop = .{};
+    p.app.toggleWidget(.mixer);
+    p.frames(1);
+    p.app.openProject(path);
+    try p.load();
+    try expect(p.app.desktop.isOpen(.playlist) and !p.app.desktop.isOpen(.channels) and !p.app.desktop.isOpen(.mixer), "opening a project opens the widgets it was saved with");
+    try expect(std.meta.eql(p.rect(.playlist), there), "where they were, as large as they were");
 }
 
 /// The channels' routing to the mixer, and the mixer's strips.
@@ -1384,7 +1415,7 @@ fn recovering(p: *Probe, project: *core.project.Project, shot: ?[:0]const u8) !v
 fn remembering(gpa: std.mem.Allocator, p: *Probe) !void {
     p.app.desktop = .{};
     p.pause();
-    p.app.toggleWidget(.playlist);
+    p.app.toggleWidget(.piano);
     p.app.toggleWidget(.channels);
     p.frames(1);
 
@@ -1392,9 +1423,9 @@ fn remembering(gpa: std.mem.Allocator, p: *Probe) !void {
     defer project.deinit();
     var next: App = try .init(gpa, p.io, p.app.engine, &project, settings);
     defer next.deinit();
-    try expect(next.desktop.isOpen(.playlist) and !next.desktop.isOpen(.channels), "the open widgets come back");
+    try expect(next.desktop.isOpen(.piano) and next.desktop.isOpen(.playlist) and !next.desktop.isOpen(.channels), "the open widgets come back");
     try expect(next.desktop.isOpen(.browser), "and the browser always opens");
-    try expect(next.desktop.windows.get(.playlist).placed == null, "where they open is as always");
+    try expect(next.desktop.windows.get(.piano).placed == null and next.desktop.tidy, "where they open is as always");
 }
 
 /// With `--shot x.png`, keeps x-`name`.png.
@@ -1413,12 +1444,31 @@ fn openings(p: *Probe, bar: dock.Layout) !void {
     const taken = margin + theme.browser.width;
     const beside: Rect = .{ .x = taken, .y = area.y, .width = area.width - taken, .height = area.height };
     for (std.enums.values(WindowId)) |id| {
-        try expect(p.app.desktop.isOpen(id) == (id == .browser or id == .channels), "the browser and the channels are open at the start");
+        try expect(p.app.desktop.isOpen(id) == (id == .browser or id == .channels or id == .playlist), "the browser, the playlist and the channels are open at the start");
     }
     const panel = p.rect(.browser);
     try expect(panel.x == margin and panel.height == area.height - 2 * margin, "the browser runs down the left");
+    // The others lay themselves out beside it: the playlist above, the rest below.
+    const upper = p.rect(.playlist);
+    const lower = p.rect(.channels);
+    try expect(upper.x >= panel.x + panel.width and upper.y + upper.height <= lower.y and lower.x == upper.x and lower.width == upper.width, "the playlist and the channels share the room beside it");
+    try expect(upper.x + upper.width == area.x + area.width - margin and lower.y + lower.height == area.y + area.height - margin, "all of it");
+    p.app.toggleWidget(.mixer);
+    p.frames(1);
+    const beside_it = p.rect(.mixer);
+    // In the smallest window they can't all be as large as they must: they overlap there.
+    if (width >= theme.window.width and height >= theme.window.height) try expect(beside_it.y == p.rect(.channels).y and beside_it.x > p.rect(.channels).x and p.rect(.playlist).y + p.rect(.playlist).height <= beside_it.y, "a widget that opens takes a place among them");
+    p.app.toggleWidget(.mixer);
+    p.frames(1);
+    try expect(std.meta.eql(p.rect(.channels), lower), "and gives it back when it closes");
+    // Moved by hand, they stay where they are put: as the rest of this goes.
+    p.app.desktop.tidy = false;
+    p.app.desktop.close(.playlist);
+    p.app.desktop.windows.getPtr(.playlist).placed = null;
+    p.app.desktop.windows.getPtr(.channels).placed = null;
+    p.app.desktop.windows.getPtr(.mixer).placed = null;
+    p.frames(1);
     const channels_at_start = p.rect(.channels);
-    try expect(centredIn(channels_at_start, beside) and channels_at_start.x >= panel.x + panel.width, "the channels sit beside it");
 
     // The browser stays put.
     const title: rl.Vector2 = .{ .x = panel.x + 40, .y = panel.y + 20 };
@@ -1478,8 +1528,8 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.clickAt(p.onTrack(3.4, 1));
     p.pause();
     const unwanted = p.onTrack(3.5, 1);
-    p.drag(unwanted, unwanted, .right);
-    try expect(clips.items.len == 2, "right click erases a clip");
+    p.drag(unwanted, .{ .x = unwanted.x + 20, .y = unwanted.y }, .right);
+    try expect(clips.items.len == 2, "a right drag erases a clip");
     const layout = p.lanes();
     const header = p.app.playlist.header(layout, 0).light;
     p.click(header);
@@ -1668,6 +1718,8 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.clickAt(p.onTrack(0.4, 2));
     try expect(!p.app.desktop.isOpen(.piano), "an audio clip has no pattern to open");
     p.pause();
+    try playlistMenus(p, project);
+    p.pause();
     p.click(try p.file("more"));
 
     // Song mode plays the playlist, and the ruler seeks in it.
@@ -1691,6 +1743,224 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.click(bar.pattern);
     p.frames(2);
     try expect(project.mode == .pattern and p.app.dialog == .none, "and the pattern's tile goes back to the pattern");
+}
+
+/// What a right click offers in the playlist and the channels, an audio clip's gain, and the trim
+/// by a clip's start; undone again at the end.
+fn playlistMenus(p: *Probe, project: *core.project.Project) !void {
+    var before = try project.clone(p.app.gpa);
+    defer before.deinit();
+    const clips = &project.clips;
+    const list = &project.channels;
+    p.layOut();
+    p.pause();
+    core.clips.selectAll(clips.items, false);
+    // Close enough for the stem's clip to show its gain.
+    const zoom = p.app.playlist.bar_width;
+    const tall = p.app.playlist.track_height;
+    p.app.playlist.bar_width = 120;
+    p.app.playlist.track_height = 30;
+    defer p.app.playlist.bar_width = zoom;
+    defer p.app.playlist.track_height = tall;
+
+    // The stem on the third track.
+    const audio = clips.items.len - 1;
+    const stem = clips.items[audio];
+    const tag = p.app.playlist.gainTag(&p.app, p.lanes().lanes, stem) orelse return error.NoGainTag;
+    const grip = paint.middleOf(tag);
+    p.drag(grip, .{ .x = grip.x, .y = grip.y - 30 }, .left);
+    try expect(@abs(core.clips.decibels(clips.items[audio].gain) - 3) < 0.01 and clips.items[audio].start == stem.start, "a drag on an audio clip's gain sets it, and leaves the clip where it is");
+    {
+        const song = try project.compileAs(p.app.gpa, .song);
+        defer song.destroy(p.app.gpa);
+        try expect(song.clipGain(stem.audio.?, .{ .tick = stem.start, .length = stem.length, .offset = 0 }).? == clips.items[audio].gain, "which the song plays it at");
+    }
+    p.pause();
+    p.doubleClick(tag);
+    try expect(clips.items[audio].gain == 1, "a double click puts it back");
+    p.pause();
+
+    // Its fades, by the squares at the top of its waveform; and backwards, and as loud as it goes.
+    const fade_in = paint.middleOf(p.app.playlist.fadeHandle(p.lanes().lanes, stem, .in) orelse return error.NoFadeHandle);
+    p.drag(fade_in, .{ .x = fade_in.x + 30, .y = fade_in.y }, .left);
+    try expect(clips.items[audio].fade_in == 30 * bar_ticks / 120 and clips.items[audio].start == stem.start and clips.items[audio].length == stem.length, "a drag on an audio clip's corner fades it in, and neither moves nor trims it");
+    p.pause();
+    const fade_out = paint.middleOf(p.app.playlist.fadeHandle(p.lanes().lanes, stem, .out).?);
+    p.drag(fade_out, .{ .x = fade_out.x - 15, .y = fade_out.y }, .left);
+    try expect(clips.items[audio].fade_out == 15 * bar_ticks / 120 and clips.items[audio].length == stem.length, "and out, from its other corner");
+    p.pause();
+    p.rightClickAt(p.onTrack(0.4, 2));
+    p.click(p.item(@backingInt(playlist.ClipItem.reverse)));
+    try expect(clips.items[audio].reverse, "Reverse plays an audio clip backwards");
+    p.pause();
+    p.rightClickAt(p.onTrack(0.4, 2));
+    p.click(p.item(@backingInt(playlist.ClipItem.normalize)));
+    try expect(clips.items[audio].gain != 1, "Normalize sets its gain by its loudest frame");
+    p.pause();
+    for (0..4) |_| p.frame(.{ .command = .undo });
+    try expect(std.meta.eql(clips.items[audio], blk: {
+        var same = stem;
+        same.selected = clips.items[audio].selected;
+        break :blk same;
+    }), "and each is a step to undo");
+    core.clips.selectAll(clips.items, false);
+    p.pause();
+
+    // A clip's menu: on the clip clicked, which it selects.
+    const count = clips.items.len;
+    p.rightClickAt(p.onTrack(0.4, 2));
+    try expect(p.app.dropdownOpen(.playlist_clip) and clips.items[audio].selected, "a right click on a clip opens its menu and selects it");
+    p.click(p.item(@backingInt(playlist.ClipItem.split)));
+    try expect(clips.items.len == count + 1 and clips.items[count].offset > 0 and clips.items[count].end() == stem.end(), "Split here cuts the clip where the menu was asked for");
+    p.pause();
+    const channels_before = list.items.len;
+    p.rightClickAt(p.onTrack(0.25, 2));
+    p.click(p.item(@backingInt(playlist.ClipItem.make_unique)));
+    const own = clips.items[audio].audio.?;
+    try expect(list.items.len == channels_before + 1 and own != stem.audio.? and clips.items[count].audio.? == own, "make unique gives the selected audio clips a channel of their own");
+    try expect(std.mem.eql(u8, list.items[project.channelIn(own).?].name, "stem #2"), "named after the one it came from");
+    p.pause();
+    p.rightClickAt(p.onTrack(0.25, 2));
+    p.click(p.item(@backingInt(playlist.ClipItem.copy)));
+    p.pause();
+
+    // A lane's menu pastes where it was asked for.
+    const pasted = clips.items.len;
+    p.rightClickAt(p.onTrack(2.02, 3));
+    try expect(p.app.dropdownOpen(.playlist_lane), "a right click on an empty place opens the lane's menu");
+    p.click(p.item(@backingInt(playlist.LaneItem.paste)));
+    try expect(clips.items.len == pasted + 2 and clips.items[pasted].start == 2 * bar_ticks and clips.items[pasted].track == 3, "Paste here puts the clipboard there");
+    p.pause();
+    p.rightClickAt(p.onTrack(0.1, 3));
+    p.frame(.{ .escape = true });
+    try expect(p.app.dialog == .none and clips.items.len == pasted + 2, "Escape closes a menu");
+
+    // A clip's start trims, and its end stays.
+    const first = clips.items[0];
+    const left = p.onTrack(@as(f64, @floatFromInt(first.start)) / bar_ticks, first.track);
+    p.pause();
+    p.drag(.{ .x = left.x + 3, .y = left.y }, p.onTrack(@as(f64, @floatFromInt(first.start)) / bar_ticks + 1, first.track), .left);
+    try expect(clips.items[0].start == first.start + bar_ticks and clips.items[0].end() == first.end(), "a clip trims by its left end");
+    p.pause();
+
+    // A track's name and a pattern have menus too.
+    const name = p.app.playlist.header(p.lanes(), 3).name;
+    p.rightClickAt(paint.middleOf(name));
+    try expect(p.app.dropdownOpen(.playlist_track), "a right click on a track's name opens its menu");
+    p.click(p.item(@backingInt(playlist.TrackItem.solo)));
+    try expect(project.muted_tracks[0] and !project.muted_tracks[3], "which solos it");
+    p.pause();
+    const patterns = project.patterns.items.len;
+    p.rightClickAt(paint.middleOf(p.lanes().pattern(0, 0)));
+    try expect(p.app.dropdownOpen(.playlist_pattern), "a right click on a pattern opens its menu");
+    p.click(p.item(@backingInt(playlist.PatternItem.duplicate)));
+    try expect(project.patterns.items.len == patterns + 1 and project.current == patterns, "which copies it");
+    p.pause();
+    p.rightClickAt(paint.middleOf(p.lanes().pattern(patterns, 0)));
+    p.click(p.item(@backingInt(playlist.PatternItem.delete)));
+    try expect(project.patterns.items.len == patterns, "or deletes it");
+    p.pause();
+    p.rightClickAt(paint.middleOf(p.lanes().pattern(0, 0)));
+    p.click(p.item(@backingInt(playlist.PatternItem.rename)));
+    p.typeText("Intro");
+    p.frame(.{ .enter = true });
+    var named: [32]u8 = undefined;
+    try expect(std.mem.eql(u8, project.patternName(0, &named), "Intro") and std.mem.eql(u8, project.patternName(1, &named), "Pattern 2"), "or names it");
+    p.pause();
+
+    // A file in the browser: a channel of it, without the double click.
+    const files = list.items.len;
+    p.rightClickAt(paint.middleOf(try p.file("stem.wav")));
+    try expect(p.app.dropdownOpen(.browser_file), "a right click on a file opens its menu");
+    p.click(p.item(@backingInt(browser.MenuItem.add)));
+    try p.load();
+    try expect(list.items.len == files + 1, "which adds it as a channel");
+    p.pause();
+
+    // Ctrl and a drag along the ruler set the part of the song that plays round.
+    const was = project.mode;
+    const ruler_y = p.lanes().ruler.y + 8;
+    p.mouse = .{ .x = p.onTrack(1, 0).x, .y = ruler_y };
+    p.frame(.{ .left_pressed = true, .left_down = true, .ctrl = true });
+    p.mouse = .{ .x = p.onTrack(2, 0).x, .y = ruler_y };
+    p.frame(.{ .left_down = true, .ctrl = true });
+    p.frame(.{ .left_released = true });
+    p.frames(2);
+    try expect(project.loop != null and project.loop.?[0] == bar_ticks and project.loop.?[1] == 2 * bar_ticks, "Ctrl and a drag on the ruler loop a part of the song");
+    try expect(p.app.engine.graph.?.start_tick == bar_ticks and p.app.engine.graph.?.loop_ticks == bar_ticks, "which is all the engine plays");
+    p.pause();
+    p.frame(.{ .left_pressed = true, .left_down = true, .ctrl = true });
+    p.frame(.{ .left_released = true });
+    try expect(project.loop == null, "and Ctrl and a click play all of it again");
+    // The ruler's menu does the same without the key.
+    p.rightClickAt(.{ .x = p.onTrack(1.3, 0).x, .y = ruler_y });
+    try expect(p.app.dropdownOpen(.playlist_ruler), "a right click on the ruler opens its menu");
+    p.click(p.item(@backingInt(playlist.RulerItem.loop_bar)));
+    try expect(project.loop != null and project.loop.?[0] == bar_ticks and project.loop.?[1] == 2 * bar_ticks, "Loop this bar plays the bar under it round");
+    p.pause();
+    p.rightClickAt(.{ .x = p.onTrack(1.3, 0).x, .y = ruler_y });
+    p.click(p.item(@backingInt(playlist.RulerItem.loop_all)));
+    try expect(project.loop == null, "and Play all of it lets go of it");
+    p.app.setMode(was);
+    p.frames(2);
+    p.pause();
+
+    // F1 shows what the keys and the mouse do; the widgets arrange themselves side by side.
+    p.frame(.{ .command = .help });
+    try expect(p.app.dialog == .help, "F1 opens the keys and gestures");
+    p.frame(.{ .escape = true });
+    try expect(p.app.dialog == .none, "and Escape closes them");
+    p.app.desktop.windows.getPtr(.playlist).placed = .{ .x = 300, .y = 40, .width = 700, .height = 300 };
+    p.app.desktop.windows.getPtr(.channels).placed = .{ .x = 320, .y = 80, .width = 700, .height = 300 };
+    p.frame(.{ .command = .arrange });
+    const upper = p.rect(.playlist);
+    const lower = p.rect(.channels);
+    try expect(upper.y + upper.height <= lower.y and upper.x == lower.x and upper.width == lower.width, "Arrange lays the open widgets out without one over another");
+    p.layOut();
+    p.pause();
+
+    // And a channel: a new name, and a copy.
+    p.mouse = paint.middleOf(channels.list(p.content(.channels)));
+    p.frame(.{ .wheel = 20 });
+    const rack = list.items.len;
+    p.rightClickAt(paint.middleOf(p.row(0).name));
+    try expect(p.app.dropdownOpen(.channel_menu) and p.app.selected == 0, "a right click on a channel opens its menu");
+    p.click(p.item(@backingInt(channels.MenuItem.rename)));
+    p.typeText("!");
+    p.frame(.{ .enter = true });
+    try expect(std.mem.endsWith(u8, list.items[0].name, "!") and list.items.len == rack, "Rename takes a new name");
+    p.pause();
+    p.rightClickAt(paint.middleOf(p.row(0).name));
+    p.click(p.item(@backingInt(channels.MenuItem.duplicate)));
+    try expect(list.items.len == rack + 1 and list.items[rack].sample == list.items[0].sample and p.app.selected == rack, "Duplicate adds a copy with the same sample");
+    p.pause();
+    p.rightClickAt(paint.middleOf(p.row(0).name));
+    p.click(p.item(@backingInt(channels.MenuItem.color)));
+    try expect(p.app.dropdownOpen(.color), "Colour lists the colours");
+    const colors = p.app.dialog.dropdown;
+    p.click(colors.itemRect(colors.rect(width, height), 3));
+    try expect(list.items[0].color.? == 2 and project.channelHue(list.items[0].slot) == 2, "and a pick gives the channel that colour");
+    p.pause();
+    // Held by its name and dragged down a row, a channel changes places with the next.
+    const first_slot = list.items[0].slot;
+    p.drag(paint.middleOf(p.row(0).name), paint.middleOf(p.row(1).name), .left);
+    try expect(list.items[1].slot == first_slot and p.app.selected == 1, "a channel dragged past another takes its place");
+    p.pause();
+    p.drag(paint.middleOf(p.row(1).name), paint.middleOf(p.row(0).name), .left);
+    try expect(list.items[0].slot == first_slot, "and back");
+    p.pause();
+    p.rightClickAt(paint.middleOf(p.row(0).name));
+    p.click(p.item(@backingInt(channels.MenuItem.solo)));
+    try expect(!list.items[0].params.muted and list.items[1].params.muted, "Solo mutes the others");
+    p.pause();
+
+    for (0..60) |_| {
+        if (project.sameContent(&before)) break;
+        p.frame(.{ .command = .undo });
+    }
+    try expect(project.sameContent(&before), "and all of it undoes");
+    core.clips.selectAll(clips.items, false);
+    p.app.selected = null;
 }
 
 /// The playlist's tools, its edit menu and its tracks' names; undone again at the end.
@@ -1940,6 +2210,61 @@ fn pictures(p: *Probe, project: *core.project.Project, bar: dock.Layout, path: [
     p.picture = path;
     p.frame(.{});
     core.clips.selectAll(project.clips.items, false);
+    {
+        // The colours a pattern can take.
+        p.mouse = paint.middleOf(p.lanes().pattern(1, 0));
+        p.frames(1);
+        p.app.pickColor(.{ .pattern = 1 });
+        var colors_buffer: [512]u8 = undefined;
+        p.picture = try std.fmt.bufPrintSentinel(&colors_buffer, "{s}-colors.png", .{path[0 .. path.len - std.fs.path.extension(path).len]}, 0);
+        p.frame(.{});
+        p.frame(.{ .escape = true });
+    }
+    {
+        p.frame(.{ .command = .help });
+        var help_buffer: [512]u8 = undefined;
+        p.picture = try std.fmt.bufPrintSentinel(&help_buffer, "{s}-help.png", .{path[0 .. path.len - std.fs.path.extension(path).len]}, 0);
+        p.frame(.{});
+        p.frame(.{ .escape = true });
+    }
+    {
+        var cursors_buffer: [512]u8 = undefined;
+        @import("ui/cursor.zig").save(try std.fmt.bufPrintSentinel(&cursors_buffer, "{s}-cursors.png", .{path[0 .. path.len - std.fs.path.extension(path).len]}, 0));
+    }
+    // A clip's menu, on the stem with a gain of its own.
+    {
+        p.click(bar.stop);
+        const zoom = p.app.playlist.bar_width;
+        p.app.playlist.bar_width = 150;
+        defer p.app.playlist.bar_width = zoom;
+        const last = project.clips.items.len - 1;
+        if (project.clips.items[last].audio != null) {
+            _ = core.clips.setGain(&project.clips.items[last], -4.5);
+            project.clips.items[last].fade_in = project.clips.items[last].length / 5;
+            project.clips.items[last].fade_out = project.clips.items[last].length / 3;
+            p.app.dirty = true;
+            p.frames(2);
+            // And a part of the song set to play round.
+            project.loop = .{ bar_ticks, 3 * bar_ticks };
+            p.app.dirty = true;
+            p.frames(2);
+            var loop_buffer: [512]u8 = undefined;
+            p.picture = try std.fmt.bufPrintSentinel(&loop_buffer, "{s}-loop.png", .{path[0 .. path.len - std.fs.path.extension(path).len]}, 0);
+            p.frame(.{});
+            project.loop = null;
+            p.app.dirty = true;
+            p.rightClickAt(p.onTrack(0.5, 3));
+            p.mouse = paint.middleOf(p.item(@backingInt(playlist.ClipItem.split)));
+            var menu_buffer: [512]u8 = undefined;
+            p.picture = try std.fmt.bufPrintSentinel(&menu_buffer, "{s}-clip.png", .{path[0 .. path.len - std.fs.path.extension(path).len]}, 0);
+            p.frame(.{});
+            p.frame(.{ .escape = true });
+            _ = core.clips.setGain(&project.clips.items[last], 0);
+            project.clips.items[last].fade_in = 0;
+            project.clips.items[last].fade_out = 0;
+            core.clips.selectAll(project.clips.items, false);
+        }
+    }
     project.track_names = @splat(.{});
 
     p.click(bar.stop);

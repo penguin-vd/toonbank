@@ -35,6 +35,7 @@ pub const TextField = struct {
     /// Returns whether the text changed.
     pub fn frame(self: *TextField, ui: *Ui, id: ui_zig.Id, area: rl.Rectangle, placeholder: []const u8) bool {
         if (ui.pressed(area)) ui.focus = id;
+        if (ui.over(area)) ui.cursor = .text;
         var focused = ui.focus.eql(id);
         const before = self.len;
         var changed = false;

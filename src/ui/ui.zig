@@ -24,7 +24,7 @@ pub const Layer = union(enum) {
 
 /// Names a widget across frames.
 pub const Id = struct {
-    kind: enum { none, tempo, pan, volume, pitch, file, search, note, erase, lane, lane_reset, keys, clip, ruler, track, name, insert_pan, insert_volume, send_level, effect_param, channel_name },
+    kind: enum { none, tempo, pan, volume, pitch, file, search, note, erase, lane, lane_reset, keys, clip, clip_gain, clip_fade_in, clip_fade_out, ruler, scroll, track, pattern_name, insert_name, name, insert_pan, insert_volume, send_level, effect_param, channel_name },
     index: u32 = 0,
 
     pub const none: Id = .{ .kind = .none };
@@ -33,6 +33,9 @@ pub const Id = struct {
         return a.kind == b.kind and a.index == b.index;
     }
 };
+
+/// The mouse's shape: what a press or a drag from here would do.
+pub const Cursor = enum { arrow, horizontal, vertical, text, draw, paint, select, slice, erase, mute };
 
 pub const DragOptions = struct {
     min: f64,
@@ -69,6 +72,9 @@ pub const Ui = struct {
     clicked_id: Id = .none,
     clicked_at: f64 = -1,
 
+    /// The mouse's shape this frame; whoever is under it sets it.
+    cursor: Cursor = .arrow,
+
     /// Describes what the mouse is on; drawn beside it.
     tooltip_buffer: [160]u8 = undefined,
     tooltip_len: usize = 0,
@@ -76,6 +82,7 @@ pub const Ui = struct {
     pub fn begin(self: *Ui, input: Input) void {
         self.input = input;
         self.tooltip_len = 0;
+        self.cursor = .arrow;
         self.press_taken = false;
         self.clip_depth = 0;
         self.layer = .none;
@@ -155,6 +162,8 @@ pub const Ui = struct {
     /// new value when it changes.
     pub fn drag(self: *Ui, id: Id, area: rl.Rectangle, value: f64, options: DragOptions) ?f64 {
         var new = value;
+        // Only while it is held: over a knob the mouse would hide its needle.
+        if (self.active.eql(id)) self.cursor = .vertical;
         if (self.pressed(area)) {
             if (self.doubleClick(id)) {
                 new = options.default;

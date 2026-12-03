@@ -295,7 +295,7 @@ pub const Effect = struct {
                 .per_notch = theme.feel.knob_per_notch,
                 .fill = switch (where) {
                     .effect => |at| mixer.insertColor(app, at.insert),
-                    .channel => |slot| theme.channelColor(slot),
+                    .channel => |slot| theme.channelColor(app.project.channelHue(slot)),
                 },
             })) |position| switch (where) {
                 .effect => |at| app.setPluginParam(at.insert, at.slot, param.id, position),

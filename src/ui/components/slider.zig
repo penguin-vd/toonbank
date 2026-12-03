@@ -22,6 +22,7 @@ pub fn slider(ui: *Ui, id: ui_zig.Id, area: rl.Rectangle, position: f32, options
         if (ui.doubleClick(id)) new = options.default else ui.active = id;
     }
     // Follows the mouse while held, but not on the frame of a double click.
+    if (ui.active.eql(id)) ui.cursor = .horizontal;
     if (ui.active.eql(id) and ui.input.left_down) {
         new = (ui.input.mouse.x - area.x - half) / (area.width - 2 * half);
     }

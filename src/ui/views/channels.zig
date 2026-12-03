@@ -1,5 +1,6 @@
 //! The channels widget: a row per channel with its mute, knobs, the mixer insert it plays into,
-//! and a picture of its notes in the pattern that opens the piano roll.
+//! and a picture of its notes in the pattern that opens the piano roll. A right click on a row
+//! opens the channel's menu.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -16,7 +17,9 @@ const window = @import("../components/window.zig");
 const dropdown = @import("../components/dropdown.zig");
 const mixer = @import("mixer.zig");
 const ui_zig = @import("../ui.zig");
+const TextField = @import("../components/text_field.zig").TextField;
 const App = @import("../app.zig").App;
+const scrollbar = @import("../components/scrollbar.zig");
 
 const Rect = rl.Rectangle;
 const Fonts = text.Fonts;
@@ -133,6 +136,9 @@ pub const Row = struct {
     }
 };
 
+/// What a right click on a channel offers, in order.
+pub const MenuItem = enum { piano, plugin, rename, color, solo, duplicate, delete };
+
 /// The column names, at the x of the first row's parts.
 const columns = [_]struct { label: [:0]const u8, part: enum { name, pan, volume, pitch, insert } }{
     .{ .label = "Channel", .part = .name },
@@ -150,12 +156,19 @@ pub const Channels = struct {
     rescan_item: ?usize = null,
     /// The channel whose insert list is open.
     routing: usize = 0,
+    /// The slot of the channel whose menu is open.
+    menu: u8 = 0,
+    /// The slot of the channel whose name is being typed, in `name`.
+    naming: ?u8 = null,
+    name: TextField = .{ .icon = false },
+    /// The slot of the channel held by its name: dragged past another, it takes its place.
+    held: ?u8 = null,
 
     pub fn frame(self: *Channels, app: *App, rect: Rect) void {
         const ui = &app.ui;
         const bar: Bar = .init(rect);
         var name_buffer: [24]u8 = undefined;
-        ui.fonts.drawIn(.body, text.format(&name_buffer, "Pattern {d}", .{app.project.current + 1}), bar.pattern, theme.color.soft, .left);
+        ui.fonts.drawIn(.body, app.project.patternName(app.project.current, &name_buffer), bar.pattern, theme.color.soft, .left);
 
         if (app.takePick(.channels_add)) |n| {
             if (n == self.rescan_item) app.rescanPlugins() else app.addInstrumentChannel(app.plugins.offers.items[self.choices[n]]);
@@ -192,6 +205,11 @@ pub const Channels = struct {
             }
         }
 
+        if (app.takePick(.channel_menu)) |n| self.menuItem(app, @fromBackingInt(@intCast(n)));
+        if (self.naming) |slot| if (!ui.focus.eql(.{ .kind = .channel_name, .index = slot })) {
+            self.naming = null;
+        };
+
         const content = window.content(rect);
         ui.pushClip(content);
         defer ui.popClip();
@@ -208,6 +226,22 @@ pub const Channels = struct {
         if (ui.over(rows) and !over_control) self.scroll -= ui.input.wheel * metrics.row_height;
         const height = @as(f32, @floatFromInt(count)) * (metrics.row_height + metrics.row_gap);
         self.scroll = std.math.clamp(self.scroll, 0, @max(0, height - rows.height));
+        scrollbar.frame(ui, .{ .kind = .scroll, .index = 6 }, scrollbar.outside(rows, .right), &self.scroll, rows.height, height);
+
+        if (self.held) |slot| {
+            const from = app.project.channelIn(slot);
+            if (!ui.input.left_down or from == null) {
+                self.held = null;
+            } else if (@abs(ui.input.mouse.y - ui.grab.y) > theme.feel.drag_threshold) {
+                const over = @floor((ui.input.mouse.y - rows.y + self.scroll) / (metrics.row_height + metrics.row_gap));
+                const to: usize = @intFromFloat(std.math.clamp(over, 0, @as(f32, @floatFromInt(count - 1))));
+                if (to != from.?) {
+                    app.project.moveChannel(from.?, to);
+                    app.selected = to;
+                    app.touch();
+                }
+            }
+        }
 
         ui.pushClip(rows);
         defer ui.popClip();
@@ -219,6 +253,23 @@ pub const Channels = struct {
             const row: Row = .init(content, i, self.scroll);
             if (row.area.y + row.area.height < rows.y or row.area.y > rows.y + rows.height) continue;
             self.channel(app, i, row);
+        }
+    }
+
+    fn menuItem(self: *Channels, app: *App, item: MenuItem) void {
+        const index = app.project.channelIn(self.menu) orelse return;
+        switch (item) {
+            .piano => app.openPiano(index),
+            .plugin => app.openInstrument(index),
+            .rename => {
+                self.naming = self.menu;
+                self.name.set(app.project.channels.items[index].name);
+                app.ui.focus = .{ .kind = .channel_name, .index = self.menu };
+            },
+            .color => app.pickColor(.{ .channel = self.menu }),
+            .solo => app.soloChannel(index),
+            .duplicate => app.copyChannel(index),
+            .delete => app.removeChannel(index),
         }
     }
 
@@ -245,9 +296,34 @@ pub const Channels = struct {
         const item = &app.project.channels.items[i];
         var params = item.params;
         const slot: u32 = item.slot;
-        const color = theme.channelColor(slot);
+        const color = theme.channelColor(app.project.channelHue(slot));
 
         if (app.selected == i) paint.rounded(row.area, theme.radius.control, theme.color.raised);
+
+        if (ui.input.right_pressed and ui.over(row.area)) {
+            app.selected = i;
+            self.menu = item.slot;
+            var menu: dropdown.List = .context(.channel_menu, ui.input.mouse);
+            for (std.enums.values(MenuItem)) |entry| menu.add(switch (entry) {
+                .piano => "Open in the piano roll",
+                .plugin => "Its plugin's parameters",
+                .rename => "Rename",
+                .color => "Colour\u{2026}",
+                .solo => "Solo",
+                .duplicate => "Duplicate",
+                .delete => "Delete",
+            }, .{
+                .hint = if (entry == .delete) "Del" else "",
+                .divided = entry == .rename or entry == .delete,
+                // A plugin's channel can't be copied: its plugin would be shared.
+                .enabled = switch (entry) {
+                    .plugin => item.plugin != null,
+                    .duplicate => item.plugin == null,
+                    else => true,
+                },
+            });
+            app.openDropdown(menu);
+        }
 
         if (mute.light(ui, row.mute, !params.muted)) params.muted = !params.muted;
         if (ui.over(row.mute)) ui.tooltip("{s}: click to {s}", .{ item.name, if (params.muted) "unmute" else "mute" });
@@ -256,12 +332,24 @@ pub const Channels = struct {
         icons.draw(if (item.plugin != null) .plug else .sound, paint.centred(row.tile, metrics.icon, metrics.icon), shown);
 
         if (ui.pressed(row.selects())) {
+            self.held = item.slot;
+            ui.grab = ui.input.mouse;
             if (item.plugin != null and ui.doubleClick(.{ .kind = .channel_name, .index = slot })) app.openInstrument(i) else app.selectAndAudition(i);
         }
 
         const title_height = Fonts.height(.strong);
         const detail_height = Fonts.height(.caption);
         const top = row.name.y + (row.name.height - title_height - detail_height) / 2;
+        const naming = self.naming != null and self.naming.? == item.slot;
+        if (naming) {
+            const field: Rect = .{ .x = row.name.x - theme.space.xs, .y = @round(row.name.y + (row.name.height - theme.dropdown.height) / 2), .width = row.name.width, .height = theme.dropdown.height };
+            if (self.name.frame(ui, .{ .kind = .channel_name, .index = slot }, field, "Channel name") and self.name.text().len > 0) {
+                app.project.renameChannel(i, self.name.text()) catch |err| app.fail("Can't rename: {s}", .{@errorName(err)});
+                app.touch();
+            }
+            // The name may be another piece of memory now.
+            return self.rest(app, i, row, params, shown);
+        }
         ui.fonts.drawIn(.strong, item.name, .{ .x = row.name.x, .y = top, .width = row.name.width, .height = title_height }, if (params.muted) theme.color.soft else theme.color.text, .left);
         var buffer: [48]u8 = undefined;
         var failed = false;
@@ -281,10 +369,17 @@ pub const Channels = struct {
         ui.fonts.drawIn(.caption, detail, .{ .x = row.name.x, .y = top + title_height, .width = row.name.width, .height = detail_height }, if (failed) theme.color.alert else theme.color.soft, .left);
         if (ui.over(row.selects())) {
             if (item.plugin) |plugin| {
-                if (failed) ui.tooltip("Not found: {s}", .{plugin.bundle}) else ui.tooltip("Double-click for its parameters, Delete to remove", .{});
-            } else if (failed) ui.tooltip("Not found: {s}. Drag a file here to replace it", .{item.path}) else ui.tooltip("Click to hear, Delete to remove", .{});
+                if (failed) ui.tooltip("Not found: {s}", .{plugin.bundle}) else ui.tooltip("Double-click for its parameters, right click for more", .{});
+            } else if (failed) ui.tooltip("Not found: {s}. Drag a file here to replace it", .{item.path}) else ui.tooltip("Click to hear, right click for more", .{});
         }
+        self.rest(app, i, row, params, shown);
+    }
 
+    /// A row's knobs, insert, plugin button and notes.
+    fn rest(self: *Channels, app: *App, i: usize, row: Row, shown_params: ChannelParams, shown: rl.Color) void {
+        const ui = &app.ui;
+        const item = &app.project.channels.items[i];
+        var params = shown_params;
         self.knobs(app, i, row, &params, shown);
         if (!std.meta.eql(params, item.params)) app.setParams(i, params);
         self.insertButton(app, i, row);
@@ -390,7 +485,8 @@ pub const Channels = struct {
             paint.fill(.{ .x = x, .y = area.y, .width = 1, .height = area.height }, if (b % 4 == 0) theme.color.hover else theme.color.line);
         }
         if (notes.len == 0) {
-            ui.fonts.drawIn(.caption, "Nothing in this pattern \u{b7} click to draw", paint.inset(area, theme.space.s), theme.color.soft, .left);
+            // Said only where the mouse is: on every empty row it is noise.
+            if (ui.over(area)) ui.fonts.drawIn(.caption, "Nothing in this pattern \u{b7} click to draw", paint.inset(area, theme.space.s), theme.color.soft, .left);
             return;
         }
         // The keys in use, spread over a few rows.

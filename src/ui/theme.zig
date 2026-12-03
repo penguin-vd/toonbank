@@ -96,6 +96,11 @@ pub const opacity = struct {
     pub const faint = 0.45;
     /// Over what lies past a pattern's end.
     pub const beyond = 0.4;
+    /// What a fade takes away of an audio clip, shaded off, and the line along it.
+    pub const fade_shade = 0.8;
+    pub const fade_edge = 0.7;
+    /// Over the lanes outside the part of the song that plays round.
+    pub const loop_dim = 0.3;
     /// A muted track's clips.
     pub const muted = 0.35;
     /// The other channels' notes behind the piano roll's own.
@@ -109,6 +114,8 @@ pub const radius = struct {
     pub const control = 6;
     /// Steps, handles and small things.
     pub const small = 4;
+    /// The grips on a clip.
+    pub const grip = 2;
 };
 
 /// Straight pieces per rounded corner.
@@ -159,6 +166,8 @@ pub const window = struct {
 pub const desktop = struct {
     pub const margin = space.m;
     pub const gap = space.m;
+    /// Of the room beside the browser, the part the upper widget gets when they lay themselves out.
+    pub const upper_share = 0.58;
 };
 
 /// The frame every widget shares.
@@ -395,6 +404,17 @@ pub const playlist = struct {
     /// From this on, the beats have lines.
     pub const beats_min = 48;
     pub const resize_edge = 8;
+    /// An audio clip's gain, after its name; shown on clips at least `gain_min_clip` wide.
+    pub const gain_width = 48;
+    pub const gain_min_clip = 72;
+    /// The squares that set an audio clip's fades, at the top corners of its waveform.
+    pub const fade_handle = 12;
+    /// What is drawn of it.
+    pub const fade_grip = 7;
+    pub const fade_line = 1;
+    pub const slice_line = 1;
+    /// The part of the song that plays round, as a bar along the ruler's foot.
+    pub const loop_bar = 3;
     pub const playhead = 2;
     pub const playhead_dot = 5;
 };
@@ -492,6 +512,27 @@ pub const field = struct {
     pub const blink_seconds = 0.5;
 };
 
+/// The mouse's own shapes (`cursor.zig`), on a square of `size`.
+pub const cursor = struct {
+    pub const size = 32;
+    /// The dark edge around the light lines.
+    pub const edge = 1.25;
+    pub const stroke = 1.6;
+    /// Half the length of a resize arrow and of the text bar.
+    pub const reach = 8;
+    pub const head = 4;
+    /// Half the cross a tool acts at, and its icon beside it.
+    pub const cross = 4;
+    pub const icon = 15;
+};
+
+pub const scrollbar = struct {
+    pub const thickness = 4;
+    /// Between what scrolls and its bar.
+    pub const gap = 3;
+    pub const thumb_min = 24;
+};
+
 pub const tooltip = struct {
     pub const pad = space.s;
     pub const height = 24;
@@ -521,10 +562,18 @@ pub const dropdown = struct {
     pub const tile_inset = 6;
     pub const tile_label = 14;
     pub const tile_ring = 1.5;
+    /// The colours to choose from, in a row of this many small squares.
+    pub const color_columns = 4;
+    pub const swatch = 34;
+    pub const swatch_inset = 5;
 };
 
 pub const dialog = struct {
     pub const width = 420;
+    /// The card of keys and gestures: two columns, each its keys and what they do.
+    pub const help_width = 860;
+    pub const help_row = 20;
+    pub const help_keys = 150;
     pub const menu_width = 240;
     pub const pad = space.l;
     /// A line of text.
@@ -587,6 +636,8 @@ pub const feel = struct {
     pub const pan_per_pixel = 0.01;
     pub const pan_per_notch = 0.05;
     pub const pitch_per_pixel = 0.1;
+    /// Decibels per pixel dragged on a clip's gain.
+    pub const gain_per_pixel = 0.1;
     /// Zoom per wheel notch with Ctrl.
     pub const zoom_per_notch = 1.15;
 };

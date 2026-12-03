@@ -207,9 +207,94 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   wheel zoom the playlist out until a long recording fits (only every 4th, 16th, ... bar then
   has a line and a number), and over the track names make the tracks taller or lower.
 - A click on the dock's position switches it between bars and beats and minutes and seconds.
+- Right click menus. On a playlist clip: cut, copy, duplicate, delete, mute, split here, make
+  unique, fit, and for an audio clip its gain back to 0 dB and its channel; the clip joins the
+  selection's menu if it is part of it, else it alone is selected. On an empty place: paste
+  here, select all, insert or remove a bar there. On a track's name: rename, mute, solo, select
+  or delete its clips (the light still solos by right click). On a pattern in the list: open,
+  duplicate, select its clips, delete. On a channel: piano roll, plugin, rename, solo,
+  duplicate, delete. A right drag still erases clips; a right click no longer does.
+- Audio clips have a gain of their own, -36 to +12 dB, after the clip's name: drag it up or
+  down, double-click for 0 dB; a selected clip takes the selection's audio clips with it. The
+  waveform is drawn at that level, and a playing clip moves to it without a click. Make unique
+  gives the selected audio clips a channel of their own (the same sample, named "stem #2"), so
+  their volume, pan and insert can differ. Project files are version 10.
+- Audio clips fade in and out: under the mouse a clip shows a small grip at each top corner of
+  its waveform, dragged sideways to set the fade (double-click for none); the fade is drawn as
+  a wedge opening from the clip's end, with the waveform as it will sound. A cut leaves each
+  half the fade at its own end. A clip's menu has Reverse (the piece it plays, turned round; an
+  arrow pointing back shows before its name) and Normalize (its gain set by its loudest frame).
+  The gain sits at the right end of the clip's title. All of it is in version 10 too.
+- Clips trim by their left end as they stretch by their right, cutting into what they play; an
+  audio clip goes no earlier than its sample begins. The mouse shows a clip's ends and its gain.
+  The slice tool shows the line it would cut along, and cuts off the snap with Alt held. Edit
+  has "Split at the playhead" (Ctrl+E): the selection, or every clip under it. A clip's title
+  stays in view when its start is scrolled out.
+- Channels can be renamed and copied, and patterns deleted, from their menus.
+- A mouse cursor of toonbank's own, drawn with the icons' lines: a pointer, the two ways to
+  drag (knobs, faders and a clip's gain up and down; sliders, a clip's ends and its fades
+  sideways; on knobs and sliders only while held, so the mouse doesn't hide them), a bar over
+  text fields, and in the playlist and the piano roll the tool in hand
+  beside a small cross where it acts.
+- Patterns and mixer inserts take names (Rename in their right click menus), shown wherever the
+  pattern or the insert is; without one they stay "Pattern n" and their first channel's name.
+  A right click on a mixer strip also resets its fader and pan; on a file in the browser it adds
+  the file as a channel, places it on the playlist at the playhead, or puts it on the selected
+  channel; on an empty place in the piano roll it opens the edit menu there (on a note it
+  erases, as before).
+
+- Scroll bars: thin ones beside whatever scrolls (the playlist's lanes and patterns, the piano
+  roll, the mixer's inserts, the channels, the browser's files), in the margin already there.
+  They show where the view is and drag it; nothing is drawn while everything fits.
+- A part of the song can play round: Ctrl and a drag along the playlist's ruler set it (on the
+  snap), Ctrl and a click play all of it again. The part is marked along the ruler and the
+  rest of the lanes dimmed; the playhead, a seek and what plugins are told stay places in the
+  song. A render is always of the whole song. Saved with the project.
+- Colours to choose: "Colour…" in a channel's and a pattern's menu lists the palette, the
+  first being the one it has by itself. Clips, notes, mixer strips and lists follow.
+- A channel held by its name and dragged past another takes its place in the rack.
+- A project remembers which widgets were open, where and how large, and opens that way; a file
+  from before opens with the widgets as they are.
+- The render dialog names a named pattern.
+- The widgets lay themselves out: the playlist above, the others in a row below it, filling
+  the room beside the browser, and again as one opens or closes or the window changes size.
+  Moving or resizing one by hand ends that, and they stay where they are put; "Arrange the
+  widgets" starts it again. A new project opens with the playlist and the channels. A project
+  saved while they kept themselves so opens that way in any window.
+- A channel with nothing in the pattern says so only under the mouse.
+- F1, or "Keys and gestures" in the project menu, shows what isn't on a button: the keys, and
+  what the mouse does where. "Arrange the widgets" there lays the open ones out beside the
+  browser so that none covers another.
+- A right click on the playlist's ruler: the playhead there, loop this bar, loop the selected
+  clips, play all of it. A clip's menu lists only what that kind of clip can do. The colours to
+  choose from are small squares, the mixer's mutes the same round lights as everywhere else,
+  and the pointer has its tail.
 
 ### Decided
 
+- The widgets fill the room by themselves, where they used to open in the middle at a size of
+  their own: on a large screen that left the playlist a small window in an empty desktop (seen
+  with a 30-channel project on the owner's screen, 2026-12-03). In a window too small for
+  their smallest sizes they overlap, as they must.
+- The part that plays round is compiled as a graph of its own, counted from its start
+  (`RenderGraph.start_tick`), not a loop inside the whole song's graph: the engine keeps its one
+  kind of loop, and clips cut by the part's ends start inside themselves as sliced ones do.
+- Where the widgets are is saved in the project but is not its content: moving one neither marks
+  the project unsaved nor makes a step to undo.
+- A chosen colour is a place in the palette, not a colour: it follows the palette if that changes.
+- The cursors are real ones, made through raylib's GLFW from pictures drawn at start, and not
+  drawn in the frame: a drawn cursor trails the mouse by a frame, and wouldn't show over a
+  plugin's own window.
+- In the piano roll a right click on a note still erases it at once: that is its fastest edit.
+  Only where there is no note does the click open a menu.
+- A right click in the playlist's lanes opens a menu and no longer erases the clip under it: the
+  menus needed the click, and erasing kept the drag (and the erase tool, and Delete).
+- An audio clip's gain travels as its event's velocity, and is not part of what makes a playing
+  clip the same clip in the next graph: a voice keeps playing and ramps to the new gain over the
+  usual fade's frames, where a restart would be heard on every pixel of a drag.
+- A reversed clip reads the same sample from its end: no second copy of the audio is kept, and
+  the clip's offset counts from that end. Fades are straight lines in level, counted in frames
+  from the clip's start, so a clip the playhead lands inside of is where it would have been.
 - The channels drop step drawing (the owner never used it for that); the model's steps stay, as
   one-shot notes, so older projects play the same. The insert dropdown replaces the cables: the
   cables only showed the routing, changing it took two clicks in two places.

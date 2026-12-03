@@ -33,6 +33,8 @@ pub const MenuItem = enum {
     settings,
     undo,
     redo,
+    arrange,
+    help,
 
     fn label(self: MenuItem) [:0]const u8 {
         return switch (self) {
@@ -44,6 +46,8 @@ pub const MenuItem = enum {
             .settings => "Settings\u{2026}",
             .undo => "Undo",
             .redo => "Redo",
+            .arrange => "Arrange the widgets",
+            .help => "Keys and gestures",
         };
     }
 
@@ -57,6 +61,8 @@ pub const MenuItem = enum {
             .settings => "Ctrl+,",
             .undo => "Ctrl+Z",
             .redo => "Ctrl+Y",
+            .arrange => "",
+            .help => "F1",
         };
     }
 };
@@ -164,6 +170,9 @@ pub const Render = struct {
     mode: Mode,
     /// The current pattern, counted from 0.
     pattern: usize,
+    /// Its name, if it has one.
+    pattern_name: core.project.TrackName = .{},
+
     format: Format = .pcm24,
     ring_out: bool = true,
     /// Lengths of the song and the pattern, without a ring-out.
@@ -238,6 +247,8 @@ pub const Dialog = union(enum) {
     menu,
     /// A widget's dropdown list.
     dropdown: dropdown.List,
+    /// What the keys and the mouse do, to read.
+    help,
     save_as: SaveAs,
     open: Open,
     unsaved: Action,
@@ -257,6 +268,79 @@ pub const Dialog = union(enum) {
         self.* = .none;
     }
 };
+
+/// What isn't on a button: the keys, and what the mouse does where. In two columns.
+const help = [2][]const [2][:0]const u8{
+    &.{
+        .{ "", "Everywhere" },
+        .{ "Space", "Play and stop" },
+        .{ "Home", "Back to the start" },
+        .{ "Right click", "A menu about what it is on" },
+        .{ "Double-click", "A knob, fader or slider back to where it starts" },
+        .{ "Wheel", "Turns the knob or slider under the mouse" },
+        .{ "Ctrl+Z, Ctrl+Y", "Undo and redo" },
+        .{ "", "Channels" },
+        .{ "Drag a name", "Moves the channel up or down the rack" },
+        .{ "Drop a file on one", "Replaces its sample" },
+        .{ "Delete", "Removes the selected channel" },
+        .{ "", "Piano roll" },
+        .{ "P B E C D T Y", "Draw, paint, select, slice, erase, mute, play" },
+        .{ "Right click, drag", "Erases notes; on no note, the edit menu" },
+        .{ "Ctrl+wheel", "Zooms: time over the notes, height over the keys" },
+        .{ "Arrows", "Move the selection; with Shift, further" },
+    },
+    &.{
+        .{ "", "Playlist" },
+        .{ "P B E C D T", "Draw, paint, select, slice, erase, mute" },
+        .{ "Right drag", "Erases clips" },
+        .{ "Drag a clip's end", "Stretches it; its start trims it" },
+        .{ "Alt, slicing", "Cuts right there, off the snap" },
+        .{ "Ctrl+E", "Splits at the playhead" },
+        .{ "Ctrl+B", "Duplicates the selection after itself" },
+        .{ "Drag the ruler", "Moves the playhead" },
+        .{ "Ctrl+drag the ruler", "Plays that part round; Ctrl+click, all of it" },
+        .{ "Ctrl+wheel", "Zooms time; over the track names, their height" },
+        .{ "Shift+wheel", "Scrolls through time" },
+        .{ "", "Audio clips" },
+        .{ "Drag the dB", "Up or down: the clip's own gain" },
+        .{ "Drag a top corner", "Sideways: a fade in or out" },
+        .{ "Right click", "Reverse, normalize, make unique, and more" },
+        .{ "Drop a WAV on a track", "Makes one" },
+    },
+};
+
+pub fn helpCard(width: f32, height: f32) Rect {
+    const rows: f32 = @floatFromInt(@max(help[0].len, help[1].len));
+    const tall = theme.widget.title_height + rows * metrics.help_row + theme.space.m + metrics.button_height + metrics.pad;
+    const wide = @min(metrics.help_width, width - 2 * theme.desktop.margin);
+    return .{ .x = @round((width - wide) / 2), .y = @round(@max(0, height - tall) / 2), .width = wide, .height = tall };
+}
+
+pub fn drawHelp(ui: *Ui, area: Rect) Choice {
+    drawCard(ui, area, "Keys and gestures");
+    const inner = body(area);
+    const column = (inner.width - theme.space.l) / 2;
+    for (help, 0..) |lines, c| {
+        const x = inner.x + @as(f32, @floatFromInt(c)) * (column + theme.space.l);
+        for (lines, 0..) |line, n| {
+            const at: Rect = .{ .x = x, .y = inner.y + @as(f32, @floatFromInt(n)) * metrics.help_row, .width = column, .height = metrics.help_row };
+            // A line without keys names what the ones below it are about.
+            if (line[0].len == 0) {
+                ui.fonts.drawIn(.strong, line[1], at, theme.color.text, .left);
+                continue;
+            }
+            ui.fonts.drawIn(.label, line[0], .{ .x = at.x, .y = at.y, .width = metrics.help_keys, .height = at.height }, theme.color.text, .left);
+            ui.fonts.drawIn(.label, line[1], .{ .x = at.x + metrics.help_keys, .y = at.y, .width = at.width - metrics.help_keys, .height = at.height }, theme.color.soft, .left);
+        }
+    }
+    if (button.labelled(ui, choice(area, 0), .accent, "Close") or ui.input.enter or ui.input.escape) return .close;
+    return .none;
+}
+
+/// What the pattern a render is of is called.
+fn patternLabel(render: *const Render, buffer: []u8) []const u8 {
+    return if (render.pattern_name.len > 0) render.pattern_name.get() else text.format(buffer, "Pattern {d}", .{render.pattern + 1});
+}
 
 // Layout, pure so the probe can click it.
 
@@ -284,7 +368,7 @@ pub fn card(dialog: std.meta.Tag(Dialog), width: f32, height: f32) Rect {
         .unsaved => 2 * metrics.line + metrics.button_height,
         .loading => metrics.line,
         .recover => 2 * metrics.line + metrics.button_height,
-        .none, .menu, .dropdown, .render, .settings => 0,
+        .none, .menu, .dropdown, .render, .settings, .help => 0,
     };
     const tall = theme.widget.title_height + inner + metrics.pad;
     return .{
@@ -532,7 +616,7 @@ pub fn drawRender(ui: *Ui, io: std.Io, area: Rect, render: *Render) Choice {
     switch (render.phase) {
         .setup => return drawRenderSetup(ui, io, area, render),
         .rendering => {
-            const what = if (render.mode == .song) "Song" else text.format(&other, "Pattern {d}", .{render.pattern + 1});
+            const what = if (render.mode == .song) "Song" else patternLabel(render, &other);
             ui.fonts.drawIn(.body, text.format(&buffer, "{s}, {s}", .{ what, render.format.label() }), lines.at(inner, 0), theme.color.text, .left);
             const done = clock(&other, render.progress * render.length());
             const total = clock(&more, render.length());
@@ -586,7 +670,7 @@ fn drawRenderSetup(ui: *Ui, io: std.Io, area: Rect, render: *Render) Choice {
     }
 
     var pattern_buffer: [32]u8 = undefined;
-    const pattern = text.format(&pattern_buffer, "Pattern {d}", .{render.pattern + 1});
+    const pattern = patternLabel(render, &pattern_buffer);
     for (std.enums.values(RenderRow)) |which| {
         const first = renderOption(area, which, 0);
         const label = switch (which) {

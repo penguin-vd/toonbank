@@ -71,6 +71,9 @@ pub const Settings = struct {
     plugin_cache: ?[]const u8 = null,
 };
 
+/// What a colour is being chosen for: a channel by its slot, or a pattern.
+pub const ColorTarget = union(enum) { channel: u8, pattern: usize };
+
 pub const App = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -118,6 +121,10 @@ pub const App = struct {
     edit_time: f64 = 0,
     edit_by_wheel: bool = false,
     dialog: dialogs.Dialog = .none,
+    /// The mouse's shape as last set.
+    cursors: @import("cursor.zig").Cursors = .{},
+    /// What the open list of colours is for.
+    color_target: ColorTarget = .{ .pattern = 0 },
     /// What was chosen in a dropdown, until its owner takes it.
     picked: ?struct { owner: dropdown.Owner, index: usize } = null,
     /// The user is done: close the window.
@@ -190,6 +197,7 @@ pub const App = struct {
 
     /// Leaves the engine's graphs alone: stop the backend, then `Engine.releaseGraphs`.
     pub fn deinit(self: *App) void {
+        self.cursors.deinit();
         // A clean close: what wasn't saved was given up.
         if (self.running) {
             self.running = false;
@@ -249,6 +257,7 @@ pub const App = struct {
         const dock = dock_zig.Layout.init(width, height);
         const area = desktopArea(width, height);
         self.area = area;
+        self.desktop.keepTidy(area);
         // A plugin's editor sizes its widget.
         for (&self.effects, 0..) |*shown, i| shown.fit(self, .effect(i));
         const over_dock = rl.checkCollisionPointRec(input.mouse, dock.area);
@@ -303,6 +312,8 @@ pub const App = struct {
         ui.layer = .none;
 
         self.browserAction(action, area);
+        if (self.takePick(.color)) |n| self.setColor(n);
+        if (self.takePick(.browser_file)) |n| self.browserItem(@fromBackingInt(@intCast(n)));
         self.drawDrag();
         self.drawMessage(width, dock.area.y);
         self.overlay(modal, dock, width, height);
@@ -316,6 +327,7 @@ pub const App = struct {
         if (self.dialog != .dropdown) self.plugins.poll();
         self.passPluginEdits();
         self.rememberWidgets();
+        self.cursors.show(ui.cursor);
         ui.end();
     }
 
@@ -379,6 +391,7 @@ pub const App = struct {
             return self.fail("Can't open {s}: {s}", .{ std.fs.path.basename(path), @errorName(err) });
         };
         self.replaceProject(&loaded, path);
+        self.placeWidgets();
         self.makePlugins();
         for (self.project.channels.items, 0..) |channel, i| {
             if (channel.plugin != null) continue;
@@ -395,6 +408,7 @@ pub const App = struct {
     /// Saves to `path`, which becomes the project's file. Says whether it worked.
     pub fn saveProject(self: *App, path: []const u8) bool {
         self.record();
+        self.keepWidgets();
         const owned = self.gpa.dupe(u8, path) catch return false;
         core.project_file.save(self.gpa, self.io, self.project, owned, self.settings.home) catch |err| {
             self.fail("Can't save {s}: {s}", .{ std.fs.path.basename(owned), @errorName(err) });
@@ -534,6 +548,7 @@ pub const App = struct {
         return switch (self.dialog) {
             .menu => dialogs.menu(dock.area),
             .dropdown => |*list| list.rect(width, height),
+            .help => dialogs.helpCard(width, height),
             .render => |*render| dialogs.renderCard(render.phase, width, height),
             .settings => |*settings| settings_dialog.card(settings.contentHeight(), width, height),
             else => dialogs.card(self.dialog, width, height),
@@ -564,9 +579,10 @@ pub const App = struct {
             },
             .dropdown => |*list| blk: {
                 if (list.draw(ui, area)) |n| if (modal) break :blk .{ .pick = n };
-                const outside = ui.input.left_pressed and !rl.checkCollisionPointRec(ui.input.mouse, area);
+                const outside = (ui.input.left_pressed or ui.input.right_pressed) and !rl.checkCollisionPointRec(ui.input.mouse, area);
                 break :blk if (modal and (outside or ui.input.escape)) .close else .none;
             },
+            .help => if (modal) dialogs.drawHelp(ui, area) else .none,
             .unsaved => |action| dialogs.drawUnsaved(ui, area, action, self.projectName()),
             .save_as => |*save| if (modal) dialogs.drawSaveAs(ui, self.io, area, save) else .none,
             .open => |*open| if (modal) dialogs.drawOpen(ui, area, open) else .none,
@@ -609,6 +625,8 @@ pub const App = struct {
                     .settings => .settings,
                     .undo => .undo,
                     .redo => .redo,
+                    .arrange => .arrange,
+                    .help => .help,
                 });
             },
             // The paths live in the dialog: use them before closing it.
@@ -775,7 +793,32 @@ pub const App = struct {
     }
 
     /// Copies the project as it is to the autosave, now.
+    /// Notes in the project where its widgets are, for the file.
+    fn keepWidgets(self: *App) void {
+        var places: std.EnumArray(core.project.Widget, core.project.WidgetPlace) = .initFill(.{});
+        inline for (comptime std.enums.values(core.project.Widget)) |widget| {
+            const at = self.desktop.windows.get(@field(WindowId, @tagName(widget)));
+            // Laid out by themselves, they will be again wherever the project opens.
+            places.set(widget, .{ .open = at.open, .at = if (self.desktop.tidy) null else if (at.placed) |r| .{ r.x, r.y, r.width, r.height } else null });
+        }
+        self.project.widgets = places;
+    }
+
+    /// Puts the widgets where the opened project's file had them.
+    fn placeWidgets(self: *App) void {
+        const places = self.project.widgets orelse return;
+        inline for (comptime std.enums.values(core.project.Widget)) |widget| {
+            const id = @field(WindowId, @tagName(widget));
+            const place = places.get(widget);
+            if (place.open != self.desktop.isOpen(id)) self.desktop.toggle(id);
+            self.desktop.windows.getPtr(id).placed = if (place.at) |at| .{ .x = at[0], .y = at[1], .width = at[2], .height = at[3] } else null;
+            // Put somewhere by hand when it was saved: left there.
+            if (place.at != null) self.desktop.tidy = false;
+        }
+    }
+
     pub fn writeAutosave(self: *App) void {
+        self.keepWidgets();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = self.autosavePath(&buffer) orelse return;
         core.project_file.save(self.gpa, self.io, self.project, path, self.settings.home) catch |err| {
@@ -814,6 +857,7 @@ pub const App = struct {
             .folder = folder,
             .mode = project.mode,
             .pattern = project.current,
+            .pattern_name = project.currentPattern().name,
             .song_seconds = @as(f64, @floatFromInt(project.songLength())) * seconds_per_tick,
             .pattern_seconds = @as(f64, @floatFromInt(project.currentPattern().length())) * seconds_per_tick,
             .bpm = project.bpm,
@@ -915,8 +959,13 @@ pub const App = struct {
             .settings => self.openSettings(),
             .undo => self.undo(),
             .redo => self.redo(),
+            .help => {
+                self.dialog.deinit(self.gpa);
+                self.dialog = .help;
+            },
+            .arrange => self.desktop.arrange(self.area),
             // Editing belongs to the piano roll or the playlist while it is in front.
-            .select_all, .cut, .copy, .paste, .duplicate, .glue => if (self.ui.focus.kind == .none) switch (self.desktop.front() orelse return) {
+            .select_all, .cut, .copy, .paste, .duplicate, .glue, .split => if (self.ui.focus.kind == .none) switch (self.desktop.front() orelse return) {
                 .piano => self.piano.command(self, which),
                 .playlist => self.playlist.command(self, which),
                 else => {},
@@ -1235,6 +1284,77 @@ pub const App = struct {
         if (self.desktop.isOpen(.piano)) self.desktop.raise(.piano) else self.desktop.toggle(.piano);
     }
 
+    /// Lists the colours `target` can have, at the mouse: the one it has by itself first.
+    pub fn pickColor(self: *App, target: ColorTarget) void {
+        self.color_target = target;
+        var list: dropdown.List = .context(.color, self.ui.input.mouse);
+        list.columns = theme.dropdown.color_columns;
+        list.swatches = true;
+        list.picture = .{ .context = self, .draw = drawSwatch };
+        const own: ?u8, const hues: usize = switch (target) {
+            .channel => |slot| .{ if (self.project.channelIn(slot)) |i| self.project.channels.items[i].color else null, theme.color.channels.len },
+            .pattern => |index| .{ self.project.patterns.items[index].color, theme.color.channels.len + 1 },
+        };
+        list.current = if (own) |hue| @as(usize, hue) + 1 else 0;
+        list.add("Its own", .{});
+        for (0..hues) |_| list.add("", .{});
+        self.openDropdown(list);
+    }
+
+    /// The colour of item `n` of the list `pickColor` opened.
+    fn drawSwatch(context: *const anyopaque, n: usize, area: Rect) void {
+        const self: *const App = @ptrCast(@alignCast(context));
+        const shown = switch (self.color_target) {
+            .channel => |slot| theme.channelColor(if (n == 0) slot else n - 1),
+            .pattern => |index| theme.patternColor(if (n == 0) index else n - 1),
+        };
+        paint.rounded(area, theme.radius.small, shown);
+    }
+
+    fn setColor(self: *App, n: usize) void {
+        const hue: ?u8 = if (n == 0) null else @intCast(n - 1);
+        switch (self.color_target) {
+            .channel => |slot| self.project.channels.items[self.project.channelIn(slot) orelse return].color = hue,
+            .pattern => |index| if (index < self.project.patterns.items.len) {
+                self.project.patterns.items[index].color = hue;
+            },
+        }
+        self.touch();
+    }
+
+    /// Selects channel `index` and brings the channels forward.
+    pub fn showChannel(self: *App, index: usize) void {
+        self.selected = index;
+        if (self.desktop.isOpen(.channels)) self.desktop.raise(.channels) else self.desktop.toggle(.channels);
+    }
+
+    /// Mutes every channel but `index`; if that is how they are already, unmutes them all.
+    pub fn soloChannel(self: *App, index: usize) void {
+        var soloed = true;
+        for (self.project.channels.items, 0..) |channel, i| {
+            if (channel.params.muted != (i != index)) soloed = false;
+        }
+        for (0..self.project.channels.items.len) |i| {
+            var params = self.project.channels.items[i].params;
+            const muted = !soloed and i != index;
+            if (params.muted == muted) continue;
+            params.muted = muted;
+            self.setParams(i, params);
+        }
+    }
+
+    /// Adds a copy of sample channel `index` below the rack, and selects it.
+    pub fn copyChannel(self: *App, index: usize) void {
+        self.selected = self.project.copyChannel(index) catch |err| return self.fail("Can't copy the channel: {s}", .{@errorName(err)});
+        self.dirty = true;
+    }
+
+    pub fn removeChannel(self: *App, index: usize) void {
+        self.project.removeChannel(index);
+        self.selected = null;
+        self.dirty = true;
+    }
+
     /// The channel the piano roll shows: the selected one, else the first.
     pub fn pianoChannel(self: *const App) ?usize {
         if (self.project.channels.items.len == 0) return null;
@@ -1385,11 +1505,7 @@ pub const App = struct {
         if (in.space) self.togglePlay();
         if (in.home) self.seek(0);
         // Delete belongs to the channels only while they are in front.
-        if (in.delete and self.desktop.front() == .channels) if (self.selected) |index| {
-            self.project.removeChannel(index);
-            self.selected = null;
-            self.dirty = true;
-        };
+        if (in.delete and self.desktop.front() == .channels) if (self.selected) |index| self.removeChannel(index);
         if (self.desktop.front() == .piano) self.piano.keyboard(self);
         if (self.desktop.front() == .playlist) self.playlist.keyboard(self);
     }
@@ -1397,6 +1513,17 @@ pub const App = struct {
     fn browserAction(self: *App, action: browser_zig.Action, area: Rect) void {
         const path, const purpose: core.loader.Purpose = switch (action) {
             .none => return,
+            .menu => {
+                var list: dropdown.List = .context(.browser_file, self.ui.input.mouse);
+                list.width = theme.dropdown.widest;
+                const replaces = if (self.selected) |i| self.project.channels.items[i].plugin == null else false;
+                for (std.enums.values(browser_zig.MenuItem)) |item| list.add(switch (item) {
+                    .add => "Add as a channel",
+                    .clip => "Place on the playlist at the playhead",
+                    .replace => "Replace the selected channel's sample",
+                }, .{ .enabled = item != .replace or replaces });
+                return self.openDropdown(list);
+            },
             .preview => |path| .{ path, .preview },
             .add => |path| .{ path, .add },
             // Dropped on a channel: replace its sample. Elsewhere in the widget: a new channel.
@@ -1428,6 +1555,23 @@ pub const App = struct {
                 }
                 break :blk .{ path, .add };
             },
+        };
+        self.loader.request(path, purpose) catch |err| self.fail("Can't load: {s}", .{@errorName(err)});
+    }
+
+    fn browserItem(self: *App, item: browser_zig.MenuItem) void {
+        const path = self.browser.menuPath() orelse return;
+        const purpose: core.loader.Purpose = switch (item) {
+            .add => .add,
+            // On the first track with nothing on it, from the bar the playhead is in.
+            .clip => blk: {
+                var used: [core.project.max_tracks]bool = @splat(false);
+                for (self.project.clips.items) |clip| used[clip.track] = true;
+                const track = std.mem.findScalar(bool, &used, false) orelse 0;
+                const start = @as(u32, @intFromFloat(@max(0, self.tick))) / core.time.bar_ticks * core.time.bar_ticks;
+                break :blk .{ .clip = .{ .track = @intCast(track), .start = if (self.project.mode == .song) start else 0 } };
+            },
+            .replace => .{ .replace = self.project.channels.items[self.selected orelse return].slot },
         };
         self.loader.request(path, purpose) catch |err| self.fail("Can't load: {s}", .{@errorName(err)});
     }

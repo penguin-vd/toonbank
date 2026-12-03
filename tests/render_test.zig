@@ -893,6 +893,118 @@ test "an audio clip plays on through an edit, and one placed under the playhead 
     for (moved.left[2 * fade ..], 2 * fade..) |x, i| try testing.expectApproxEqAbs(data[into + i] + 0.5, x, 1e-6);
 }
 
+test "an audio clip has a gain of its own, which a playing one moves to without a jump" {
+    var reference: ?core.offline.Buffer = null;
+    defer if (reference) |*r| r.deinit(gpa);
+    for ([_]usize{ 256, 1, 63, 1000 }) |block| {
+        var rig: Rig = try .init(120);
+        defer rig.deinit();
+        const clip = try audioClip(&rig, try constant(0.5, 100_000), 0, 0);
+        rig.project.clips.items[clip].gain = 0.5;
+        try rig.play();
+        var quiet = try rig.render(2000, block);
+        defer quiet.deinit(gpa);
+        try testing.expect(std.mem.allEqual(f32, quiet.left, 0.25));
+
+        rig.project.clips.items[clip].gain = 1;
+        try rig.load();
+        var out = try rig.render(2000, block);
+        _ = rig.drain();
+        // The same voice plays on, and gets there step by step.
+        try testing.expectEqual(1, rig.engine.sampler.activeVoices());
+        try testing.expect(out.left[0] > 0.25 and out.left[0] < 0.26);
+        try testing.expect(out.left[fade / 2] > 0.3 and out.left[fade / 2] < 0.45);
+        try testing.expect(std.mem.allEqual(f32, out.left[fade..], 0.5));
+        if (reference) |r| {
+            defer out.deinit(gpa);
+            try testing.expectEqualSlices(f32, r.left, out.left);
+        } else reference = out;
+    }
+}
+
+test "an audio clip fades in and out and plays backwards, whatever the block size" {
+    var reference: ?core.offline.Buffer = null;
+    defer if (reference) |*r| r.deinit(gpa);
+    for ([_]usize{ 256, 1, 63, 1000 }) |block| {
+        var rig: Rig = try .init(120); // 25 frames a tick
+        defer rig.deinit();
+        // 400 ticks of a constant, with fades of 40 ticks: 1000 frames each.
+        const clip = try audioClip(&rig, try constant(0.5, 10_000), 0, 0);
+        rig.project.clips.items[clip].fade_in = 40;
+        rig.project.clips.items[clip].fade_out = 40;
+        // And a ramp backwards on another track, from 100 ticks into its end.
+        const back = try audioClip(&rig, try ramp(48000, 10_000), 1, 0);
+        rig.project.clips.items[back].reverse = true;
+        rig.project.clips.items[back].offset = 100;
+        rig.project.clips.items[back].length = 300;
+        try rig.play();
+        var out = try rig.render(11_000, block);
+        if (reference) |r| {
+            defer out.deinit(gpa);
+            try testing.expectEqualSlices(f32, r.left, out.left);
+            continue;
+        }
+        reference = out;
+    }
+    // Checked on a clip of its own: the fade's line, and silence at its ends.
+    var rig: Rig = try .init(120);
+    defer rig.deinit();
+    const clip = try audioClip(&rig, try constant(0.5, 10_000), 0, 0);
+    rig.project.clips.items[clip].fade_in = 40;
+    rig.project.clips.items[clip].fade_out = 80;
+    try rig.play();
+    var out = try rig.render(10_000, 256);
+    defer out.deinit(gpa);
+    try testing.expectEqual(0, out.left[0]);
+    try testing.expectApproxEqAbs(0.25, out.left[500], 1e-4);
+    try testing.expectEqual(0.5, out.left[1000]);
+    try testing.expectEqual(0.5, out.left[8000]);
+    try testing.expectApproxEqAbs(0.25, out.left[9000], 1e-4);
+    try testing.expect(out.left[9999] < 0.001);
+
+    // Backwards from 100 ticks into the turned-round sample: its frames from the end.
+    var turned: Rig = try .init(120);
+    defer turned.deinit();
+    const sample = try ramp(48000, 10_000);
+    const data = try gpa.dupe(f32, sample.sample.left);
+    defer gpa.free(data);
+    const back = try audioClip(&turned, sample, 0, 0);
+    turned.project.clips.items[back].reverse = true;
+    turned.project.clips.items[back].offset = 100;
+    turned.project.clips.items[back].length = 200;
+    try turned.play();
+    var reversed = try turned.render(4000, 256);
+    defer reversed.deinit(gpa);
+    // It begins inside its sample, so it rises over the usual fade first.
+    for (reversed.left[fade..4000], fade..) |x, i| try testing.expectApproxEqAbs(data[10_000 - 1 - 2500 - i], x, 1e-6);
+}
+
+test "a part of the song plays round, and the playhead says where in the song it is" {
+    const bar = core.time.bar_ticks;
+    var rig: Rig = try .init(120); // 25 frames a tick
+    defer rig.deinit();
+    const sample = try ramp(48000, 192_000); // two bars
+    const data = try gpa.dupe(f32, sample.sample.left);
+    defer gpa.free(data);
+    _ = try audioClip(&rig, sample, 0, 0);
+    rig.project.loop = .{ bar, 2 * bar };
+    try rig.play();
+    // From the second bar of the sample, rising as any clip begun inside itself does.
+    var out = try rig.render(1000, 256);
+    defer out.deinit(gpa);
+    try expectAt(out.left, fade, data[96_000 + fade .. 97_000]);
+    try testing.expectApproxEqAbs(@as(f64, bar) + 40, rig.engine.songTick(), 0.01);
+    // Round at the part's end, to its start and not the song's.
+    var rest = try rig.render(96_000, 256);
+    defer rest.deinit(gpa);
+    try testing.expectApproxEqAbs(@as(f64, bar) + 40, rig.engine.songTick(), 0.01);
+    // A seek is to a place in the song.
+    try rig.send(.{ .seek = bar + bar / 2 });
+    var sought = try rig.render(250, 250);
+    defer sought.deinit(gpa);
+    try testing.expectApproxEqAbs(@as(f64, bar + bar / 2) + 10, rig.engine.songTick(), 0.01);
+}
+
 test "audio clips only play in song mode, and a muted one not at all" {
     var rig: Rig = try .init(120);
     defer rig.deinit();

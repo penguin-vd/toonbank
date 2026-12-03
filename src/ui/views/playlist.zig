@@ -1,8 +1,10 @@
 //! The playlist: patterns placed as clips on named tracks, with the piano roll's tools. Draw
 //! places the current pattern and moves clips, paint places a row of it, select boxes clips in,
-//! slice cuts them, erase and mute stroke over them. Right click erases with any tool; double
-//! click opens the clip's pattern in the piano roll. A WAV dropped from the browser becomes an
-//! audio clip, drawn as its waveform.
+//! slice cuts them, erase and mute stroke over them. A clip stretches by its right end and trims
+//! by its left. A right click opens a menu about what it is on (a clip, a lane, a track's name, a
+//! pattern), a right drag erases with any tool; double click opens the clip's pattern in the
+//! piano roll. A WAV dropped from the browser becomes an audio clip, drawn as its waveform, with
+//! a gain of its own to drag after its name and fades to drag at the top corners of its waveform.
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -16,6 +18,7 @@ const dropdown = @import("../components/dropdown.zig");
 const mute = @import("../components/mute.zig");
 const window = @import("../components/window.zig");
 const snap = @import("../components/snap.zig");
+const scrollbar = @import("../components/scrollbar.zig");
 const TextField = @import("../components/text_field.zig").TextField;
 const Tool = @import("piano.zig").Tool;
 const App = @import("../app.zig").App;
@@ -30,6 +33,9 @@ const max_tracks = core.project.max_tracks;
 const max_ticks = core.project.max_song_bars * bar_ticks;
 const metrics = theme.playlist;
 const snaps = snap.settings;
+/// The ruler's drag that sets the part of the song to play round, as its id's index: the piano
+/// roll's ruler has 1.
+const loop_drag = 2;
 /// The piano roll's tools but play, which plays a channel's notes.
 const tools = std.enums.values(Tool)[0 .. std.enums.values(Tool).len - 1];
 
@@ -46,6 +52,7 @@ pub const EditItem = enum {
     fit,
     select_pattern,
     // At the playhead.
+    split,
     insert_bar,
     remove_bar,
 
@@ -58,7 +65,8 @@ pub const EditItem = enum {
             .select_all => "Select all",
             .delete => "Delete",
             .make_unique => "Make unique",
-            .fit => "Fit to its pattern",
+            .fit => "Fit to what it plays",
+            .split => "Split at the playhead",
             .select_pattern => "Select the pattern's clips",
             .insert_bar => "Insert a bar at the playhead",
             .remove_bar => "Remove the bar at the playhead",
@@ -73,10 +81,22 @@ pub const EditItem = enum {
             .duplicate => "Ctrl+B",
             .select_all => "Ctrl+A",
             .delete => "Del",
+            .split => "Ctrl+E",
             else => "",
         };
     }
 };
+
+/// What a right click on a clip offers, in order: on it, and the selection if it is part of it.
+pub const ClipItem = enum { cut, copy, duplicate, delete, mute, split, make_unique, fit, reset_gain, normalize, reverse, open };
+/// On an empty place in the lanes.
+pub const LaneItem = enum { paste, select_all, insert_bar, remove_bar };
+/// On a track's name.
+pub const TrackItem = enum { rename, mute, solo, select, clear };
+/// On the ruler.
+pub const RulerItem = enum { seek, loop_bar, loop_selection, loop_all };
+/// On a pattern in the list.
+pub const PatternItem = enum { open, rename, color, duplicate, select, delete };
 
 /// The title bar's controls, pure so the probe can click them.
 pub const Bar = struct {
@@ -151,7 +171,8 @@ const Drag = union(enum) {
         /// How far into the clip it was grabbed, in ticks.
         offset: f64,
     },
-    resize: struct { clip: usize, group: bool },
+    /// By its end, or by its start, which cuts into what it plays.
+    resize: struct { clip: usize, group: bool, edge: enum { start, end } = .end },
     /// A row of the current pattern, painted on from `next`.
     paint: struct { next: u32, track: u8 },
     /// A selection box; with `add`, it only adds to the selection.
@@ -171,6 +192,15 @@ pub const Playlist = struct {
     tool: Tool = .draw,
     drag: ?Drag = null,
     clipboard: std.ArrayList(Clip) = .empty,
+    /// A right press that hasn't moved yet: let go, it opens a menu; dragged, it erases.
+    context: ?rl.Vector2 = null,
+    /// What the open menu is about: where it was asked for, and the clip or pattern it is on.
+    menu: struct { tick: u32 = 0, track: u8 = 0, clip: usize = 0, pattern: usize = 0 } = .{},
+    /// The open clip menu's items, in the order it lists them.
+    menu_items: [std.enums.values(ClipItem).len]ClipItem = undefined,
+    menu_count: usize = 0,
+    /// The pattern whose name is being typed, in `name`.
+    naming_pattern: ?usize = null,
     /// The track whose name is being typed, in `name`.
     naming: ?u8 = null,
     name: TextField = .{ .icon = false },
@@ -238,6 +268,11 @@ pub const Playlist = struct {
         self.snap_index = app.snap;
         if (app.takePick(.playlist_edit)) |n| self.editItem(app, @fromBackingInt(@intCast(n)));
         if (app.takePick(.playlist_brush)) |n| app.selectPattern(n);
+        if (app.takePick(.playlist_clip)) |n| if (n < self.menu_count) self.clipItem(app, self.menu_items[n]);
+        if (app.takePick(.playlist_ruler)) |n| self.rulerItem(app, @fromBackingInt(@intCast(n)));
+        if (app.takePick(.playlist_lane)) |n| self.laneItem(app, @fromBackingInt(@intCast(n)));
+        if (app.takePick(.playlist_track)) |n| self.trackItem(app, @fromBackingInt(@intCast(n)));
+        if (app.takePick(.playlist_pattern)) |n| self.patternItem(app, @fromBackingInt(@intCast(n)));
         self.titleBar(app, rect);
 
         self.scrolling(app, layout);
@@ -254,12 +289,12 @@ pub const Playlist = struct {
         const bar: Bar = .init(rect);
         const project = app.project;
         var buffer: [24]u8 = undefined;
-        const name = text.format(&buffer, "Pattern {d}", .{project.current + 1});
-        if (dropdown.frame(ui, bar.brush, "", name, theme.patternColor(project.current), app.dropdownOpen(.playlist_brush))) {
+        const name = project.patternName(project.current, &buffer);
+        if (dropdown.frame(ui, bar.brush, "", name, theme.patternColor(app.project.patternHue(project.current)), app.dropdownOpen(.playlist_brush))) {
             var list: dropdown.List = .{ .owner = .playlist_brush, .anchor = bar.brush, .current = project.current };
             for (0..@min(project.patterns.items.len, dropdown.max_items)) |k| {
                 var label: [24]u8 = undefined;
-                list.add(text.format(&label, "Pattern {d}", .{k + 1}), .{ .dot = theme.patternColor(k) });
+                list.add(project.patternName(k, &label), .{ .dot = theme.patternColor(app.project.patternHue(k)) });
             }
             app.openDropdown(list);
         }
@@ -278,7 +313,7 @@ pub const Playlist = struct {
                 .enabled = switch (item) {
                     .cut, .copy, .duplicate, .delete, .make_unique, .fit => selection,
                     .paste => self.clipboard.items.len > 0,
-                    .select_all, .remove_bar => clips.len > 0,
+                    .select_all, .remove_bar, .split => clips.len > 0,
                     .select_pattern, .insert_bar => true,
                 },
             });
@@ -315,6 +350,7 @@ pub const Playlist = struct {
             .copy => .copy,
             .paste => .paste,
             .duplicate => .duplicate,
+            .split => .split,
             else => return,
         });
     }
@@ -341,7 +377,7 @@ pub const Playlist = struct {
                 };
                 break :blk item == .cut and count > 0 and edits.deleteSelected(project);
             },
-            .paste => edits.paste(project, self.clipboard.items) catch |err| blk: {
+            .paste => edits.paste(project, self.clipboard.items, null) catch |err| blk: {
                 app.fail("Can't paste: {s}", .{@errorName(err)});
                 break :blk false;
             },
@@ -355,13 +391,229 @@ pub const Playlist = struct {
                 break :blk false;
             },
             .fit => edits.fit(project),
-            .insert_bar => edits.insertBar(project, at) catch |err| blk: {
-                app.fail("Can't insert a bar: {s}", .{@errorName(err)});
-                break :blk false;
-            },
+            .split => self.split(app, @intFromFloat(@max(0, app.tick))),
+            .insert_bar => self.insertBar(app, at),
             .remove_bar => edits.removeBar(project, at),
         };
         if (changed) app.dirty = true;
+    }
+
+    fn split(self: *Playlist, app: *App, tick: u32) bool {
+        _ = self;
+        return edits.split(app.project, tick) catch |err| blk: {
+            app.fail("Can't split: {s}", .{@errorName(err)});
+            break :blk false;
+        };
+    }
+
+    fn insertBar(self: *Playlist, app: *App, at: u32) bool {
+        _ = self;
+        return edits.insertBar(app.project, at) catch |err| blk: {
+            app.fail("Can't insert a bar: {s}", .{@errorName(err)});
+            break :blk false;
+        };
+    }
+
+    /// The menu of a right click at `point` in the lanes: the clip's there, else the lane's.
+    fn openMenu(self: *Playlist, app: *App, lanes: Rect, point: rl.Vector2) void {
+        const project = app.project;
+        const clips = project.clips.items;
+        const tick = self.tickAt(lanes, point.x);
+        const hit = self.clipAt(app, lanes, point) orelse {
+            self.menu = .{ .tick = @min(snap.floor(tick, self.step()), max_ticks - 1), .track = self.trackAt(lanes, point.y) };
+            var list: dropdown.List = .context(.playlist_lane, point);
+            for (std.enums.values(LaneItem)) |item| list.add(switch (item) {
+                .paste => "Paste here",
+                .select_all => "Select all",
+                .insert_bar => "Insert a bar here",
+                .remove_bar => "Remove this bar",
+            }, .{
+                .hint = if (item == .select_all) "Ctrl+A" else "",
+                .divided = item == .insert_bar,
+                .enabled = switch (item) {
+                    .paste => self.clipboard.items.len > 0,
+                    .select_all, .remove_bar => clips.len > 0,
+                    .insert_bar => true,
+                },
+            });
+            return app.openDropdown(list);
+        };
+        // On a clip outside the selection, it alone is what the menu is about.
+        if (!clips[hit].selected) {
+            edits.selectAll(clips, false);
+            clips[hit].selected = true;
+        }
+        const clip = clips[hit];
+        if (clip.audio == null) app.selectPattern(clip.pattern);
+        const at = self.sliceTick(app, tick);
+        self.menu = .{ .tick = at, .track = clip.track, .clip = hit };
+        var list: dropdown.List = .context(.playlist_clip, point);
+        self.menu_count = 0;
+        for (std.enums.values(ClipItem)) |item| {
+            // Only what this kind of clip can do.
+            if (clip.audio == null and (item == .reset_gain or item == .normalize or item == .reverse)) continue;
+            self.menu_items[self.menu_count] = item;
+            self.menu_count += 1;
+            list.add(switch (item) {
+                .cut => "Cut",
+                .copy => "Copy",
+                .duplicate => "Duplicate",
+                .delete => "Delete",
+                .mute => if (clip.muted) "Unmute" else "Mute",
+                .split => "Split here",
+                .make_unique => "Make unique",
+                .fit => if (clip.audio != null) "Fit to its sample" else "Fit to its pattern",
+                .reset_gain => "Gain to 0 dB",
+                .normalize => "Normalize",
+                .reverse => if (clip.reverse) "Play forwards" else "Reverse",
+                .open => if (clip.audio != null) "Show its channel" else "Open in the piano roll",
+            }, .{
+                .hint = switch (item) {
+                    .cut => "Ctrl+X",
+                    .copy => "Ctrl+C",
+                    .duplicate => "Ctrl+B",
+                    .delete => "Del",
+                    else => "",
+                },
+                .divided = item == .mute or item == .reset_gain or item == .open,
+                .enabled = switch (item) {
+                    .split => at > clip.start and at < clip.end(),
+                    .reset_gain => clip.gain != 1,
+                    else => true,
+                },
+            });
+        }
+        app.openDropdown(list);
+    }
+
+    fn clipItem(self: *Playlist, app: *App, item: ClipItem) void {
+        const project = app.project;
+        const clips = project.clips.items;
+        const changed = switch (item) {
+            .cut => return self.editItem(app, .cut),
+            .copy => return self.editItem(app, .copy),
+            .duplicate => return self.editItem(app, .duplicate),
+            .delete => return self.editItem(app, .delete),
+            .make_unique => return self.editItem(app, .make_unique),
+            .fit => return self.editItem(app, .fit),
+            .mute => blk: {
+                if (self.menu.clip >= clips.len) return;
+                const muted = !clips[self.menu.clip].muted;
+                for (clips) |*clip| if (clip.selected) {
+                    clip.muted = muted;
+                };
+                break :blk true;
+            },
+            .split => self.split(app, self.menu.tick),
+            .reset_gain => blk: {
+                var any = false;
+                for (clips) |*clip| if (clip.selected and clip.audio != null and edits.setGain(clip, 0)) {
+                    any = true;
+                };
+                break :blk any;
+            },
+            .normalize => edits.normalize(project),
+            .reverse => if (self.menu.clip < clips.len) edits.reverse(project, !clips[self.menu.clip].reverse) else false,
+            .open => {
+                if (self.menu.clip >= clips.len) return;
+                if (clips[self.menu.clip].audio) |slot| {
+                    if (project.channelIn(slot)) |index| app.showChannel(index);
+                } else app.openPiano(null);
+                return;
+            },
+        };
+        if (changed) app.dirty = true;
+    }
+
+    fn laneItem(self: *Playlist, app: *App, item: LaneItem) void {
+        const project = app.project;
+        const bar = self.menu.tick / bar_ticks * bar_ticks;
+        const changed = switch (item) {
+            .paste => edits.paste(project, self.clipboard.items, .{ .tick = self.menu.tick, .track = self.menu.track }) catch |err| blk: {
+                app.fail("Can't paste: {s}", .{@errorName(err)});
+                break :blk false;
+            },
+            .select_all => return self.editItem(app, .select_all),
+            .insert_bar => self.insertBar(app, bar),
+            .remove_bar => edits.removeBar(project, bar),
+        };
+        if (changed) app.dirty = true;
+    }
+
+    fn rulerItem(self: *Playlist, app: *App, item: RulerItem) void {
+        const project = app.project;
+        if (project.mode != .song) app.setMode(.song);
+        const bar = self.menu.tick / bar_ticks * bar_ticks;
+        switch (item) {
+            .seek => return app.seek(@min(self.menu.tick, project.songLength() - 1)),
+            .loop_bar => project.loop = .{ bar, bar + bar_ticks },
+            .loop_selection => {
+                var first: u32 = std.math.maxInt(u32);
+                var end: u32 = 0;
+                for (project.clips.items) |clip| if (clip.selected) {
+                    first = @min(first, clip.start);
+                    end = @max(end, clip.end());
+                };
+                if (end == 0) return;
+                project.loop = .{ first, end };
+            },
+            .loop_all => project.loop = null,
+        }
+        app.dirty = true;
+    }
+
+    fn trackItem(self: *Playlist, app: *App, item: TrackItem) void {
+        const project = app.project;
+        const track = self.menu.track;
+        switch (item) {
+            .rename => {
+                self.naming = track;
+                self.name.set(project.track_names[track].get());
+                app.ui.focus = .{ .kind = .track, .index = track };
+                return;
+            },
+            .mute => project.muted_tracks[track] = !project.muted_tracks[track],
+            .solo => project.soloTrack(track),
+            .select => {
+                for (project.clips.items) |*clip| clip.selected = clip.track == track;
+                return;
+            },
+            .clear => {
+                var i = project.clips.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (project.clips.items[i].track == track) project.removeClip(i);
+                }
+            },
+        }
+        app.dirty = true;
+    }
+
+    fn patternItem(self: *Playlist, app: *App, item: PatternItem) void {
+        const project = app.project;
+        const pattern = self.menu.pattern;
+        if (pattern >= project.patterns.items.len) return;
+        switch (item) {
+            .open => {
+                app.selectPattern(pattern);
+                app.openPiano(null);
+            },
+            .rename => {
+                self.naming_pattern = pattern;
+                self.name.set(project.patterns.items[pattern].name.get());
+                app.ui.focus = .{ .kind = .pattern_name, .index = @intCast(pattern) };
+            },
+            .color => app.pickColor(.{ .pattern = pattern }),
+            .duplicate => {
+                const copied = project.copyPattern(pattern) catch |err| return app.fail("Can't make a pattern: {s}", .{@errorName(err)});
+                project.current = copied;
+                app.dirty = true;
+            },
+            .select => edits.selectPattern(project.clips.items, @intCast(pattern)),
+            .delete => if (project.removePattern(pattern)) {
+                app.dirty = true;
+            },
+        }
     }
 
     /// The wheel scrolls tracks; with Shift, time; with Ctrl it zooms around the mouse: in time
@@ -401,6 +653,10 @@ pub const Playlist = struct {
         // Room to place something a few bars past the end.
         const longest = (@as(f32, @floatFromInt(app.project.songLength() / bar_ticks)) + 32) * self.bar_width;
         self.scroll_x = std.math.clamp(self.scroll_x, 0, @max(0, longest - layout.lanes.width));
+        // In the margin below and beside the lanes.
+        scrollbar.frame(ui, .{ .kind = .scroll, .index = 0 }, scrollbar.outside(layout.lanes, .bottom), &self.scroll_x, layout.lanes.width, longest);
+        scrollbar.frame(ui, .{ .kind = .scroll, .index = 1 }, scrollbar.outside(layout.lanes, .right), &self.scroll_y, layout.lanes.height, max_tracks * self.track_height);
+        scrollbar.frame(ui, .{ .kind = .scroll, .index = 2 }, scrollbar.outside(layout.patterns, .right), &self.patterns_scroll, layout.patterns.height, patterns_height);
     }
 
     /// The patterns, each with its colour and how many clips play it. A click makes it the
@@ -409,12 +665,38 @@ pub const Playlist = struct {
         const ui = &app.ui;
         ui.pushClip(layout.patterns);
         defer ui.popClip();
+        if (self.naming_pattern) |i| if (i >= app.project.patterns.items.len or !ui.focus.eql(.{ .kind = .pattern_name, .index = @intCast(i) })) {
+            self.naming_pattern = null;
+        };
         for (0..app.project.patterns.items.len) |i| {
             const row = layout.pattern(i, self.patterns_scroll);
             if (row.y > layout.patterns.y + layout.patterns.height or row.y + row.height < layout.patterns.y) continue;
             if (ui.pressed(row)) {
                 app.selectPattern(i);
                 if (ui.doubleClick(.{ .kind = .track, .index = @intCast(i + max_tracks) })) app.openPiano(null);
+            }
+            if (ui.input.right_pressed and ui.over(row)) {
+                app.selectPattern(i);
+                self.menu = .{ .pattern = i };
+                var uses: usize = 0;
+                for (app.project.clips.items) |clip| uses += @intFromBool(clip.audio == null and clip.pattern == i);
+                var list: dropdown.List = .context(.playlist_pattern, ui.input.mouse);
+                for (std.enums.values(PatternItem)) |item| list.add(switch (item) {
+                    .open => "Open in the piano roll",
+                    .rename => "Rename",
+                    .color => "Colour\u{2026}",
+                    .duplicate => "Duplicate",
+                    .select => "Select its clips",
+                    .delete => "Delete",
+                }, .{
+                    .divided = item == .delete,
+                    .enabled = switch (item) {
+                        .select => uses > 0,
+                        .delete => app.project.patterns.items.len > 1,
+                        else => true,
+                    },
+                });
+                app.openDropdown(list);
             }
             const current = i == app.project.current;
             if (current) {
@@ -423,24 +705,63 @@ pub const Playlist = struct {
                 paint.rounded(row, theme.radius.control, theme.color.hover);
             }
             const square = metrics.swatch;
-            paint.rounded(.{ .x = row.x + theme.space.s, .y = row.y + (row.height - square) / 2, .width = square, .height = square }, theme.radius.small, theme.patternColor(i));
+            paint.rounded(.{ .x = row.x + theme.space.s, .y = row.y + (row.height - square) / 2, .width = square, .height = square }, theme.radius.small, theme.patternColor(app.project.patternHue(i)));
             const inner: Rect = .{ .x = row.x + 2 * theme.space.s + square, .y = row.y, .width = row.width - 3 * theme.space.s - square, .height = row.height };
             var buffer: [32]u8 = undefined;
-            ui.fonts.drawIn(if (current) .strong else .body, text.format(&buffer, "Pattern {d}", .{i + 1}), inner, if (current) theme.color.text else theme.color.soft, .left);
+            if (self.naming_pattern != null and self.naming_pattern.? == i) {
+                if (self.name.frame(ui, .{ .kind = .pattern_name, .index = @intCast(i) }, paint.inset(row, 2), "Pattern name")) {
+                    app.project.patterns.items[i].name.set(self.name.text());
+                    app.touch();
+                }
+                continue;
+            }
+            ui.fonts.drawIn(if (current) .strong else .body, app.project.patternName(i, &buffer), inner, if (current) theme.color.text else theme.color.soft, .left);
             var uses: usize = 0;
             for (app.project.clips.items) |clip| uses += @intFromBool(clip.audio == null and clip.pattern == i);
             if (uses > 0) ui.fonts.drawIn(.label, text.format(&buffer, "{d}\u{d7}", .{uses}), inner, theme.color.soft, .right);
-            if (ui.over(row)) ui.tooltip("Click: the pencil places it. Double-click: its notes", .{});
+            if (ui.over(row)) ui.tooltip("Click: the pencil places it. Double-click: its notes. Right click: more", .{});
         }
     }
 
     /// Pressing and dragging along the ruler moves the song's playhead.
     fn seeking(self: *Playlist, app: *App, layout: Layout) void {
         const ui = &app.ui;
+        if (ui.over(layout.ruler) and ui.active.kind == .none) ui.tooltip("Drag: the playhead. Ctrl+drag: play a part round, Ctrl+click: all of it again", .{});
+        if (ui.input.right_pressed and ui.over(layout.ruler)) {
+            self.menu = .{ .tick = @min(snap.floor(self.tickAt(layout.lanes, ui.input.mouse.x), self.step()), max_ticks - 1) };
+            var list: dropdown.List = .context(.playlist_ruler, ui.input.mouse);
+            for (std.enums.values(RulerItem)) |item| list.add(switch (item) {
+                .seek => "Playhead here",
+                .loop_bar => "Loop this bar",
+                .loop_selection => "Loop the selected clips",
+                .loop_all => "Play all of it",
+            }, .{
+                .divided = item == .loop_bar,
+                .enabled = switch (item) {
+                    .loop_selection => edits.anySelected(app.project.clips.items),
+                    .loop_all => app.project.loop != null,
+                    else => true,
+                },
+            });
+            app.openDropdown(list);
+        }
         if (ui.pressed(layout.ruler)) {
             if (app.project.mode != .song) app.setMode(.song);
-            ui.active = .{ .kind = .ruler };
-            ui.grab_value = -1;
+            // With Ctrl, the part of the song that plays round: from here to where it is let go.
+            ui.active = .{ .kind = .ruler, .index = if (ui.input.ctrl) loop_drag else 0 };
+            ui.grab = ui.input.mouse;
+            ui.grab_value = if (ui.input.ctrl) @floatFromInt(snap.round(self.tickAt(layout.lanes, ui.input.mouse.x), self.step())) else -1;
+        }
+        if (ui.active.eql(.{ .kind = .ruler, .index = loop_drag })) {
+            const from: u32 = @intFromFloat(ui.grab_value);
+            const to = @min(snap.round(self.tickAt(layout.lanes, ui.input.mouse.x), self.step()), max_ticks);
+            const moved = @abs(ui.input.mouse.x - ui.grab.x) > theme.feel.drag_threshold;
+            const part: ?[2]u32 = if (moved and to != from) .{ @min(from, to), @max(from, to) } else if (ui.input.left_released) null else app.project.loop;
+            if (!std.meta.eql(part, app.project.loop) and (moved or ui.input.left_released)) {
+                app.project.loop = part;
+                app.dirty = true;
+            }
+            return;
         }
         if (ui.active.kind != .ruler or !ui.input.left_down) return;
         const last = app.project.songLength() - 1;
@@ -468,10 +789,25 @@ pub const Playlist = struct {
                 muted.* = !muted.*;
                 app.dirty = true;
             }
-            // Right click solos, and again brings the others back.
-            if (ui.input.right_pressed and (ui.over(parts.light) or ui.over(parts.name))) {
+            // Right click on the light solos, and again brings the others back; on the name it
+            // opens the track's menu.
+            if (ui.input.right_pressed and ui.over(parts.light)) {
                 app.project.soloTrack(track);
                 app.dirty = true;
+            }
+            if (ui.input.right_pressed and ui.over(parts.name)) {
+                self.menu = .{ .track = @intCast(track) };
+                var on_it: usize = 0;
+                for (app.project.clips.items) |clip| on_it += @intFromBool(clip.track == track);
+                var list: dropdown.List = .context(.playlist_track, ui.input.mouse);
+                for (std.enums.values(TrackItem)) |item| list.add(switch (item) {
+                    .rename => "Rename",
+                    .mute => if (muted.*) "Unmute" else "Mute",
+                    .solo => "Solo",
+                    .select => "Select its clips",
+                    .clear => "Delete its clips",
+                }, .{ .divided = item == .select, .enabled = item != .select and item != .clear or on_it > 0 });
+                app.openDropdown(list);
             }
             const name = &app.project.track_names[track];
             if (ui.over(parts.light)) ui.tooltip("Click to {s}, right click to solo", .{if (muted.*) "unmute" else "mute"});
@@ -488,7 +824,7 @@ pub const Playlist = struct {
                 self.name.set(name.get());
                 ui.focus = .{ .kind = .track, .index = @intCast(track) };
             }
-            if (ui.over(parts.name)) ui.tooltip("Double-click to name it", .{});
+            if (ui.over(parts.name)) ui.tooltip("Double-click to name it, right click for more", .{});
             var buffer: [32]u8 = undefined;
             const shown = if (name.len > 0) name.get() else text.format(&buffer, "Track {d}", .{track + 1});
             const color = if (muted.*) theme.color.hover else if (name.len > 0) theme.color.text else theme.color.soft;
@@ -508,13 +844,39 @@ pub const Playlist = struct {
             self.drag = null;
         }
 
-        // Right click erases with any tool.
+        // Right, with any tool: a click opens a menu, a drag erases.
         if (ui.input.right_pressed and ui.over(lanes)) {
-            self.drag = .{ .stroke = .erase };
+            self.context = mouse;
             ui.active = .{ .kind = .clip };
         }
+        if (self.context) |from| {
+            if (!ui.input.right_down) {
+                self.context = null;
+                return self.openMenu(app, lanes, from);
+            }
+            if (@max(@abs(mouse.x - from.x), @abs(mouse.y - from.y)) > theme.feel.drag_threshold) {
+                self.context = null;
+                self.drag = .{ .stroke = .erase };
+                // What the press was on goes too.
+                if (self.clipAt(app, lanes, from)) |i| {
+                    project.removeClip(i);
+                    app.dirty = true;
+                }
+            }
+        }
 
-        if (ui.pressed(lanes)) {
+        const on_gain = self.fades(app, lanes) or self.gain(app, lanes);
+        if (!on_gain and self.drag == null and ui.over(lanes) and self.grabs()) {
+            if (self.clipAt(app, lanes, mouse)) |i| {
+                if (self.edgeAt(self.clipRect(lanes, project.clips.items[i]), mouse.x) != null) ui.cursor = .horizontal;
+            }
+        }
+        if (self.drag) |drag| if (drag == .resize) {
+            ui.cursor = .horizontal;
+        };
+        if (ui.cursor == .arrow and ui.over(lanes)) ui.cursor = self.tool.cursor();
+
+        if (!on_gain and ui.pressed(lanes)) {
             const tick = self.tickAt(lanes, mouse.x);
             const hit = self.clipAt(app, lanes, mouse);
             if (hit) |i| if (project.clips.items[i].audio == null) {
@@ -543,8 +905,7 @@ pub const Playlist = struct {
                 },
                 .slice => if (hit) |i| {
                     const clip = project.clips.items[i];
-                    const at = snap.round(tick, grid);
-                    if (edits.slice(project, clip.track, at) catch false) app.dirty = true;
+                    if (edits.slice(project, clip.track, self.sliceTick(app, tick)) catch false) app.dirty = true;
                 },
                 .erase => self.drag = .{ .stroke = .erase },
                 .mute => self.drag = .{ .stroke = if (hit) |i| (if (project.clips.items[i].muted) .unmute else .mute) else .mute },
@@ -573,6 +934,14 @@ pub const Playlist = struct {
             },
             .resize => |resize| if (resize.clip < project.clips.items.len) {
                 const clip = &project.clips.items[resize.clip];
+                if (resize.edge == .start) {
+                    const by = @as(i64, snap.round(tick, grid)) - clip.start;
+                    if (by != 0) for (0..project.clips.items.len) |k| {
+                        if (k != resize.clip and !(resize.group and project.clips.items[k].selected)) continue;
+                        if (edits.trimStart(project, k, by, grid)) app.dirty = true;
+                    };
+                    return;
+                }
                 const length = std.math.clamp(snap.round(tick, grid) -| clip.start, grid, max_ticks - clip.start);
                 const by = @as(i64, length) - clip.length;
                 if (by != 0) {
@@ -585,6 +954,7 @@ pub const Playlist = struct {
                         };
                         const grown = std.math.clamp(@as(i64, other.length) + by, @min(grid, longest), @max(1, longest));
                         other.length = @intCast(grown);
+                        edits.fitFades(other);
                     }
                     app.dirty = true;
                 }
@@ -628,12 +998,174 @@ pub const Playlist = struct {
             if (self.tool == .select or ui.input.shift) clips[i].selected = true;
         }
         const clip = clips[i];
-        const area = self.clipRect(lanes, clip);
-        const edge = @min(metrics.resize_edge, area.width / 2);
-        self.drag = if (ui.input.mouse.x >= area.x + area.width - edge)
-            .{ .resize = .{ .clip = i, .group = clip.selected } }
+        self.drag = if (self.edgeAt(self.clipRect(lanes, clip), ui.input.mouse.x)) |edge|
+            .{ .resize = .{ .clip = i, .group = clip.selected, .edge = if (edge == .start) .start else .end } }
         else
             .{ .move = .{ .clip = i, .group = clip.selected, .offset = tick - @as(f64, @floatFromInt(clip.start)) } };
+    }
+
+    /// Whether the tool takes hold of clips: moves them and drags their ends.
+    fn grabs(self: *const Playlist) bool {
+        return self.tool == .draw or self.tool == .paint or self.tool == .select;
+    }
+
+    /// Which end of a clip drawn in `area` a press at `x` drags, if either.
+    fn edgeAt(self: *const Playlist, area: Rect, x: f32) ?enum { start, end } {
+        _ = self;
+        const edge = @min(metrics.resize_edge, area.width / 3);
+        if (x >= area.x + area.width - edge) return .end;
+        if (x <= area.x + edge) return .start;
+        return null;
+    }
+
+    /// Where a cut at `tick` lands: on the snap, or with Alt held right there.
+    fn sliceTick(self: *const Playlist, app: *const App, tick: f64) u32 {
+        return if (app.ui.input.alt) @intFromFloat(@round(tick)) else snap.round(tick, self.step());
+    }
+
+    /// The name of what a clip plays, as its title shows it.
+    fn clipName(app: *const App, clip: Clip, buffer: []u8) [:0]const u8 {
+        if (clip.audio) |slot| if (app.project.channelIn(slot)) |index| return app.project.channels.items[index].name;
+        return app.project.patternName(clip.pattern, buffer);
+    }
+
+    /// Where a clip's title starts: at its left end, or at the lanes' if that is out of view.
+    fn titleX(lanes: Rect, area: Rect) f32 {
+        return @max(area.x, lanes.x) + theme.space.xs + 2;
+    }
+
+    /// Where an audio clip's gain is: at the right end of its title, as far as that is in view.
+    /// Null on a clip too small to show it.
+    pub fn gainTag(self: *const Playlist, app: *const App, lanes: Rect, clip: Clip) ?Rect {
+        _ = app;
+        if (clip.audio == null) return null;
+        const area = self.clipRect(lanes, clip);
+        const left = @max(area.x, lanes.x);
+        var right = @min(area.x + area.width, lanes.x + lanes.width) - theme.space.xs;
+        if (clip.muted) right -= metrics.clip_title;
+        if (right - left < metrics.gain_width + theme.space.xs or area.height < metrics.clip_title + 2) return null;
+        return .{ .x = right - metrics.gain_width, .y = area.y + 1, .width = metrics.gain_width, .height = metrics.clip_title };
+    }
+
+    /// Where the grip that sets one of an audio clip's fades is: at the top of its waveform, as
+    /// far in from its end as the fade is long. Null on a clip too small for it.
+    pub fn fadeHandle(self: *const Playlist, lanes: Rect, clip: Clip, which: edits.Fade) ?Rect {
+        if (clip.audio == null) return null;
+        const area = self.clipRect(lanes, clip);
+        const size = metrics.fade_handle;
+        if (area.width < 3 * size or area.height < metrics.clip_title + metrics.fade_grip + 4) return null;
+        const ticks: f32 = @floatFromInt(if (which == .in) clip.fade_in else clip.fade_out);
+        const along = ticks / bar_ticks * self.bar_width;
+        const x = if (which == .in) area.x + along - size / 2.0 else area.x + area.width - along - size / 2.0;
+        return .{ .x = std.math.clamp(x, area.x, area.x + area.width - size), .y = area.y + metrics.clip_title + 1, .width = size, .height = size };
+    }
+
+    /// An audio clip's fades, dragged sideways by their squares; the selection's with it if the
+    /// clip is part of it. Returns whether the mouse is theirs.
+    fn fades(self: *Playlist, app: *App, lanes: Rect) bool {
+        const ui = &app.ui;
+        const clips = app.project.clips.items;
+        const held = ui.active.kind == .clip_fade_in or ui.active.kind == .clip_fade_out;
+        if (!self.grabs() or (self.drag != null and !held)) return false;
+        const i: usize = if (held) ui.active.index else self.clipAt(app, lanes, ui.input.mouse) orelse return false;
+        if (i >= clips.len) return false;
+        for ([_]edits.Fade{ .in, .out }) |which| {
+            const id: @import("../ui.zig").Id = .{ .kind = if (which == .in) .clip_fade_in else .clip_fade_out, .index = @intCast(i) };
+            const handle = self.fadeHandle(lanes, clips[i], which) orelse continue;
+            const now = if (which == .in) clips[i].fade_in else clips[i].fade_out;
+            if (!held and ui.over(lanes) and ui.pressed(handle)) {
+                if (ui.doubleClick(id)) {
+                    if (edits.setFade(clips, i, which, 0)) app.dirty = true;
+                } else {
+                    ui.active = id;
+                    ui.grab = ui.input.mouse;
+                    ui.grab_value = @floatFromInt(now);
+                }
+            } else if (ui.active.eql(id) and ui.input.left_down) {
+                const moved = (ui.input.mouse.x - ui.grab.x) / self.bar_width * bar_ticks;
+                const wanted = ui.grab_value + if (which == .in) moved else -moved;
+                if (edits.setFade(clips, i, which, @intFromFloat(std.math.clamp(wanted, 0, max_ticks)))) app.dirty = true;
+            } else if (held or !(ui.over(lanes) and ui.over(handle))) continue;
+            ui.cursor = .horizontal;
+            const ticks: f64 = @floatFromInt(if (which == .in) clips[i].fade_in else clips[i].fade_out);
+            ui.tooltip("Fade {s}: {d:.2} s. Drag sideways, double-click for none", .{ @tagName(which), ticks * 60 / (app.project.bpm * ppq) });
+            return true;
+        }
+        return false;
+    }
+
+    /// How much of an audio clip sounds at `tick` of the song, by its fades.
+    fn fadeAt(clip: Clip, tick: f64) f32 {
+        const into = tick - @as(f64, @floatFromInt(clip.start));
+        const left = @as(f64, @floatFromInt(clip.length)) - into;
+        var level: f64 = 1;
+        if (into < @as(f64, @floatFromInt(clip.fade_in))) level = @max(0, into) / @as(f64, @floatFromInt(clip.fade_in));
+        if (left < @as(f64, @floatFromInt(clip.fade_out))) level *= @max(0, left) / @as(f64, @floatFromInt(clip.fade_out));
+        return @floatCast(level);
+    }
+
+    /// The fades of an audio clip over its waveform in `area`: what a fade takes away is shaded
+    /// off, above and below the level it leaves, and under the mouse each has a grip to set it.
+    fn drawFades(self: *const Playlist, app: *App, lanes: Rect, n: usize, clip: Clip, area: Rect, color: rl.Color) void {
+        const ui = &app.ui;
+        const top = area.y;
+        const bottom = area.y + area.height;
+        const middle = area.y + area.height / 2;
+        const shade = paint.faded(theme.color.widget, theme.opacity.fade_shade);
+        const edge = paint.faded(color, theme.opacity.fade_edge);
+        for ([_]edits.Fade{ .in, .out }) |which| {
+            const ticks = if (which == .in) clip.fade_in else clip.fade_out;
+            if (ticks == 0) continue;
+            // From silence at the clip's end to the whole of it where the fade stops.
+            const silent = self.xOf(lanes, @floatFromInt(if (which == .in) clip.start else clip.end()));
+            const full = self.xOf(lanes, @floatFromInt(if (which == .in) clip.start + ticks else clip.end() - ticks));
+            for ([_]f32{ top, bottom }) |side| {
+                paint.triangle(.{ .x = silent, .y = middle }, .{ .x = silent, .y = side }, .{ .x = full, .y = side }, shade);
+                paint.line(.{ .x = silent, .y = middle }, .{ .x = full, .y = side }, metrics.fade_line, edge);
+            }
+        }
+        const held_in = ui.active.eql(.{ .kind = .clip_fade_in, .index = @intCast(n) });
+        const held_out = ui.active.eql(.{ .kind = .clip_fade_out, .index = @intCast(n) });
+        const on_clip = self.grabs() and ui.active.kind == .none and ui.over(self.clipRect(lanes, clip));
+        if (!on_clip and !held_in and !held_out) return;
+        for ([_]edits.Fade{ .in, .out }, [_]bool{ held_in, held_out }) |which, held| {
+            const handle = self.fadeHandle(lanes, clip, which) orelse continue;
+            const lit = held or (on_clip and ui.over(handle));
+            const grip = paint.centred(handle, metrics.fade_grip, metrics.fade_grip);
+            paint.rounded(grip, theme.radius.grip, if (lit) theme.color.accent else theme.color.widget);
+            paint.outline(grip, theme.radius.grip, 1, if (lit) theme.color.accent else color);
+        }
+    }
+
+    /// An audio clip's gain, dragged up and down on its tag; the selection's with it if the clip
+    /// is part of it. Returns whether the mouse is its.
+    fn gain(self: *Playlist, app: *App, lanes: Rect) bool {
+        const ui = &app.ui;
+        const clips = app.project.clips.items;
+        if (!self.grabs() or (self.drag != null and ui.active.kind != .clip_gain)) return false;
+        const i: usize = if (ui.active.kind == .clip_gain) ui.active.index else self.clipAt(app, lanes, ui.input.mouse) orelse return false;
+        if (i >= clips.len) return false;
+        const tag = self.gainTag(app, lanes, clips[i]) orelse return false;
+        const id: @import("../ui.zig").Id = .{ .kind = .clip_gain, .index = @intCast(i) };
+        if (!ui.active.eql(id) and !(ui.over(lanes) and ui.over(tag))) return false;
+        const db: f64 = edits.decibels(clips[i].gain);
+        if (ui.drag(id, tag, db, .{
+            .min = edits.decibels(core.project.min_clip_gain),
+            .max = edits.decibels(core.project.max_clip_gain),
+            .default = 0,
+            .per_pixel = theme.feel.gain_per_pixel,
+            .per_notch = 0,
+            .step = 0.1,
+        })) |new| {
+            const changed = if (clips[i].selected)
+                edits.changeGain(clips, @floatCast(new - db))
+            else
+                edits.setGain(&clips[i], @floatCast(new));
+            if (changed) app.dirty = true;
+        }
+        ui.cursor = .vertical;
+        ui.tooltip("Clip gain: {d:.1} dB. Drag up or down, double-click for 0 dB", .{edits.decibels(clips[i].gain)});
+        return true;
     }
 
     /// Places the current pattern at `tick` on the snap, on the track at `y`. Returns its index.
@@ -712,8 +1244,9 @@ pub const Playlist = struct {
             const row = self.trackRect(lanes, track);
             paint.fill(.{ .x = lanes.x, .y = row.y, .width = lanes.width, .height = 1 }, theme.color.line);
         }
-        for (app.project.clips.items) |clip| self.drawClip(app, lanes, clip);
+        for (app.project.clips.items, 0..) |clip, n| self.drawClip(app, lanes, n, clip);
         self.drawLanding(app, lanes);
+        self.drawSlice(app, lanes);
         if (self.drag) |drag| if (drag == .box) {
             const box = boxRect(drag.box.from, ui.input.mouse);
             paint.fill(box, paint.faded(theme.color.accent, theme.opacity.box));
@@ -721,11 +1254,33 @@ pub const Playlist = struct {
         };
         ui.popClip();
 
+        if (app.project.loop) |part| {
+            // What plays round: marked along the ruler, the rest of the lanes dimmed.
+            const from = std.math.clamp(self.xOf(lanes, @floatFromInt(part[0])), lanes.x, right);
+            const to = std.math.clamp(self.xOf(lanes, @floatFromInt(part[1])), lanes.x, right);
+            const dim = paint.faded(theme.color.widget, theme.opacity.loop_dim);
+            paint.fill(.{ .x = lanes.x, .y = lanes.y, .width = from - lanes.x, .height = lanes.height }, dim);
+            paint.fill(.{ .x = to, .y = lanes.y, .width = right - to, .height = lanes.height }, dim);
+            paint.fill(.{ .x = from, .y = lanes.y - metrics.loop_bar, .width = to - from, .height = metrics.loop_bar }, theme.color.accent);
+        }
         if (app.project.mode != .song) return;
         const x = self.xOf(lanes, app.tick);
         if (x < lanes.x or x > right) return;
         paint.fill(.{ .x = x, .y = layout.ruler.y + theme.space.m, .width = metrics.playhead, .height = grid.height - theme.space.m }, theme.color.accent);
         paint.circle(x + metrics.playhead / 2.0, layout.ruler.y + theme.space.m, metrics.playhead_dot, theme.color.accent);
+    }
+
+    /// With the slice tool over a clip: the line it would be cut along.
+    fn drawSlice(self: *const Playlist, app: *App, lanes: Rect) void {
+        const ui = &app.ui;
+        if (self.tool != .slice or self.drag != null or !ui.over(lanes)) return;
+        const hit = self.clipAt(app, lanes, ui.input.mouse) orelse return;
+        const clip = app.project.clips.items[hit];
+        const at = self.sliceTick(app, self.tickAt(lanes, ui.input.mouse.x));
+        if (at <= clip.start or at >= clip.end()) return;
+        const row = self.trackRect(lanes, clip.track);
+        paint.fill(.{ .x = @round(self.xOf(lanes, @floatFromInt(at))), .y = row.y, .width = metrics.slice_line, .height = row.height }, theme.color.accent);
+        ui.tooltip("Cuts on the snap; hold Alt to cut right here", .{});
     }
 
     /// Where a file being dragged from the browser would land: as long as its sample if a
@@ -748,7 +1303,7 @@ pub const Playlist = struct {
     /// A clip: tinted in its pattern's (or channel's) colour, its name and notes (or waveform)
     /// in the colour itself. A muted one, or one on a muted track, fades; a selected one is
     /// ringed.
-    fn drawClip(self: *const Playlist, app: *App, lanes: Rect, clip: Clip) void {
+    fn drawClip(self: *const Playlist, app: *App, lanes: Rect, n: usize, clip: Clip) void {
         const ui = &app.ui;
         const area = self.clipRect(lanes, clip);
         if (area.x > lanes.x + lanes.width or area.x + area.width < lanes.x) return;
@@ -758,7 +1313,7 @@ pub const Playlist = struct {
             if (app.project.channelIn(slot)) |index| &app.project.channels.items[index] else return
         else
             null;
-        var color = if (clip.audio) |slot| theme.channelColor(slot) else theme.patternColor(clip.pattern);
+        var color = if (clip.audio) |slot| theme.channelColor(app.project.channelHue(slot)) else theme.patternColor(app.project.patternHue(clip.pattern));
         if (quiet) color = paint.faded(color, theme.opacity.muted);
         paint.rounded(area, theme.radius.small, theme.color.widget);
         paint.rounded(area, theme.radius.small, paint.faded(color, if (quiet) theme.opacity.box else theme.opacity.tint));
@@ -766,14 +1321,29 @@ pub const Playlist = struct {
 
         ui.pushClip(area);
         defer ui.popClip();
-        var buffer: [32]u8 = undefined;
-        const name = if (channel) |c| c.name else text.format(&buffer, "Pattern {d}", .{clip.pattern + 1});
-        ui.fonts.drawIn(.caption, name, .{
-            .x = area.x + theme.space.xs + 2,
-            .y = area.y + 1,
-            .width = area.width - theme.space.s,
-            .height = metrics.clip_title,
-        }, color, .left);
+        var buffer: [160]u8 = undefined;
+        // The title stays in view on a clip that begins out of it.
+        var title = titleX(lanes, area);
+        var title_end = area.x + area.width - theme.space.xs;
+        // Backwards: an arrow pointing back before the name.
+        if (clip.reverse) {
+            const mark = metrics.clip_title - 4;
+            icons.draw(.previous, .{ .x = title - 2, .y = area.y + 3, .width = mark, .height = mark }, color);
+            title += mark;
+        }
+        if (self.gainTag(app, lanes, clip)) |tag| {
+            // Shown once it is set, and under the mouse to set it.
+            const held = ui.active.eql(.{ .kind = .clip_gain, .index = @intCast(n) });
+            const on_clip = self.grabs() and ui.active.kind == .none and ui.over(area);
+            if (clip.gain != 1 or held or on_clip) {
+                if (held or (on_clip and ui.over(tag))) paint.rounded(tag, theme.radius.small, paint.faded(color, theme.opacity.box));
+                var label: [16]u8 = undefined;
+                const db = edits.decibels(clip.gain);
+                ui.fonts.drawIn(.caption, text.format(&label, "{s}{d:.1} dB", .{ if (db > 0) "+" else "", db }), paint.inset(tag, 2), if (held or (on_clip and ui.over(tag))) theme.color.text else if (clip.gain == 1) theme.color.soft else color, .right);
+                title_end = tag.x - theme.space.xs;
+            }
+        }
+        if (title_end > title) ui.fonts.drawIn(.caption, clipName(app, clip, &buffer), .{ .x = title, .y = area.y + 1, .width = title_end - title, .height = metrics.clip_title }, color, .left);
         if (clip.muted) icons.draw(.mute, .{ .x = area.x + area.width - metrics.clip_title - theme.space.xs, .y = area.y + 1, .width = metrics.clip_title - 2, .height = metrics.clip_title - 2 }, color);
         const notes: Rect = .{
             .x = area.x,
@@ -783,6 +1353,7 @@ pub const Playlist = struct {
         };
         if (channel) |c| {
             if (c.sample) |sample| self.drawWave(app, lanes, clip, sample.sample, notes, color);
+            self.drawFades(app, lanes, n, clip, notes, color);
         } else self.drawContent(app, lanes, clip, notes, color);
     }
 
@@ -799,8 +1370,13 @@ pub const Playlist = struct {
             const from = (self.tickAt(lanes, x) - begin) * frames_per_tick;
             const to = (self.tickAt(lanes, x + 1) - begin) * frames_per_tick;
             if (to <= 0) continue;
-            const peak = sample.peak(@intFromFloat(@max(0, from)), @intFromFloat(@max(0, to)));
-            const half = @max(metrics.wave_floor, @min(1, peak) * area.height / 2);
+            // Backwards, the same frames counted from the file's end.
+            const first: usize = @intFromFloat(@max(0, from));
+            const last: usize = @intFromFloat(@max(0, to));
+            const total = sample.frames();
+            const peak = if (clip.reverse) sample.peak(total -| last, total -| first) else sample.peak(first, last);
+            const level = peak * clip.gain * fadeAt(clip, self.tickAt(lanes, x + 0.5));
+            const half = @max(metrics.wave_floor, @min(1, level) * area.height / 2);
             paint.fill(.{ .x = x, .y = middle - half, .width = 1, .height = 2 * half }, color);
         }
     }

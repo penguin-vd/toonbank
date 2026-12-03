@@ -260,7 +260,7 @@ pub const Dock = struct {
             if (clip.track >= metrics.picture_rows) continue;
             const x = area.x + @as(f32, @floatFromInt(clip.start)) / @as(f32, @floatFromInt(end)) * area.width;
             const w = @as(f32, @floatFromInt(clip.length)) / @as(f32, @floatFromInt(end)) * area.width;
-            const color = if (lit) theme.patternColor(clip.pattern) else paint.faded(theme.patternColor(clip.pattern), theme.opacity.muted);
+            const color = if (lit) theme.patternColor(app.project.patternHue(clip.pattern)) else paint.faded(theme.patternColor(app.project.patternHue(clip.pattern)), theme.opacity.muted);
             paint.rounded(.{ .x = @round(x), .y = @round(area.y + @as(f32, @floatFromInt(clip.track)) * line), .width = @max(1, w - 1), .height = line - 1 }, 1, color);
         }
     }
@@ -282,7 +282,7 @@ pub const Dock = struct {
                 for (0..project.patterns.items.len) |k| {
                     if (list.count == dropdown.max_items - 1) break;
                     var buffer: [24]u8 = undefined;
-                    list.add(text.format(&buffer, "Pattern {d}", .{k + 1}), .{});
+                    list.add(project.patternName(k, &buffer), .{});
                 }
                 list.add("+  New", .{ .divided = true });
                 app.openDropdown(list);
@@ -293,7 +293,7 @@ pub const Dock = struct {
             if (ui.input.wheel < 0) app.selectPattern(project.current + 1);
             ui.tooltip("Pattern {d} of {d}: {s}, scroll to change", .{ project.current + 1, project.patterns.items.len, if (lit) "click for all" else "click to play it" });
         }
-        const color = theme.patternColor(project.current);
+        const color = theme.patternColor(app.project.patternHue(project.current));
         const picture: Rect = .{ .x = at.pattern.x + metrics.tile_pad, .y = at.pattern.y + (at.pattern.height - metrics.picture_height) / 2, .width = metrics.picture_width, .height = metrics.picture_height };
         paint.rounded(picture, theme.radius.small, paint.faded(color, theme.opacity.tint));
         pattern_picture.draw(app.project, project.current, paint.inset(picture, theme.space.xs / 2), if (lit) color else paint.faded(color, theme.opacity.muted));
@@ -301,7 +301,7 @@ pub const Dock = struct {
         const end = at.pattern.x + at.pattern.width - metrics.tile_pad - chevron;
         const x = picture.x + picture.width + theme.space.s;
         var buffer: [24]u8 = undefined;
-        ui.fonts.drawIn(.strong, text.format(&buffer, "Pattern {d}", .{project.current + 1}), .{ .x = x, .y = at.pattern.y, .width = end - x, .height = at.pattern.height }, if (lit) theme.color.text else theme.color.soft, .left);
+        ui.fonts.drawIn(.strong, project.patternName(project.current, &buffer), .{ .x = x, .y = at.pattern.y, .width = end - x, .height = at.pattern.height }, if (lit) theme.color.text else theme.color.soft, .left);
         icons.draw(.up, .{ .x = end, .y = at.pattern.y + (at.pattern.height - chevron) / 2, .width = chevron, .height = chevron }, theme.color.soft);
     }
 
@@ -309,7 +309,7 @@ pub const Dock = struct {
     fn drawTilePicture(context: *const anyopaque, n: usize, area: Rect) void {
         const app: *const App = @ptrCast(@alignCast(context));
         if (n >= app.project.patterns.items.len) return;
-        const color = theme.patternColor(n);
+        const color = theme.patternColor(app.project.patternHue(n));
         paint.rounded(area, theme.radius.small, paint.faded(color, theme.opacity.tint));
         pattern_picture.draw(app.project, n, paint.inset(area, theme.space.xs / 2), color);
     }

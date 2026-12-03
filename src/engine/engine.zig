@@ -123,6 +123,12 @@ pub const Engine = struct {
         return @mod(since, @as(f64, @floatFromInt(graph.loop_ticks)));
     }
 
+    /// The playhead as a place in the song: the part that plays may begin later than the song.
+    pub fn songTick(self: *const Engine) f64 {
+        const graph = self.graph orelse return 0;
+        return self.playheadTick() + @as(f64, @floatFromInt(graph.start_tick));
+    }
+
     /// Frees every graph the engine still holds, wherever it is. Only call once the backend has
     /// stopped: this touches audio-thread state from the UI thread.
     pub fn releaseGraphs(self: *Engine, gpa: std.mem.Allocator) void {
@@ -179,7 +185,9 @@ pub const Engine = struct {
                 .seek => |tick| {
                     self.sampler.release(null);
                     self.instruments.release(null, false);
-                    self.seek(@floatFromInt(tick));
+                    // A place in the song: within the part of it that plays, or its start.
+                    const start: u32, const loop: u32 = if (self.graph) |graph| .{ graph.start_tick, graph.loop_ticks } else .{ 0, std.math.maxInt(u32) };
+                    self.seek(@floatFromInt(if (tick >= start and tick - start < loop) tick - start else 0));
                 },
                 .set_graph => |graph| self.swapGraph(graph),
                 .set_tempo => |bpm| self.retime(bpm),
@@ -325,14 +333,26 @@ pub const Engine = struct {
             self.sampler.release(null);
             self.instruments.release(null, false);
             self.seek(0);
-        } else if (new.loop_ticks != previous.loop_ticks) {
-            // Keep the place within the loop, counted from a new origin.
-            const within = @mod(playhead, @as(f64, @floatFromInt(new.loop_ticks)));
+        } else if (new.loop_ticks != previous.loop_ticks or new.start_tick != previous.start_tick) {
+            // Keep the place in the song, counted from a new origin; outside the part that
+            // plays now, go to its start.
+            const moved = new.start_tick != previous.start_tick;
+            const place = playhead + @as(f64, @floatFromInt(previous.start_tick)) - @as(f64, @floatFromInt(new.start_tick));
+            const within = if (!moved)
+                @mod(playhead, @as(f64, @floatFromInt(new.loop_ticks)))
+            else if (place >= 0 and place < @as(f64, @floatFromInt(new.loop_ticks)))
+                place
+            else
+                0;
+            if (moved) {
+                self.sampler.release(null);
+                self.instruments.release(null, false);
+            }
             self.origin = @intFromFloat(@max(0, @round(self.tempo.tickAt(self.position) - within)));
             self.next_tick = @max(self.next_tick, self.origin);
         }
         self.sampler.releaseStrays(new);
-        self.sampler.releaseClips(new);
+        self.sampler.releaseClips(new, self.tempo.frames_per_tick);
         self.chase = true;
         self.retired = previous;
         self.flushRetired();
@@ -383,7 +403,7 @@ pub const Engine = struct {
 
     /// Where the song is at the current frame, for the plugins.
     pub fn transportAt(self: *const Engine, running: bool) Transport {
-        const beats = self.playheadTick() / time.ppq;
+        const beats = self.songTick() / time.ppq;
         const bar: f64 = time.bar_ticks / time.ppq;
         return .{
             .bpm = self.bpm,
@@ -463,7 +483,16 @@ pub const Engine = struct {
     fn startClip(self: *Engine, graph: *const RenderGraph, event: graph_zig.NoteEvent, absolute: u64, skip: f64, rise: bool) void {
         if (graph.slots[event.slot].plugin != null) return;
         const sample = graph.slots[event.slot].sample orelse return;
+        const per_tick = self.tempo.frames_per_tick;
         self.sampler.start(event.slot, sample, .{
+            .velocity = event.velocity,
+            .reverse = event.reverse,
+            .shape = .{
+                .into = skip - @as(f64, @floatFromInt(event.offset)) * per_tick,
+                .length = @as(f64, @floatFromInt(event.length)) * per_tick,
+                .fade_in = @as(f64, @floatFromInt(event.fade_in)) * per_tick,
+                .fade_out = @as(f64, @floatFromInt(event.fade_out)) * per_tick,
+            },
             .end = absolute + event.length,
             .skip = skip,
             .rise = rise,
@@ -479,7 +508,7 @@ pub const Engine = struct {
     fn sendStatus(self: *Engine) void {
         const sent = self.events.push(.{ .status = .{
             .playing = self.playing,
-            .tick = self.playheadTick(),
+            .tick = self.songTick(),
             .peak = self.peak,
             .inserts = self.mixer.peaks,
         } });

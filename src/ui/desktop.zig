@@ -133,7 +133,13 @@ pub const Desktop = struct {
     windows: std.EnumArray(WindowId, Window) = .initDefault(.{}, .{
         .browser = .{ .open = true },
         .channels = .{ .open = true },
+        .playlist = .{ .open = true },
     }),
+    /// The widgets keep themselves laid out side by side, filling the room, as they open and
+    /// close: until the user moves or resizes one, and again after "Arrange the widgets".
+    tidy: bool = true,
+    /// Which were open, and in what room, when they were last laid out.
+    tidied: struct { open: u8 = 0, width: f32 = 0, height: f32 = 0 } = .{},
     /// Back to front.
     order: [count]WindowId = .{ .browser, .effect_0, .effect_1, .effect_2, .effect_3, .effect_4, .effect_5, .effect_6, .effect_7, .mixer, .playlist, .piano, .channels },
     grab: ?Grab = null,
@@ -212,6 +218,65 @@ pub const Desktop = struct {
     pub fn close(self: *Desktop, id: WindowId) void {
         if (id.fixed()) return;
         self.windows.getPtr(id).open = false;
+    }
+
+    /// Lays the widgets out again if they keep themselves so and one opened or closed, or the
+    /// room changed.
+    pub fn keepTidy(self: *Desktop, area: Rect) void {
+        if (!self.tidy) return;
+        var open: u8 = 0;
+        for (floating, 0..) |id, i| open |= @as(u8, @intFromBool(self.isOpen(id))) << @intCast(i);
+        if (open == self.tidied.open and area.width == self.tidied.width and area.height == self.tidied.height) return;
+        self.tidied = .{ .open = open, .width = area.width, .height = area.height };
+        self.arrange(area);
+    }
+
+    /// Lays the open widgets out beside the browser so that none covers another: one fills the
+    /// room; the playlist takes the upper part with the others below it; without it they share
+    /// the room in two rows.
+    pub fn arrange(self: *Desktop, area: Rect) void {
+        self.tidy = true;
+        const margin = theme.desktop.margin;
+        const fixed = panel(area);
+        const room: Rect = .{
+            .x = fixed.x + fixed.width + margin,
+            .y = area.y + margin,
+            .width = area.x + area.width - margin - (fixed.x + fixed.width + margin),
+            .height = area.height - 2 * margin,
+        };
+        var open: [floating.len]WindowId = undefined;
+        var n: usize = 0;
+        for (floating) |id| if (self.isOpen(id)) {
+            open[n] = id;
+            n += 1;
+        };
+        if (n == 0) return;
+        // The playlist first: it is what the others are arranged around.
+        for (open[0..n], 0..) |id, i| if (id == .playlist) {
+            std.mem.swap(WindowId, &open[0], &open[i]);
+        };
+        const top: usize = if (n <= 2 or open[0] == .playlist) 1 else n - n / 2;
+        // The lower row is as tall as its tallest needs, at least; a row's width is shared out by
+        // what each needs.
+        var lower = @round((room.height - margin) * (1 - theme.desktop.upper_share));
+        for (open[top..n]) |id| lower = @max(lower, id.minSize().y);
+        const upper = if (n == 1) room.height else room.height - margin - lower;
+        for ([_][]const WindowId{ open[0..top], open[top..n] }, 0..) |row, r| {
+            var needed: f32 = 0;
+            for (row) |id| needed += id.minSize().x;
+            const spare = room.width - @as(f32, @floatFromInt(row.len -| 1)) * margin;
+            var x = room.x;
+            for (row) |id| {
+                const wide = @round(spare * id.minSize().x / needed);
+                self.windows.getPtr(id).placed = .{
+                    .x = x,
+                    .y = if (r == 1) room.y + upper + margin else room.y,
+                    .width = wide,
+                    .height = if (r == 1) lower else upper,
+                };
+                x += wide + margin;
+            }
+        }
     }
 
     /// Opens a closed widget on top, or closes an open one.
@@ -308,6 +373,8 @@ pub const Desktop = struct {
         else
             return;
         self.grab = .{ .id = id, .kind = kind, .mouse = mouse, .start = at };
+        // From here on the widgets are where the user puts them.
+        if (id.effectIndex() == null) self.tidy = false;
         // The widget's content mustn't react to this press too.
         ui.press_taken = true;
     }

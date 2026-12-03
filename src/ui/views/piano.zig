@@ -16,6 +16,8 @@ const dropdown = @import("../components/dropdown.zig");
 const button = @import("../components/button.zig");
 const icons = @import("../icons.zig");
 const App = @import("../app.zig").App;
+const scrollbar = @import("../components/scrollbar.zig");
+
 const Ui = @import("../ui.zig").Ui;
 const Id = @import("../ui.zig").Id;
 
@@ -177,6 +179,19 @@ pub const Tool = enum {
             .erase => "Erase",
             .mute => "Mute",
             .play => "Play what is under the mouse",
+        };
+    }
+
+    /// The mouse's shape where the tool acts.
+    pub fn cursor(self: Tool) @import("../ui.zig").Cursor {
+        return switch (self) {
+            .draw => .draw,
+            .paint => .paint,
+            .select => .select,
+            .slice => .slice,
+            .erase => .erase,
+            .mute => .mute,
+            .play => .arrow,
         };
     }
 
@@ -347,6 +362,8 @@ pub const Piano = struct {
     /// A new note gets the length of the last one made or touched.
     last_length: u32 = ppq / 4,
     drag: ?Drag = null,
+    /// A right press on no note that hasn't moved yet: let go, it opens the edit menu.
+    context: ?rl.Vector2 = null,
     /// The key sounding because the mouse holds it, and on which slot.
     audition: ?struct { slot: u8, key: u8 } = null,
     /// What the play tool sounds: per key, the start of the note under the mouse.
@@ -418,7 +435,7 @@ pub const Piano = struct {
             return;
         };
         const channel = app.project.channels.items[index];
-        const color = theme.channelColor(channel.slot);
+        const color = theme.channelColor(app.project.channelHue(channel.slot));
         self.titleBar(app, rect, index);
 
         if (ui.pressed(Layout.init(content, self.lane_open).laneToggle())) self.lane_open = !self.lane_open;
@@ -446,9 +463,9 @@ pub const Piano = struct {
         const ui = &app.ui;
         const bar: Bar = .init(rect);
         const channels = app.project.channels.items;
-        if (dropdown.frame(ui, bar.channel, "", channels[index].name, theme.channelColor(channels[index].slot), app.dropdownOpen(.piano_channel))) {
+        if (dropdown.frame(ui, bar.channel, "", channels[index].name, theme.channelColor(app.project.channelHue(channels[index].slot)), app.dropdownOpen(.piano_channel))) {
             var list: dropdown.List = .{ .owner = .piano_channel, .anchor = bar.channel, .current = index };
-            for (channels) |channel| list.add(channel.name, .{ .dot = theme.channelColor(channel.slot) });
+            for (channels) |channel| list.add(channel.name, .{ .dot = theme.channelColor(app.project.channelHue(channel.slot)) });
             app.openDropdown(list);
         }
         for (tools, bar.tools) |tool, area| {
@@ -456,24 +473,11 @@ pub const Piano = struct {
             if (ui.over(area)) ui.tooltip("{s} ({c})", .{ tool.name(), std.ascii.toUpper(tool.key()) });
         }
         if (dropdown.frame(ui, bar.edit, "", "Edit", null, app.dropdownOpen(.piano_edit))) {
-            const notes = app.project.notes(index);
-            const selection = edits.anySelected(notes);
-            var list: dropdown.List = .{ .owner = .piano_edit, .anchor = bar.edit, .width = theme.dropdown.wide };
-            for (std.enums.values(EditItem)) |item| list.add(item.label(), .{
-                .hint = item.keys(),
-                .divided = item == .quantize,
-                .enabled = switch (item) {
-                    .cut, .copy, .duplicate, .delete => selection,
-                    .paste => self.clipboard.items.len > 0,
-                    .select_all => notes.len > 0,
-                    else => notes.len > 0,
-                },
-            });
-            app.openDropdown(list);
+            self.openEdit(app, index, .{ .owner = .piano_edit, .anchor = bar.edit, .width = theme.dropdown.wide });
         }
         if (bar.pattern.width >= metrics.pattern_min) {
             var buffer: [32]u8 = undefined;
-            ui.fonts.drawIn(.body, text.format(&buffer, "Pattern {d}", .{app.project.current + 1}), bar.pattern, theme.color.soft, .left);
+            ui.fonts.drawIn(.body, app.project.patternName(app.project.current, &buffer), bar.pattern, theme.color.soft, .left);
         }
     }
 
@@ -618,6 +622,11 @@ pub const Piano = struct {
         self.scroll_y = std.math.clamp(self.scroll_y, 0, @max(0, keys_height - layout.grid.height));
         const longest = @as(f32, @floatFromInt(max_ticks)) / ppq * self.beat_width;
         self.scroll_x = std.math.clamp(self.scroll_x, 0, @max(0, longest - layout.grid.width));
+        // Beside the grid, and below the lane or its bar.
+        scrollbar.frame(ui, .{ .kind = .scroll, .index = 3 }, scrollbar.outside(layout.grid, .right), &self.scroll_y, layout.grid.height, keys_height);
+        const above = if (layout.lane.height > 0) layout.lane else layout.lane_bar;
+        const below = scrollbar.outside(.{ .x = layout.grid.x, .y = above.y, .width = layout.grid.width, .height = above.height }, .bottom);
+        scrollbar.frame(ui, .{ .kind = .scroll, .index = 4 }, below, &self.scroll_x, layout.grid.width, longest);
     }
 
     fn sound(self: *Piano, app: *App, slot: u8, key: u8) void {
@@ -698,9 +707,19 @@ pub const Piano = struct {
         if (self.drag) |drag| if (in.left_down and ui.active.kind == .note) self.dragging(app, grid, index, slot, drag);
 
         // Right click erases, whatever the tool.
+        if (ui.over(grid) and ui.cursor == .arrow) ui.cursor = self.tool.cursor();
         if (in.right_pressed and ui.over(grid)) {
             ui.active = .{ .kind = .erase };
             self.drag = null;
+            // On no note, a click that doesn't move opens the edit menu there.
+            self.context = if (self.noteAt(app, grid, index, in.mouse) == null) in.mouse else null;
+        }
+        if (self.context) |from| {
+            if (!in.right_down) {
+                self.context = null;
+                return self.openEdit(app, index, .context(.piano_edit, from));
+            }
+            if (@max(@abs(in.mouse.x - from.x), @abs(in.mouse.y - from.y)) > theme.feel.drag_threshold) self.context = null;
         }
         if (ui.active.kind == .erase and in.right_down) self.stroke(app, grid, index, .erase);
 
@@ -875,6 +894,25 @@ pub const Piano = struct {
     }
 
     /// Erases, mutes or unmutes the notes the held button's stroke passes this frame.
+    /// Fills `empty` with the edit menu's items and opens it: below Edit, or where a right click
+    /// asked for it.
+    fn openEdit(self: *const Piano, app: *App, index: usize, empty: dropdown.List) void {
+        var list = empty;
+        const notes = app.project.notes(index);
+        const selection = edits.anySelected(notes);
+        for (std.enums.values(EditItem)) |item| list.add(item.label(), .{
+            .hint = item.keys(),
+            .divided = item == .quantize,
+            .enabled = switch (item) {
+                .cut, .copy, .duplicate, .delete => selection,
+                .paste => self.clipboard.items.len > 0,
+                .select_all => notes.len > 0,
+                else => notes.len > 0,
+            },
+        });
+        app.openDropdown(list);
+    }
+
     fn stroke(self: *const Piano, app: *App, grid: Rect, index: usize, action: Stroke) void {
         const ui = &app.ui;
         var n = app.project.notes(index).len;
@@ -982,7 +1020,7 @@ pub const Piano = struct {
         defer ui.popClip();
         for (app.project.channels.items, 0..) |channel, i| {
             if (i == index) continue;
-            const color = paint.faded(theme.channelColor(channel.slot), theme.opacity.ghost);
+            const color = paint.faded(theme.channelColor(app.project.channelHue(channel.slot)), theme.opacity.ghost);
             for (app.project.notes(i)) |note| {
                 const area = self.noteRect(layout.grid, note);
                 if (area.x > layout.grid.x + layout.grid.width or area.x + area.width < layout.grid.x) continue;

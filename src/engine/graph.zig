@@ -114,13 +114,18 @@ pub const NoteEvent = struct {
     /// In cents.
     fine_pitch: f32 = 0,
     /// An audio clip: the slot's sample from `offset` ticks into it, for `length` ticks, and
-    /// started too when the playhead lands inside it.
+    /// started too when the playhead lands inside it. Its `velocity` is the clip's own gain.
     audio: bool = false,
     offset: u32 = 0,
+    /// An audio clip played backwards: `offset` then counts from the sample's end.
+    reverse: bool = false,
+    /// How long an audio clip takes to come up at its start and to go down to its end, in ticks.
+    fade_in: u32 = 0,
+    fade_out: u32 = 0,
 
     /// Which audio clip a voice plays, to know it again in the next graph.
     pub fn clip(self: NoteEvent) Clip {
-        return .{ .tick = self.tick, .length = self.length, .offset = self.offset };
+        return .{ .tick = self.tick, .length = self.length, .offset = self.offset, .reverse = self.reverse };
     }
 };
 
@@ -129,6 +134,7 @@ pub const Clip = struct {
     tick: u32,
     length: u32,
     offset: u32,
+    reverse: bool = false,
 };
 
 pub const default_order: [insert_count - 1]u8 = blk: {
@@ -141,6 +147,8 @@ pub const RenderGraph = struct {
     mode: Mode = .pattern,
     bpm: f64,
     loop_ticks: u32,
+    /// Where in the song the loop begins: the events count from there.
+    start_tick: u32 = 0,
     slots: [slot_count]Slot = @splat(.{}),
     inserts: [insert_count]InsertParams = @splat(.{}),
     routes: [insert_count]Route = default_routes,
@@ -164,11 +172,21 @@ pub const RenderGraph = struct {
 
     /// Whether the graph has audio clip `clip` on `slot`.
     pub fn hasClip(self: *const RenderGraph, slot: u8, clip: Clip) bool {
+        return self.clipGain(slot, clip) != null;
+    }
+
+    /// The gain of audio clip `clip` on `slot`; null if the graph doesn't have it.
+    pub fn clipGain(self: *const RenderGraph, slot: u8, clip: Clip) ?f32 {
+        return (self.clipEvent(slot, clip) orelse return null).velocity;
+    }
+
+    /// Audio clip `clip` on `slot` as the graph has it, with its gain and fades.
+    pub fn clipEvent(self: *const RenderGraph, slot: u8, clip: Clip) ?NoteEvent {
         for (self.events[self.firstEventFrom(clip.tick)..]) |event| {
-            if (event.tick != clip.tick) return false;
-            if (event.audio and event.slot == slot and std.meta.eql(event.clip(), clip)) return true;
+            if (event.tick != clip.tick) return null;
+            if (event.audio and event.slot == slot and std.meta.eql(event.clip(), clip)) return event;
         }
-        return false;
+        return null;
     }
 
     /// Index of the first event at `tick` or later.

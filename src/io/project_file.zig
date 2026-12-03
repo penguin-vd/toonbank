@@ -28,7 +28,9 @@ pub const extension = ".toonbank";
 /// 7: our own effects as plugins.
 /// 8: clips can be muted and begin inside their pattern; tracks have names.
 /// 9: audio clips, which play a channel's sample.
-const version = 9;
+/// 10: an audio clip has a gain and fades of its own, and may play backwards; patterns and
+/// mixer inserts have names.
+const version = 10;
 const max_bytes = 64 << 20;
 const max_clips = 10_000;
 
@@ -43,9 +45,20 @@ const File = struct {
     track_names: []const TrackName = &.{},
     /// Only the master and inserts that aren't as they start, fader or sends.
     mixer: []const Insert = &.{},
+    /// The part of the song that plays round, in ticks: its start and its end.
+    loop: ?[2]u32 = null,
+    /// Where the widgets were: only a view, so a file without it opens as the app is.
+    widgets: ?[]const Widget = null,
     /// The selected pattern, and what play plays.
     pattern: usize = 0,
     mode: graph.Mode = .pattern,
+
+    const Widget = struct {
+        name: []const u8,
+        open: bool = false,
+        /// Left, top, width and height, if it was moved or resized.
+        at: ?[4]f32 = null,
+    };
 
     const Channel = struct {
         slot: u8,
@@ -59,6 +72,8 @@ const File = struct {
         insert: u8 = graph.master,
         /// For a channel played by a plugin; its `sample` is then empty.
         plugin: ?SavedPlugin = null,
+        /// A chosen colour, as a place in the palette.
+        color: ?u8 = null,
     };
 
     const Insert = struct {
@@ -70,6 +85,8 @@ const File = struct {
         /// Null: as it starts, to the master.
         sends: ?[]const graph.Send = null,
         effects: []const Effect = &.{},
+        /// Its own name; empty, it is named after its first channel.
+        name: []const u8 = "",
     };
 
     const Effect = struct {
@@ -96,6 +113,9 @@ const File = struct {
     const FilePattern = struct {
         /// Only the channels with something in this pattern.
         channels: []const Part = &.{},
+        /// Empty is "Pattern n".
+        name: []const u8 = "",
+        color: ?u8 = null,
     };
 
     const Part = struct {
@@ -115,6 +135,11 @@ const File = struct {
         muted: bool = false,
         /// An audio clip's channel, by slot; its `pattern` is then unused.
         channel: ?u8 = null,
+        /// An audio clip's own level; 1 is as the file is.
+        gain: f32 = 1,
+        reverse: bool = false,
+        fade_in: u32 = 0,
+        fade_out: u32 = 0,
     };
 
     const TrackName = struct {
@@ -169,6 +194,7 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
         .pitch = channel.params.pitch,
         .muted = channel.params.muted,
         .insert = channel.insert,
+        .color = channel.color,
         .plugin = if (channel.plugin) |plugin| try savePlugin(arena, plugin, folder, home) else null,
     };
 
@@ -176,7 +202,8 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
     for (project.inserts, &project.routes, &project.effects, 0..) |params, *route, *slots, i| {
         const routed = !route.eql(graph.default_routes[i]);
         const count = project.effectCount(i);
-        if (std.meta.eql(params, graph.InsertParams{}) and !routed and count == 0) continue;
+        const name = project.insert_names[i].get();
+        if (std.meta.eql(params, graph.InsertParams{}) and !routed and count == 0 and name.len == 0) continue;
         const effects = try arena.alloc(File.Effect, count);
         for (effects, slots[0..count]) |*out, *settings| {
             out.* = .{
@@ -187,6 +214,7 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
         }
         try inserts.append(arena, .{
             .index = @intCast(i),
+            .name = name,
             .volume = params.volume,
             .pan = params.pan,
             .muted = params.muted,
@@ -214,7 +242,7 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
             };
             try parts.append(arena, .{ .slot = channel.slot, .notes = notes });
         }
-        out.* = .{ .channels = parts.items };
+        out.* = .{ .channels = parts.items, .name = pattern.name.get(), .color = pattern.color };
     }
 
     var muted: std.ArrayList(u8) = .empty;
@@ -230,6 +258,10 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
         .offset = clip.offset,
         .muted = clip.muted,
         .channel = clip.audio,
+        .gain = clip.gain,
+        .reverse = clip.reverse,
+        .fade_in = clip.fade_in,
+        .fade_out = clip.fade_out,
     };
 
     const file: File = .{
@@ -243,6 +275,13 @@ pub fn encode(gpa: std.mem.Allocator, project: *const Project, folder: []const u
         .mixer = inserts.items,
         .pattern = project.current,
         .mode = project.mode,
+        .loop = project.loop,
+        .widgets = if (project.widgets) |places| blk: {
+            const all = std.enums.values(model.Widget);
+            const widgets = try arena.alloc(File.Widget, all.len);
+            for (widgets, all) |*out, widget| out.* = .{ .name = @tagName(widget), .open = places.get(widget).open, .at = places.get(widget).at };
+            break :blk widgets;
+        } else null,
     };
     return std.json.Stringify.valueAlloc(gpa, file, .{ .whitespace = .indent_2 });
 }
@@ -286,9 +325,11 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
         };
         if (channel.insert >= graph.insert_count) return error.BadProject;
         project.channels.items[i].insert = channel.insert;
+        project.channels.items[i].color = channel.color;
     }
     for (file.mixer) |insert| {
         if (insert.index >= graph.insert_count) return error.BadProject;
+        project.insert_names[insert.index].set(insert.name);
         project.inserts[insert.index] = .{
             .volume = within(insert.volume, 0, graph.InsertParams.max_volume),
             .pan = within(insert.pan, -1, 1),
@@ -328,6 +369,8 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
     for (file.patterns) |from| {
         project.patterns.appendAssumeCapacity(.{});
         const pattern: *Pattern = &project.patterns.items[project.patterns.items.len - 1];
+        pattern.name.set(from.name);
+        pattern.color = from.color;
         for (from.channels) |part| {
             if (part.slot >= graph.max_channels or !used[part.slot]) return error.BadProject;
             for (part.notes) |note| {
@@ -368,6 +411,7 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
         if (clip.pattern >= project.patterns.items.len or clip.track >= model.max_tracks) return error.BadProject;
         if (clip.length == 0 or clip.start >= song or clip.length > song - clip.start) return error.BadProject;
         if (clip.channel) |slot| if (slot >= graph.max_channels or !used[slot]) return error.BadProject;
+        if (!(clip.gain >= 0 and clip.gain <= model.max_clip_gain)) return error.BadProject;
         var added: model.Clip = .{
             .pattern = clip.pattern,
             .track = clip.track,
@@ -375,6 +419,10 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
             .length = clip.length,
             .muted = clip.muted,
             .audio = clip.channel,
+            .gain = if (clip.channel != null) clip.gain else 1,
+            .reverse = clip.channel != null and clip.reverse,
+            .fade_in = if (clip.channel != null) @min(clip.fade_in, clip.length) else 0,
+            .fade_out = if (clip.channel != null) @min(clip.fade_out, clip.length) else 0,
         };
         added.offset = project.wrapOffset(added, clip.offset);
         try project.clips.append(gpa, added);
@@ -389,6 +437,20 @@ pub fn decode(gpa: std.mem.Allocator, text: []const u8, folder: []const u8, home
     }
     project.current = @min(file.pattern, project.patterns.items.len - 1);
     project.mode = file.mode;
+    if (file.loop) |part| {
+        if (part[0] >= part[1] or part[1] > song) return error.BadProject;
+        project.loop = part;
+    }
+    if (file.widgets) |widgets| {
+        var places: std.EnumArray(model.Widget, model.WidgetPlace) = .initFill(.{});
+        // A widget this version doesn't know is left out.
+        for (widgets) |widget| {
+            const which = std.meta.stringToEnum(model.Widget, widget.name) orelse continue;
+            if (widget.at) |at| for (at) |value| if (!std.math.isFinite(value)) return error.BadProject;
+            places.set(which, .{ .open = widget.open, .at = widget.at });
+        }
+        project.widgets = places;
+    }
     return project;
 }
 
@@ -483,9 +545,16 @@ fn example() !Project {
     _ = try project.addClip(.{ .pattern = 1, .track = 3, .start = bar_ticks, .length = 2 * bar_ticks });
     _ = try project.addClip(.{ .pattern = 0, .track = 1, .start = 0, .length = bar_ticks / 2, .offset = bar_ticks / 2, .muted = true, .selected = true });
     // An audio clip, sliced: its offset is into the sample, past the pattern's length.
-    _ = try project.addClip(.{ .pattern = 0, .track = 5, .start = bar_ticks, .length = 9000, .offset = 5000, .audio = project.channels.items[bass - 1].slot });
+    _ = try project.addClip(.{ .pattern = 0, .track = 5, .start = bar_ticks, .length = 9000, .offset = 5000, .audio = project.channels.items[bass - 1].slot, .gain = 0.5, .reverse = true, .fade_in = 100, .fade_out = 2000 });
     project.muted_tracks[3] = true;
     project.track_names[1].set("Drums");
+    project.loop = .{ bar_ticks, 3 * bar_ticks };
+    project.widgets = .initFill(.{});
+    project.widgets.?.set(.piano, .{ .open = true, .at = .{ 300, 20, 800, 500 } });
+    project.insert_names[4].set("Drum bus");
+    project.patterns.items[1].name.set("Chorus");
+    project.patterns.items[1].color = 3;
+    project.channels.items[0].color = 5;
     project.mode = .song;
     return project;
 }
@@ -510,6 +579,8 @@ test "a project comes back as it was saved" {
     try testing.expectEqualStrings("a patch", synth_back.state.?);
     try testing.expectEqualStrings("", back.channels.items[back.channels.items.len - 1].path);
     try testing.expectEqual(1, back.current);
+    try testing.expectEqual(project.widgets.?.get(.piano), back.widgets.?.get(.piano));
+    try testing.expect(!back.widgets.?.get(.mixer).open);
     try testing.expectEqual(.song, back.mode);
     const audio = back.clips.items[back.clips.items.len - 1];
     try testing.expectEqual(5000, audio.offset);
@@ -544,7 +615,7 @@ test "refuses what isn't a sound project" {
     const cases = [_]struct { []const u8, anyerror }{
         .{ "RIFF....", error.NotAProject },
         .{ "{\"bpm\": 120}", error.NotAProject },
-        .{ "{\"toonbank\": 10}", error.NewerVersion },
+        .{ "{\"toonbank\": 11}", error.NewerVersion },
         .{ "{\"toonbank\": 9, \"bpm\": 120, \"patterns\": [{}], \"clips\": [{\"pattern\": 0, \"channel\": 3, \"track\": 0, \"start\": 0, \"length\": 1}]}", error.BadProject }, // no such channel
         .{ "{\"toonbank\": 5, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"effects\": [{\"kind\": \"fuzz\"}]}]}", error.BadProject },
         .{ "{\"toonbank\": 4, \"bpm\": 120, \"patterns\": [{}], \"mixer\": [{\"index\": 1, \"sends\": [{\"target\": 2}]}, {\"index\": 2, \"sends\": [{\"target\": 1}]}]}", error.BadProject }, // a loop

@@ -4,7 +4,7 @@ const std = @import("std");
 const rl = @import("raylib");
 
 /// A shortcut with Ctrl.
-pub const Command = enum { new, open, save, save_as, render, settings, undo, redo, select_all, cut, copy, paste, duplicate, glue };
+pub const Command = enum { new, open, save, save_as, render, settings, undo, redo, select_all, cut, copy, paste, duplicate, glue, split, help, arrange };
 
 pub const Input = struct {
     mouse: rl.Vector2 = .{ .x = -1, .y = -1 },
@@ -62,6 +62,7 @@ pub const Input = struct {
             .dt = rl.getFrameTime(),
         };
         if (self.ctrl) self.command = shortcut(self.shift);
+        if (rl.isKeyPressed(.f1)) self.command = .help;
         if (self.alt and !self.ctrl) self.alt_letter = readLetter();
         while (self.typed_len < self.typed.len) {
             const c = rl.getCharPressed();
@@ -100,6 +101,7 @@ pub const Input = struct {
         if (rl.isKeyPressed(.comma)) return .settings;
         if (rl.isKeyPressed(.n)) return .new;
         if (rl.isKeyPressed(.g)) return .glue;
+        if (rl.isKeyPressed(.e)) return .split;
         if (rl.isKeyPressed(.y) or rl.isKeyPressedRepeat(.y)) return .redo;
         if (rl.isKeyPressed(.z) or rl.isKeyPressedRepeat(.z)) return if (shift) .redo else .undo;
         return null;

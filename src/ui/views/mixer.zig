@@ -17,6 +17,7 @@ const fader_zig = @import("../components/fader.zig");
 const Meter = @import("../components/meter.zig").Meter;
 const ui_zig = @import("../ui.zig");
 const App = @import("../app.zig").App;
+const scrollbar = @import("../components/scrollbar.zig");
 
 const Rect = rl.Rectangle;
 const InsertParams = core.graph.InsertParams;
@@ -170,6 +171,7 @@ pub const Strip = struct {
 /// An insert's name: "Master", the first channel playing into it, or its number.
 pub fn insertName(app: *const App, index: usize, buffer: []u8) []const u8 {
     if (index == core.graph.master) return "Master";
+    if (app.project.insert_names[index].len > 0) return app.project.insert_names[index].get();
     for (app.project.channels.items) |channel| {
         if (channel.insert == index) return channel.name;
     }
@@ -180,12 +182,19 @@ pub fn insertName(app: *const App, index: usize, buffer: []u8) []const u8 {
 pub fn insertColor(app: *const App, index: usize) rl.Color {
     if (index == core.graph.master) return theme.color.accent;
     for (app.project.channels.items) |channel| {
-        if (channel.insert == index) return theme.channelColor(channel.slot);
+        if (channel.insert == index) return theme.channelColor(app.project.channelHue(channel.slot));
     }
     return theme.color.soft;
 }
 
+/// What a right click on an insert's strip offers, in order.
+pub const StripItem = enum { rename, reset };
+
 pub const Mixer = struct {
+    /// The insert whose menu is open, and the one whose name is being typed, in `name`.
+    menu: usize = 0,
+    naming: ?usize = null,
+    name: @import("../components/text_field.zig").TextField = .{ .icon = false },
     scroll: f32 = 0,
     /// The strip last clicked.
     selected: usize = core.graph.master,
@@ -207,6 +216,17 @@ pub const Mixer = struct {
 
     pub fn frame(self: *Mixer, app: *App, content: Rect) void {
         const ui = &app.ui;
+        if (app.takePick(.mixer_strip)) |n| switch (@as(StripItem, @fromBackingInt(@intCast(n)))) {
+            .rename => {
+                self.naming = self.menu;
+                self.name.set(app.project.insert_names[self.menu].get());
+                ui.focus = .{ .kind = .insert_name, .index = @intCast(self.menu) };
+            },
+            .reset => app.setInsert(self.menu, .{}),
+        };
+        if (self.naming) |i| if (!ui.focus.eql(.{ .kind = .insert_name, .index = @intCast(i) })) {
+            self.naming = null;
+        };
         const inserts = insertsArea(content);
 
         // The wheel scrolls the inserts, except over a control it turns.
@@ -218,6 +238,7 @@ pub const Mixer = struct {
         if (ui.over(list(content)) and !over_control) self.scroll -= (ui.input.wheel + ui.input.wheel_x) * metrics.strip_width;
         const width = @as(f32, insert_count - 1) * (metrics.strip_width + metrics.strip_gap) - metrics.strip_gap;
         self.scroll = std.math.clamp(self.scroll, 0, @max(0, width - inserts.width));
+        scrollbar.frame(ui, .{ .kind = .scroll, .index = 5 }, scrollbar.outside(inserts, .bottom), &self.scroll, inserts.width, width);
 
         self.panel(app, content);
         ui.pushClip(list(content));
@@ -374,10 +395,27 @@ pub const Mixer = struct {
         var buffer: [24]u8 = undefined;
         const name = insertName(app, i, &buffer);
         if (ui.pressed(at.name)) self.selected = i;
-        ui.pushClip(paint.inset(at.name, metrics.meter_gap));
-        ui.fonts.drawIn(.label, name, at.name, color, .centre);
-        ui.popClip();
-        if (ui.over(at.name)) ui.tooltip("{s}", .{name});
+        if (ui.input.right_pressed and ui.over(at.area)) {
+            self.selected = i;
+            self.menu = i;
+            var menu: dropdown.List = .context(.mixer_strip, ui.input.mouse);
+            // The master keeps its name.
+            menu.add("Rename", .{ .enabled = i != core.graph.master });
+            menu.add("Reset its fader and pan", .{ .enabled = !std.meta.eql(params, core.graph.InsertParams{}) });
+            app.openDropdown(menu);
+        }
+        if (self.naming != null and self.naming.? == i) {
+            // Empty again, it is named after its first channel.
+            if (self.name.frame(ui, .{ .kind = .insert_name, .index = index }, at.name, "Name")) {
+                app.project.insert_names[i].set(self.name.text());
+                app.touch();
+            }
+        } else {
+            ui.pushClip(paint.inset(at.name, metrics.meter_gap));
+            ui.fonts.drawIn(.label, name, at.name, color, .centre);
+            ui.popClip();
+            if (ui.over(at.name)) ui.tooltip("{s}: right click for more", .{name});
+        }
 
         const pan_id: ui_zig.Id = .{ .kind = .insert_pan, .index = index };
         if (knob.knob(ui, pan_id, at.pan, params.pan, .{
@@ -405,7 +443,7 @@ pub const Mixer = struct {
         ui.fonts.drawIn(.caption, db, at.value, theme.color.soft, .centre);
 
         if (ui.pressed(at.mute)) params.muted = !params.muted;
-        paint.rounded(at.mute, theme.radius.small, if (params.muted) theme.color.hover else theme.color.meter);
+        @import("../components/mute.zig").draw(at.mute, !params.muted);
         if (ui.over(at.mute)) ui.tooltip("{s}: click to {s}", .{ name, if (params.muted) "unmute" else "mute" });
 
         if (!std.meta.eql(params, app.project.inserts[i])) app.setInsert(i, params);
