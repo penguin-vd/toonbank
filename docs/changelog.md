@@ -269,6 +269,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
   clips, play all of it. A clip's menu lists only what that kind of clip can do. The colours to
   choose from are small squares, the mixer's mutes the same round lights as everywhere else,
   and the pointer has its tail.
+- An audio clip cut shorter than its sample, with no fade out, ended in a division by zero. The
+  NaN stayed in every effect after it (an EQ, the reverb, a limiter) and the mix went silent
+  or stuck. It ends in silence now.
 
 ### Decided
 

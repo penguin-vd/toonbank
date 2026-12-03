@@ -922,6 +922,20 @@ test "an audio clip has a gain of its own, which a playing one moves to without 
     }
 }
 
+test "an audio clip cut short without a fade out ends in silence, not in NaN" {
+    var rig: Rig = try .init(120); // 25 frames a tick
+    defer rig.deinit();
+    // 200 ticks of a sample twice as long, so the voice is let go inside it.
+    const clip = try audioClip(&rig, try constant(0.5, 10_000), 0, 0);
+    rig.project.clips.items[clip].length = 200;
+    try rig.play();
+    var out = try rig.render(6000, 256);
+    defer out.deinit(gpa);
+    for (out.left, out.right) |l, r| try testing.expect(std.math.isFinite(l) and std.math.isFinite(r));
+    try testing.expectEqual(0.5, out.left[4000]);
+    try testing.expectEqual(0, out.left[5000 + fade]);
+}
+
 test "an audio clip fades in and out and plays backwards, whatever the block size" {
     var reference: ?core.offline.Buffer = null;
     defer if (reference) |*r| r.deinit(gpa);

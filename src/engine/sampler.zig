@@ -73,7 +73,9 @@ pub const Shape = struct {
         var level: f64 = 1;
         if (position < self.fade_in) level = position / self.fade_in;
         const left = self.length - position;
-        if (left < self.fade_out) level *= @max(0, left) / self.fade_out;
+        // Without a fade out there is nothing to divide by: a voice past its clip's end is
+        // let go by its own short fade.
+        if (self.fade_out > 0 and left < self.fade_out) level *= @max(0, left) / self.fade_out;
         return @floatCast(level);
     }
 };
