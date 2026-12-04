@@ -275,6 +275,10 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - The computer keyboard plays notes, as in FL Studio: a switch in the dock makes Q to ] (sharps on
   the numbers) play from middle C and Z to / the octave below, on the channel the piano roll
   shows. While it is on, the tool letters are notes; it is remembered between runs.
+- A worker thread late from one job could claim a task of the next by that job's count: an insert
+  then ran through its effects twice, or the mixer read past its layer and crashed ("index out of
+  bounds" in `mixer.zig`), most often on a busy machine. A job's task count now sits in the same
+  atomic word as its generation, so a claim is always checked against one job.
 
 ### Decided
 

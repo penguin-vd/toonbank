@@ -15,7 +15,9 @@ pub const max_threads = 15;
 const spin_checks = 20_000;
 
 pub const Workers = struct {
-    /// The job: generation in the high half, the next task to claim in the low half.
+    /// The job, in one word so a claim is checked against one job only: the generation in the
+    /// high half, then its number of tasks, then the next task to claim (16 bits each). A worker
+    /// late from the last job can't take a task of the next one by its count.
     state: std.atomic.Value(u64) = .init(0),
     /// The generation alone, for sleeping on.
     generation: std.atomic.Value(u32) = .init(0),
@@ -24,7 +26,6 @@ pub const Workers = struct {
     sleepers: std.atomic.Value(u32) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
     /// The current job; read by a worker only after it claimed one of its tasks.
-    total: u32 = 0,
     context: *anyopaque = undefined,
     task: *const fn (*anyopaque, u32) void = undefined,
     /// Threads running `loop`.
@@ -87,8 +88,9 @@ pub const Workers = struct {
             var state = self.state.load(.acquire);
             const index: u32 = while (true) {
                 if (@as(u32, @truncate(state >> 32)) != generation) return;
-                const next: u32 = @truncate(state);
-                if (next >= self.total) return;
+                const total: u32 = @as(u16, @truncate(state >> 16));
+                const next: u32 = @as(u16, @truncate(state));
+                if (next >= total) return;
                 state = self.state.cmpxchgWeak(state, state + 1, .acq_rel, .acquire) orelse break next;
             };
             self.task(self.context, index);
@@ -102,8 +104,8 @@ pub const Workers = struct {
         const Context = @TypeOf(context);
         const self = maybe orelse return serial(tasks, context, task);
         if (tasks < 2 or @atomicLoad(usize, &self.count, .acquire) == 0) return serial(tasks, context, task);
+        std.debug.assert(tasks <= std.math.maxInt(u16));
         const generation = self.generation.load(.monotonic) +% 1;
-        self.total = tasks;
         self.context = @ptrCast(@constCast(context));
         self.task = struct {
             fn call(raw: *anyopaque, i: u32) void {
@@ -111,7 +113,7 @@ pub const Workers = struct {
             }
         }.call;
         self.done.store(0, .monotonic);
-        self.state.store(@as(u64, generation) << 32, .release);
+        self.state.store(@as(u64, generation) << 32 | @as(u64, tasks) << 16, .release);
         self.generation.store(generation, .seq_cst);
         if (self.sleepers.load(.seq_cst) > 0) futexWake(&self.generation);
         self.work(generation);
@@ -155,4 +157,36 @@ test "every task runs once, with workers or without" {
     for (0..200) |_| Workers.run(&workers, 1000, &count, Count.task);
     Workers.run(null, 1000, &count, Count.task);
     for (&count.hits) |*hit| try std.testing.expectEqual(201, hit.load(.monotonic));
+}
+
+test "a task never runs outside its job when the jobs change size" {
+    // The mixer's pattern: one job per layer, each with its own number of tasks, back to back.
+    // A worker late from one job must not claim a task against the next job's count.
+    const Layers = struct {
+        len: u32 = 0,
+        hits: [8]std.atomic.Value(u32) = @splat(.init(0)),
+        outside: std.atomic.Value(u32) = .init(0),
+
+        fn task(self: *@This(), i: u32) void {
+            if (i >= @atomicLoad(u32, &self.len, .acquire)) {
+                _ = self.outside.fetchAdd(1, .monotonic);
+                return;
+            }
+            _ = self.hits[i].fetchAdd(1, .monotonic);
+        }
+    };
+    var workers: Workers = .{};
+    try workers.startPlain(3);
+    defer workers.stop();
+    var layers: Layers = .{};
+    const sizes = [_]u32{ 2, 5, 2, 3, 8, 2, 4 };
+    for (0..30_000) |round| {
+        const n = sizes[round % sizes.len];
+        @atomicStore(u32, &layers.len, n, .release);
+        for (&layers.hits) |*hit| hit.store(0, .monotonic);
+        Workers.run(&workers, n, &layers, Layers.task);
+        for (layers.hits[0..n]) |*hit| try std.testing.expectEqual(1, hit.load(.monotonic));
+        for (layers.hits[n..]) |*hit| try std.testing.expectEqual(0, hit.load(.monotonic));
+    }
+    try std.testing.expectEqual(0, layers.outside.load(.monotonic));
 }
