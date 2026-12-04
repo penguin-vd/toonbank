@@ -7,7 +7,8 @@ const rl = @import("raylib");
 const core = @import("core");
 const App = @import("ui/app.zig").App;
 const Settings = @import("ui/app.zig").Settings;
-const Input = @import("ui/input.zig").Input;
+const input_keys = @import("ui/input.zig");
+const Input = input_keys.Input;
 const Fonts = @import("ui/text.zig").Fonts;
 const theme = @import("ui/theme.zig");
 const paint = @import("ui/paint.zig");
@@ -1562,6 +1563,35 @@ fn arrange(p: *Probe, project: *core.project.Project, bar: dock.Layout) !void {
     p.midi = .{ .note_off = 67 };
     p.frames(2);
     try expect(!p.app.midi_keys[67], "and goes dark when let go");
+
+    // The dock's switch makes the computer keyboard a piano: Q is middle C, 2 its sharp.
+    const keys_at = dock.Layout.init(width, height);
+    const tool_before = p.app.piano.tool;
+    p.click(keys_at.typing);
+    try expect(p.app.typing, "the dock's keyboard switch turns typing notes on");
+    p.peak = 0;
+    p.frame(.{ .piano_down = input_keys.pianoBit(.q) | input_keys.pianoBit(.two) });
+    p.frames(1);
+    try expect(p.peak > 0 and p.app.midi_keys[60] and p.app.midi_keys[61], "Q and 2 play C and C# on the selected channel");
+    var held_q: Input = .{ .piano_down = input_keys.pianoBit(.q) | input_keys.pianoBit(.comma) };
+    held_q.typed[0] = 'p';
+    held_q.typed_len = 1;
+    p.frame(held_q);
+    p.frames(1);
+    try expect(p.app.midi_keys[60] and !p.app.midi_keys[61] and p.app.midi_keys[60], "letting go of 2 ends C#; the comma also plays C");
+    try expect(p.app.piano.tool == tool_before, "and the tool letters are notes now");
+    p.frame(.{ .piano_down = input_keys.pianoBit(.comma) });
+    p.frames(1);
+    try expect(p.app.midi_keys[60], "C sounds while either of its keys is down");
+    p.frame(.{ .piano_down = input_keys.pianoBit(.comma), .ctrl = true });
+    p.frames(1);
+    try expect(!p.app.midi_keys[60], "Ctrl lets every key go, for a shortcut");
+    p.frame(.{ .piano_down = input_keys.pianoBit(.z) });
+    p.frames(1);
+    try expect(p.app.midi_keys[48], "Z is the C below");
+    p.click(keys_at.typing);
+    p.frames(1);
+    try expect(!p.app.typing and !p.app.midi_keys[48], "and the switch off lets it go");
 
     // The channel's steps are notes on C5 here; erasing them clears the steps.
     const steps_shown = project.notes(0).len;

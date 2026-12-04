@@ -34,6 +34,9 @@ const InsertParams = core.graph.InsertParams;
 const History = core.history.History;
 const WindowId = desktop_zig.WindowId;
 
+/// How hard the computer keyboard plays, as a controller's velocity.
+const typing_velocity = 100;
+
 /// What the backend says about itself, for the dock.
 pub const Audio = struct {
     sample_rate: u32,
@@ -151,6 +154,10 @@ pub const App = struct {
     tick: f64 = 0,
     /// Keys held on a controller.
     midi_keys: [128]bool = @splat(false),
+    /// The computer keyboard plays notes (the dock's switch), as a controller does.
+    typing: bool = false,
+    /// Which of `input.piano_keys` are sounding, as `Input.piano_down`.
+    typing_held: u64 = 0,
     /// The slot the engine was last told a controller plays: null before it was told.
     midi_target: ??u8 = null,
 
@@ -254,6 +261,7 @@ pub const App = struct {
         // A menu or dialog that was up as the frame began takes the keys and the mouse.
         const modal = self.dialog != .none;
         if (!modal) self.keys();
+        self.typingKeys(modal);
         const dock = dock_zig.Layout.init(width, height);
         const area = desktopArea(width, height);
         self.area = area;
@@ -990,6 +998,7 @@ pub const App = struct {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         const state = core.state.load(arena.allocator(), self.io, path) orelse return;
+        self.typing = state.typing;
         for (std.enums.values(WindowId)) |id| {
             if (id.fixed() or !id.remembered()) continue;
             const was = for (state.open) |name| {
@@ -1057,6 +1066,7 @@ pub const App = struct {
             .running = self.running,
             .autosaved = self.autosaved,
             .autosave_of = self.autosave_of,
+            .typing = self.typing,
         }) catch |err| {
             std.log.warn("can't write {s}: {s}", .{ path, @errorName(err) });
         };
@@ -1508,6 +1518,40 @@ pub const App = struct {
         if (in.delete and self.desktop.front() == .channels) if (self.selected) |index| self.removeChannel(index);
         if (self.desktop.front() == .piano) self.piano.keyboard(self);
         if (self.desktop.front() == .playlist) self.playlist.keyboard(self);
+    }
+
+    /// The computer keyboard as a piano while `typing` is on: its notes go where a controller's
+    /// do. A text field, a dialog, Ctrl or Alt let them all go.
+    fn typingKeys(self: *App, modal: bool) void {
+        const in = self.ui.input;
+        const want: u64 = if (self.typing and !modal and self.ui.focus.kind == .none and !in.ctrl and !in.alt) in.piano_down else 0;
+        const changed = want ^ self.typing_held;
+        for (input_zig.piano_keys, 0..) |pair, i| {
+            const bit = @as(u64, 1) << @intCast(i);
+            if (changed & bit == 0) continue;
+            const key: u8 = input_zig.piano_base + pair[1];
+            // Two keys on one note (Q and the comma) sound it once.
+            const sounding = soundingNote(self.typing_held, key);
+            self.typing_held ^= bit;
+            if (want & bit != 0) {
+                if (!sounding) self.send(.{ .live = .{ .note_on = .{ .key = key, .velocity = typing_velocity } } });
+            } else if (!soundingNote(self.typing_held, key)) {
+                self.send(.{ .live = .{ .note_off = key } });
+            }
+        }
+    }
+
+    /// Whether any of the computer keyboard's keys in `held` plays `key`.
+    fn soundingNote(held: u64, key: u8) bool {
+        for (input_zig.piano_keys, 0..) |pair, i| {
+            if (held & (@as(u64, 1) << @intCast(i)) != 0 and input_zig.piano_base + pair[1] == key) return true;
+        }
+        return false;
+    }
+
+    pub fn toggleTyping(self: *App) void {
+        self.typing = !self.typing;
+        self.writeState();
     }
 
     fn browserAction(self: *App, action: browser_zig.Action, area: Rect) void {

@@ -487,7 +487,8 @@ pub const Piano = struct {
     pub fn keyboard(self: *Piano, app: *App) void {
         const in = app.ui.input;
         const index = app.pianoChannel() orelse return;
-        if (!in.ctrl and !in.alt) for (in.characters()) |c| for (tools) |tool| {
+        // While the computer keyboard plays notes, its letters are notes.
+        if (!in.ctrl and !in.alt and !app.typing) for (in.characters()) |c| for (tools) |tool| {
             if (c == tool.key() or c == std.ascii.toUpper(tool.key())) self.tool = tool;
         };
         if (in.alt_letter) |letter| if (self.drag == null) for (std.enums.values(EditItem)) |item| {

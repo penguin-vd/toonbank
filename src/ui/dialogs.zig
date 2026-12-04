@@ -279,6 +279,7 @@ const help = [2][]const [2][:0]const u8{
         .{ "Double-click", "A knob, fader or slider back to where it starts" },
         .{ "Wheel", "Turns the knob or slider under the mouse" },
         .{ "Ctrl+Z, Ctrl+Y", "Undo and redo" },
+        .{ "Q 2 W 3 E, Z S X", "With the dock's keyboard on: play notes" },
         .{ "", "Channels" },
         .{ "Drag a name", "Moves the channel up or down the rack" },
         .{ "Drop a file on one", "Replaces its sample" },

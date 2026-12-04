@@ -1,5 +1,6 @@
 //! What toonbank remembers between runs, in `state.json` beside the config: which widgets were
-//! open, and the project's file. It is toonbank's own file; a missing or broken one is simply forgotten.
+//! open, the project's file and whether the computer keyboard plays notes. It is toonbank's own
+//! file; a missing or broken one is simply forgotten.
 //! Does file I/O: UI side only.
 
 const std = @import("std");
@@ -21,6 +22,8 @@ pub const State = struct {
     /// There is an autosave, of `autosave_of` (null for a project without a file yet).
     autosaved: bool = false,
     autosave_of: ?[]const u8 = null,
+    /// The computer keyboard plays notes.
+    typing: bool = false,
 };
 
 /// The autosave beside the state file at `state_path`. In `gpa`.

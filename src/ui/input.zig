@@ -6,6 +6,27 @@ const rl = @import("raylib");
 /// A shortcut with Ctrl.
 pub const Command = enum { new, open, save, save_as, render, settings, undo, redo, select_all, cut, copy, paste, duplicate, glue, split, help, arrange };
 
+/// The computer keyboard as a piano, as in FL Studio: each key and its semitone above C. Z to /
+/// from C, with the sharps on the row above; Q to ] from the C an octave up, the sharps on the
+/// numbers. These are places on the keyboard, whatever its layout prints on them.
+pub const piano_keys = [_]struct { rl.KeyboardKey, u8 }{
+    .{ .z, 0 },       .{ .s, 1 },              .{ .x, 2 },      .{ .d, 3 },  .{ .c, 4 },     .{ .v, 5 },      .{ .g, 6 },
+    .{ .b, 7 },       .{ .h, 8 },              .{ .n, 9 },      .{ .j, 10 }, .{ .m, 11 },    .{ .comma, 12 }, .{ .l, 13 },
+    .{ .period, 14 }, .{ .semicolon, 15 },     .{ .slash, 16 }, .{ .q, 12 }, .{ .two, 13 },  .{ .w, 14 },     .{ .three, 15 },
+    .{ .e, 16 },      .{ .r, 17 },             .{ .five, 18 },  .{ .t, 19 }, .{ .six, 20 },  .{ .y, 21 },     .{ .seven, 22 },
+    .{ .u, 23 },      .{ .i, 24 },             .{ .nine, 25 },  .{ .o, 26 }, .{ .zero, 27 }, .{ .p, 28 },     .{ .left_bracket, 29 },
+    .{ .equal, 30 },  .{ .right_bracket, 31 },
+};
+
+/// The key Z plays: Q is the C an octave up, middle C.
+pub const piano_base = 48;
+
+/// The bit of `piano_down` for the key that is `key`.
+pub fn pianoBit(key: rl.KeyboardKey) u64 {
+    for (piano_keys, 0..) |pair, i| if (pair[0] == key) return @as(u64, 1) << @intCast(i);
+    unreachable;
+}
+
 pub const Input = struct {
     mouse: rl.Vector2 = .{ .x = -1, .y = -1 },
     left_pressed: bool = false,
@@ -30,6 +51,8 @@ pub const Input = struct {
     /// An arrow key, pressed or repeating.
     arrow: ?enum { left, right, up, down } = null,
     command: ?Command = null,
+    /// Which of `piano_keys` are down, a bit each in their order.
+    piano_down: u64 = 0,
     /// Characters typed this frame.
     typed: [16]u21 = undefined,
     typed_len: usize = 0,
@@ -61,6 +84,9 @@ pub const Input = struct {
             .time = rl.getTime(),
             .dt = rl.getFrameTime(),
         };
+        for (piano_keys, 0..) |key, i| {
+            if (rl.isKeyDown(key[0])) self.piano_down |= @as(u64, 1) << @intCast(i);
+        }
         if (self.ctrl) self.command = shortcut(self.shift);
         if (rl.isKeyPressed(.f1)) self.command = .help;
         if (self.alt and !self.ctrl) self.alt_letter = readLetter();

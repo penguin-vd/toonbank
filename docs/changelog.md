@@ -272,6 +272,9 @@ Changed for what someone would notice, a line under Decided for a choice whose r
 - An audio clip cut shorter than its sample, with no fade out, ended in a division by zero. The
   NaN stayed in every effect after it (an EQ, the reverb, a limiter) and the mix went silent
   or stuck. It ends in silence now.
+- The computer keyboard plays notes, as in FL Studio: a switch in the dock makes Q to ] (sharps on
+  the numbers) play from middle C and Z to / the octave below, on the channel the piano roll
+  shows. While it is on, the tool letters are notes; it is remembered between runs.
 
 ### Decided
 

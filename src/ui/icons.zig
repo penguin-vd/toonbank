@@ -3,7 +3,7 @@
 const rl = @import("raylib");
 const paint = @import("paint.zig");
 
-pub const Icon = enum { play, stop, previous, next, down, plus, draw, paint, select, slice, erase, mute, close, search, folder, sound, browser, channels, playlist, piano, mixer, plug, window, up };
+pub const Icon = enum { play, stop, previous, next, down, plus, draw, paint, select, slice, erase, mute, close, search, folder, sound, browser, channels, playlist, piano, mixer, plug, window, up, keyboard };
 
 const grid = 14.0;
 /// Line weight on the grid.
@@ -90,6 +90,13 @@ pub fn draw(icon: Icon, area: rl.Rectangle, color: rl.Color) void {
             pen.path(&.{ .{ 1.8, 2.5 }, .{ 12.2, 2.5 }, .{ 12.2, 11.5 }, .{ 1.8, 11.5 }, .{ 1.8, 2.5 } });
             pen.path(&.{ .{ 5.3, 2.5 }, .{ 5.3, 7.5 } });
             pen.path(&.{ .{ 8.7, 2.5 }, .{ 8.7, 7.5 } });
+        },
+        // A computer keyboard: two rows of keys and the space bar in a frame.
+        .keyboard => {
+            pen.path(&.{ .{ 1, 3.5 }, .{ 13, 3.5 }, .{ 13, 10.5 }, .{ 1, 10.5 }, .{ 1, 3.5 } });
+            for ([_]f32{ 3.2, 5.6, 8, 10.4 }) |x| pen.box(x - 0.6, 5, 1.2, 1.2, 0.3);
+            for ([_]f32{ 4.4, 6.8, 9.2 }) |x| pen.box(x - 0.6, 6.9, 1.2, 1.2, 0.3);
+            pen.path(&.{ .{ 4.5, 8.9 }, .{ 9.5, 8.9 } });
         },
         // A plug: a plugin.
         .plug => {

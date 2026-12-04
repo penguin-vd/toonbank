@@ -325,7 +325,8 @@ pub const Playlist = struct {
     /// (with Shift, by bars).
     pub fn keyboard(self: *Playlist, app: *App) void {
         const in = app.ui.input;
-        if (!in.ctrl and !in.alt) for (in.characters()) |c| for (tools) |tool| {
+        // While the computer keyboard plays notes, its letters are notes.
+        if (!in.ctrl and !in.alt and !app.typing) for (in.characters()) |c| for (tools) |tool| {
             if (c == tool.key() or c == std.ascii.toUpper(tool.key())) self.tool = tool;
         };
         if (self.drag != null) return;

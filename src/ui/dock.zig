@@ -41,6 +41,8 @@ pub const Layout = struct {
     song: Rect,
     pattern: Rect,
     snap: Rect,
+    /// The computer keyboard plays notes.
+    typing: Rect,
     switches: [switches.len]Rect,
     meters: [2]Rect,
     status: Rect,
@@ -67,7 +69,7 @@ pub const Layout = struct {
             }
         }.f;
 
-        const right_width = switches.len * metrics.toggle + metrics.group_gap + metrics.meter_width;
+        const right_width = (switches.len + 1) * metrics.toggle + metrics.small_gap + metrics.group_gap + metrics.meter_width;
         const right = area.x + area.width - metrics.pad - right_width;
         // In a narrow window the logo is its icon alone and the song's tile its name.
         const left_width = metrics.project_width + metrics.stop + metrics.play_width + metrics.tempo_width +
@@ -87,10 +89,11 @@ pub const Layout = struct {
         const pattern = row(&x, middle, metrics.pattern_width, metrics.tile_height, metrics.group_gap);
         const snap_area = row(&x, middle, metrics.snap_width, metrics.tile_height, 0);
 
-        var toggles: [switches.len]Rect = undefined;
         var at = right;
+        const typing = row(&at, middle, metrics.toggle, metrics.toggle_height, metrics.small_gap);
+        var toggles: [switches.len]Rect = undefined;
         for (&toggles) |*toggle| toggle.* = row(&at, middle, metrics.toggle, metrics.toggle_height, 0);
-        const meter_x = right + switches.len * metrics.toggle + metrics.group_gap;
+        const meter_x = at + metrics.group_gap;
         const meter_h = metrics.meter_height;
         const first: Rect = .{ .x = meter_x, .y = middle - metrics.meter_rise, .width = metrics.meter_width, .height = meter_h };
         var second = first;
@@ -109,6 +112,7 @@ pub const Layout = struct {
             .song = song,
             .pattern = pattern,
             .snap = snap_area,
+            .typing = typing,
             .switches = toggles,
             .meters = .{ first, second },
             .status = status,
@@ -137,6 +141,7 @@ pub const Dock = struct {
         patternTile(app, at);
         snapButton(app, at.snap);
 
+        typingSwitch(app, at.typing);
         for (switches, at.switches) |id, area| widgetSwitch(app, id, area);
         self.output(app, at);
     }
@@ -347,12 +352,18 @@ pub const Dock = struct {
     }
 
     /// Opens or closes a widget: its icon, and a dot under it while it is open.
+    /// Whether the computer keyboard plays notes, as in FL Studio.
+    fn typingSwitch(app: *App, area: Rect) void {
+        const ui = &app.ui;
+        if (button.frame(ui, area, .ghost)) app.toggleTyping();
+        lamp(area, .keyboard, app.typing);
+        if (ui.over(area)) ui.tooltip("{s} the computer keyboard as a piano: Z and Q rows", .{if (app.typing) "Stop playing" else "Play"});
+    }
+
     fn widgetSwitch(app: *App, id: desktop.WindowId, area: Rect) void {
         const ui = &app.ui;
         if (button.frame(ui, area, .ghost)) app.toggleWidget(id);
         const open = app.desktop.isOpen(id);
-        const color = if (open) theme.color.accent else theme.color.soft;
-        const size = metrics.toggle_icon;
         const symbol: icons.Icon = switch (id) {
             .browser => .browser,
             .channels => .channels,
@@ -361,13 +372,19 @@ pub const Dock = struct {
             .mixer => .mixer,
             else => unreachable, // plugin widgets open from the mixer or a channel, not the dock
         };
+        lamp(area, symbol, open);
+        if (ui.over(area)) ui.tooltip("{s} {s}", .{ if (open) "Hide the" else "Show the", id.title() });
+    }
+
+    /// A switch's icon, lit with a dot below while it is on.
+    fn lamp(area: Rect, symbol: icons.Icon, on: bool) void {
+        const size = metrics.toggle_icon;
         const top = area.y + (area.height - size - metrics.toggle_dot_gap - metrics.toggle_dot) / 2;
-        icons.draw(symbol, .{ .x = area.x + (area.width - size) / 2, .y = top, .width = size, .height = size }, color);
-        if (open) {
+        icons.draw(symbol, .{ .x = area.x + (area.width - size) / 2, .y = top, .width = size, .height = size }, if (on) theme.color.accent else theme.color.soft);
+        if (on) {
             const dot = metrics.toggle_dot / 2.0;
             paint.circle(area.x + area.width / 2, top + size + metrics.toggle_dot_gap + dot, dot, theme.color.accent);
         }
-        if (ui.over(area)) ui.tooltip("{s} {s}", .{ if (open) "Hide the" else "Show the", id.title() });
     }
 
     fn output(self: *Dock, app: *App, at: Layout) void {
